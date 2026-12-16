@@ -1,6 +1,5 @@
 import Foundation
 import CoreLocation
-import Network
 import Combine
 import CoreGraphics
 
@@ -55,16 +54,9 @@ struct SavedLocation: Codable, Identifiable, Equatable {
 final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     // MARK: - Constants
 
-    private let bonjourType = "_r6x9._tcp"
-    private let bonjourDomain = "local."
-    private let bridgePort: UInt16 = 8765
     private let resetDistanceThresholdKm: Double = 15.0
-
     private let favoritesKey = "saved_favorites"
     private let recentSearchesKey = "recent_searches"
-    private let manualIPKey = "r6x9_manual_bridge_ip"
-    private let useManualIPKey = "r6x9_use_manual_ip"
-    private let useTLSKey = "r6x9_use_tls"
 
     // MARK: - Published Location & Spoofing State
 
@@ -81,16 +73,13 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
     @Published var routeCompleted: Bool = false
     @Published var joystickVector: CGVector = .zero
 
-    // MARK: - Published Network State
+    // MARK: - Published On-Device Engine State
 
-    @Published var isConnected: Bool = false
-    @Published var isAutoDiscovered: Bool = false
-    @Published var discoveredServiceName: String?
-    @Published var connectionStatusText: String = "جاري البحث عن الجسر..."
-    @Published var lastNetworkError: String?
-    @Published var manualIP: String = ""
-    @Published var useManualIP: Bool = false
-    @Published var useTLS: Bool = false
+    @Published var isEngineReady: Bool = false
+    @Published var engineStatusText: String = "جاري تجهيز المحرك..."
+    @Published var engineDiagnosticText: String = ""
+    @Published var engineNote: String = ""
+    @Published var pairingInfo: PairingRecordInfo?
 
     // MARK: - Published Alert State
 
@@ -105,14 +94,9 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
     // MARK: - Private Properties
 
     private let locationManager = CLLocationManager()
-    private let networkQueue = DispatchQueue(label: "com.r6x9.gps.network", qos: .userInitiated)
+    private let onDeviceEngine = OnDeviceLocationEngine()
     private let posixLocale = Locale(identifier: "en_US_POSIX")
-
-    private var browser: NWBrowser?
-    private var connection: NWConnection?
-    private var discoveredEndpoint: NWEndpoint?
-    private var pendingCommand: String?
-    private var reconnectWorkItem: DispatchWorkItem?
+    private var cancellables = Set<AnyCancellable>()
 
     private var movementTimer: Timer?
     private var resetTimer: Timer?
@@ -150,19 +134,53 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
     override init() {
         super.init()
         loadPersistedState()
+        bindOnDeviceEngine()
         configureLocationManager()
-        startBonjourDiscovery()
-        if useManualIP && !manualIP.isEmpty {
-            connectToActiveEndpoint()
-        }
     }
 
     deinit {
         movementTimer?.invalidate()
         resetTimer?.invalidate()
-        reconnectWorkItem?.cancel()
-        browser?.cancel()
-        connection?.cancel()
+    }
+
+    private func bindOnDeviceEngine() {
+        onDeviceEngine.$transportMode
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] mode in
+                guard let self = self else { return }
+                self.isEngineReady = mode.isReady
+                self.engineStatusText = mode.shortStatusLabel
+                self.engineDiagnosticText = mode.technicalDescription
+            }
+            .store(in: &cancellables)
+
+        onDeviceEngine.$pairingInfo
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] info in
+                self?.pairingInfo = info
+            }
+            .store(in: &cancellables)
+
+        onDeviceEngine.$lastEngineNote
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] note in
+                self?.engineNote = note
+            }
+            .store(in: &cancellables)
+    }
+
+    // MARK: - On-Device Pairing & Engine Actions
+
+    func importPairingFile(from url: URL) throws {
+        try onDeviceEngine.importPairingFile(from: url)
+    }
+
+    func removePairingFile() {
+        onDeviceEngine.removePairingFile()
+    }
+
+    func refreshOnDeviceEngine() {
+        onDeviceEngine.refreshEngine()
     }
 
     // MARK: - Location Setup
@@ -199,7 +217,7 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        // Keep last known real location if a transient CoreLocation error occurs.
+        // Keep last known real coordinate on transient CoreLocation errors.
     }
 
     // MARK: - Target & Mode Controls
@@ -222,12 +240,12 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
             switch mode {
             case .pin:
                 spoofedCoordinate = coordinate
-                sendSetCommand(coordinate: coordinate)
+                onDeviceEngine.applySimulatedLocation(coordinate)
             case .route:
                 beginRouteSimulation(from: spoofedCoordinate ?? realCoordinate ?? coordinate, to: coordinate)
             case .joystick:
                 spoofedCoordinate = coordinate
-                sendSetCommand(coordinate: coordinate)
+                onDeviceEngine.applySimulatedLocation(coordinate)
             }
         }
     }
@@ -258,7 +276,7 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
             let current = spoofedCoordinate ?? targetCoordinate
             targetCoordinate = current
             spoofedCoordinate = current
-            sendSetCommand(coordinate: current)
+            onDeviceEngine.applySimulatedLocation(current)
 
         case .route:
             joystickVector = .zero
@@ -271,7 +289,7 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
             let current = spoofedCoordinate ?? targetCoordinate
             spoofedCoordinate = current
             targetCoordinate = current
-            sendSetCommand(coordinate: current)
+            onDeviceEngine.applySimulatedLocation(current)
             startJoystickTimer()
         }
     }
@@ -296,7 +314,7 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
             routeStartCoordinate = nil
             routeProgress = 0.0
             spoofedCoordinate = targetCoordinate
-            sendSetCommand(coordinate: targetCoordinate)
+            onDeviceEngine.applySimulatedLocation(targetCoordinate)
 
         case .route:
             let start = spoofedCoordinate ?? realCoordinate ?? targetCoordinate
@@ -308,7 +326,7 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
             let anchor = spoofedCoordinate ?? targetCoordinate
             spoofedCoordinate = anchor
             targetCoordinate = anchor
-            sendSetCommand(coordinate: anchor)
+            onDeviceEngine.applySimulatedLocation(anchor)
             startJoystickTimer()
         }
     }
@@ -322,7 +340,7 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
         routeStartCoordinate = nil
         joystickVector = .zero
         spoofedCoordinate = nil
-        sendClearCommand()
+        onDeviceEngine.clearSimulatedLocation()
     }
 
     // MARK: - Distance Alert (> 15 km)
@@ -380,13 +398,13 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
         let destLoc = CLLocation(latitude: destination.latitude, longitude: destination.longitude)
         totalRouteDistanceMeters = startLoc.distance(from: destLoc)
 
-        sendSetCommand(coordinate: start)
+        onDeviceEngine.applySimulatedLocation(start)
 
         if totalRouteDistanceMeters < 1.0 {
             spoofedCoordinate = destination
             routeProgress = 1.0
             routeCompleted = true
-            sendSetCommand(coordinate: destination)
+            onDeviceEngine.applySimulatedLocation(destination)
             return
         }
 
@@ -417,7 +435,7 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
             spoofedCoordinate = destination
             routeProgress = 1.0
             routeCompleted = true
-            sendSetCommand(coordinate: destination)
+            onDeviceEngine.applySimulatedLocation(destination)
             movementTimer?.invalidate()
             movementTimer = nil
             return
@@ -433,7 +451,7 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
             let covered = max(0.0, totalRouteDistanceMeters - (remainingMeters - stepMeters))
             routeProgress = min(1.0, covered / totalRouteDistanceMeters)
         }
-        sendSetCommand(coordinate: nextCoord)
+        onDeviceEngine.applySimulatedLocation(nextCoord)
     }
 
     // MARK: - Joystick Movement
@@ -480,277 +498,12 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
         let nextCoord = CLLocationCoordinate2D(latitude: clampedLat, longitude: wrappedLon)
         spoofedCoordinate = nextCoord
         targetCoordinate = nextCoord
-        sendSetCommand(coordinate: nextCoord)
-    }
-
-    // MARK: - Bonjour Auto-Discovery & TCP Bridge
-
-    func startBonjourDiscovery() {
-        browser?.cancel()
-        browser = nil
-
-        let parameters = NWParameters.tcp
-        parameters.includePeerToPeer = true
-        let descriptor = NWBrowser.Descriptor.bonjour(type: bonjourType, domain: bonjourDomain)
-        let newBrowser = NWBrowser(for: descriptor, using: parameters)
-
-        newBrowser.stateUpdateHandler = { [weak self] state in
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                switch state {
-                case .failed(let error):
-                    self.lastNetworkError = error.localizedDescription
-                    if !self.isConnected && !self.useManualIP {
-                        self.connectionStatusText = "تعذر البحث التلقائي"
-                    }
-                case .ready:
-                    if !self.isConnected && !self.useManualIP {
-                        self.connectionStatusText = "جاري البحث عن الجسر..."
-                    }
-                default:
-                    break
-                }
-            }
-        }
-
-        newBrowser.browseResultsChangedHandler = { [weak self] results, _ in
-            guard let self = self else { return }
-            if let first = results.first {
-                let serviceName: String
-                if case .service(let name, _, _, _) = first.endpoint {
-                    serviceName = name
-                } else {
-                    serviceName = "R6X9-Bridge"
-                }
-
-                DispatchQueue.main.async {
-                    let endpointChanged = self.discoveredEndpoint != first.endpoint
-                    self.discoveredEndpoint = first.endpoint
-                    self.discoveredServiceName = serviceName
-                    self.isAutoDiscovered = true
-
-                    if !self.useManualIP && (!self.isConnected || endpointChanged) {
-                        self.connectToActiveEndpoint()
-                    }
-                }
-            } else {
-                DispatchQueue.main.async {
-                    self.discoveredEndpoint = nil
-                    self.discoveredServiceName = nil
-                    self.isAutoDiscovered = false
-                    if !self.useManualIP && !self.isConnected {
-                        if !self.manualIP.isEmpty {
-                            self.connectToActiveEndpoint()
-                        } else {
-                            self.connectionStatusText = "جاري البحث عن الجسر..."
-                        }
-                    }
-                }
-            }
-        }
-
-        browser = newBrowser
-        newBrowser.start(queue: networkQueue)
-    }
-
-    func saveManualIP(_ ip: String) {
-        let cleaned = ip.trimmingCharacters(in: .whitespacesAndNewlines)
-        manualIP = cleaned
-        UserDefaults.standard.set(cleaned, forKey: manualIPKey)
-
-        if !cleaned.isEmpty {
-            useManualIP = true
-            UserDefaults.standard.set(true, forKey: useManualIPKey)
-            connectToActiveEndpoint()
-        } else {
-            enableAutoDiscovery()
-        }
-    }
-
-    func enableAutoDiscovery() {
-        useManualIP = false
-        UserDefaults.standard.set(false, forKey: useManualIPKey)
-        connection?.cancel()
-        connection = nil
-        isConnected = false
-
-        if discoveredEndpoint != nil {
-            connectToActiveEndpoint()
-        } else {
-            connectionStatusText = "جاري البحث عن الجسر..."
-            startBonjourDiscovery()
-        }
-    }
-
-    func setUseTLS(_ enabled: Bool) {
-        useTLS = enabled
-        UserDefaults.standard.set(enabled, forKey: useTLSKey)
-        connectToActiveEndpoint()
-    }
-
-    func reconnect() {
-        reconnectWorkItem?.cancel()
-        if !useManualIP && discoveredEndpoint == nil {
-            startBonjourDiscovery()
-        }
-        connectToActiveEndpoint()
-    }
-
-    private func resolveActiveEndpoint() -> (endpoint: NWEndpoint, label: String)? {
-        if useManualIP, !manualIP.isEmpty, let port = NWEndpoint.Port(rawValue: bridgePort) {
-            return (.hostPort(host: NWEndpoint.Host(manualIP), port: port), manualIP)
-        }
-
-        if let discovered = discoveredEndpoint {
-            return (discovered, discoveredServiceName ?? "تلقائي")
-        }
-
-        if !manualIP.isEmpty, let port = NWEndpoint.Port(rawValue: bridgePort) {
-            return (.hostPort(host: NWEndpoint.Host(manualIP), port: port), manualIP)
-        }
-
-        return nil
-    }
-
-    private func connectToActiveEndpoint() {
-        reconnectWorkItem?.cancel()
-        connection?.stateUpdateHandler = nil
-        connection?.cancel()
-        connection = nil
-
-        guard let target = resolveActiveEndpoint() else {
-            DispatchQueue.main.async {
-                self.isConnected = false
-                self.connectionStatusText = "غير متصل (ابحث أو أدخل IP)"
-            }
-            return
-        }
-
-        let usingManual = useManualIP || discoveredEndpoint == nil
-        let targetLabel = target.label
-
-        DispatchQueue.main.async {
-            self.connectionStatusText = "جاري الاتصال..."
-        }
-
-        let tcpOptions = NWProtocolTCP.Options()
-        tcpOptions.enableKeepalive = true
-        tcpOptions.keepaliveIdle = 10
-        tcpOptions.connectionTimeout = 6
-        let tlsOptions: NWProtocolTLS.Options? = useTLS ? NWProtocolTLS.Options() : nil
-        let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
-
-        let newConnection = NWConnection(to: target.endpoint, using: params)
-        connection = newConnection
-
-        newConnection.stateUpdateHandler = { [weak self, weak newConnection] state in
-            guard let self = self, let activeConn = newConnection else { return }
-            DispatchQueue.main.async {
-                guard self.connection === activeConn else { return }
-                switch state {
-                case .ready:
-                    self.isConnected = true
-                    self.lastNetworkError = nil
-                    self.connectionStatusText = usingManual ? "متصل: \(targetLabel)" : "متصل تلقائياً"
-                    self.flushPendingCommand()
-                    self.startReceiveLoop(on: activeConn)
-
-                case .waiting(let error):
-                    self.isConnected = false
-                    self.lastNetworkError = error.localizedDescription
-                    self.connectionStatusText = "بانتظار الجسر..."
-
-                case .failed(let error):
-                    self.isConnected = false
-                    self.lastNetworkError = error.localizedDescription
-                    self.connectionStatusText = "انقطع الاتصال"
-                    self.scheduleReconnect()
-
-                case .cancelled:
-                    self.isConnected = false
-
-                default:
-                    break
-                }
-            }
-        }
-
-        newConnection.start(queue: networkQueue)
-    }
-
-    private func startReceiveLoop(on activeConnection: NWConnection) {
-        activeConnection.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self, weak activeConnection] _, _, isComplete, error in
-            guard let self = self, let conn = activeConnection else { return }
-            if isComplete || error != nil {
-                DispatchQueue.main.async {
-                    guard self.connection === conn else { return }
-                    self.isConnected = false
-                    self.connectionStatusText = "انقطع الاتصال"
-                    self.scheduleReconnect()
-                }
-                return
-            }
-            self.startReceiveLoop(on: conn)
-        }
-    }
-
-    private func scheduleReconnect() {
-        reconnectWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
-            if !self.isConnected {
-                self.connectToActiveEndpoint()
-            }
-        }
-        reconnectWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: item)
-    }
-
-    func sendSetCommand(coordinate: CLLocationCoordinate2D) {
-        let lat = String(format: "%.6f", locale: posixLocale, coordinate.latitude)
-        let lon = String(format: "%.6f", locale: posixLocale, coordinate.longitude)
-        sendRawCommand("SET|\(lat)|\(lon)\n")
-    }
-
-    func sendClearCommand() {
-        sendRawCommand("CLEAR|0|0\n")
-    }
-
-    private func sendRawCommand(_ command: String) {
-        guard let activeConn = connection, isConnected else {
-            pendingCommand = command
-            if connection == nil {
-                connectToActiveEndpoint()
-            }
-            return
-        }
-
-        let data = Data(command.utf8)
-        activeConn.send(content: data, completion: .contentProcessed { [weak self] error in
-            guard let self = self, let error = error else { return }
-            DispatchQueue.main.async {
-                self.lastNetworkError = error.localizedDescription
-                self.isConnected = false
-                self.pendingCommand = command
-                self.connectionStatusText = "إعادة الاتصال..."
-                self.scheduleReconnect()
-            }
-        })
-    }
-
-    private func flushPendingCommand() {
-        guard let command = pendingCommand else { return }
-        pendingCommand = nil
-        sendRawCommand(command)
+        onDeviceEngine.applySimulatedLocation(nextCoord)
     }
 
     // MARK: - Favorites & Recent Searches Persistence
 
     private func loadPersistedState() {
-        manualIP = UserDefaults.standard.string(forKey: manualIPKey) ?? ""
-        useManualIP = UserDefaults.standard.bool(forKey: useManualIPKey)
-        useTLS = UserDefaults.standard.bool(forKey: useTLSKey)
-
         if let favData = UserDefaults.standard.data(forKey: favoritesKey),
            let decodedFavs = try? JSONDecoder().decode([SavedLocation].self, from: favData) {
             favorites = decodedFavs

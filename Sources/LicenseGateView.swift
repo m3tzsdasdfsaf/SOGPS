@@ -25,18 +25,18 @@ private struct LicenseResponseBody: Decodable {
 // MARK: - License Manager
 
 final class LicenseManager: ObservableObject {
+    // Permanent hardcoded production license server (5G/LTE & Wi-Fi ready)
+    private let permanentLicenseServerURL = "https://mjro7v.pythonanywhere.com"
+
     private let keychainLicenseKey = "r6x9_license_key"
     private let keychainExpiryKey = "r6x9_license_expiry"
     private let keychainDeviceIDKey = "r6x9_device_id"
-    private let serverURLDefaultsKey = "r6x9_license_server_url"
-    private let manualBridgeIPDefaultsKey = "r6x9_manual_bridge_ip"
 
     @Published var isActivated: Bool = false
     @Published var isCheckingOnLaunch: Bool = true
     @Published var isSubmitting: Bool = false
     @Published var errorMessage: String?
     @Published var licenseKeyInput: String = ""
-    @Published var serverURL: String = ""
     @Published var activeLicenseKey: String?
     @Published var remainingDisplay: String = ""
     @Published var expiresAtDisplay: String = ""
@@ -54,15 +54,6 @@ final class LicenseManager: ObservableObject {
             let generated = UUID().uuidString
             self.deviceID = generated
             R6X9Keychain.save(key: keychainDeviceIDKey, value: generated)
-        }
-
-        let savedServer = UserDefaults.standard.string(forKey: serverURLDefaultsKey) ?? ""
-        if !savedServer.isEmpty {
-            self.serverURL = savedServer
-        } else if let bridgeIP = UserDefaults.standard.string(forKey: manualBridgeIPDefaultsKey), !bridgeIP.isEmpty {
-            self.serverURL = "http://\(bridgeIP):5050"
-        } else {
-            self.serverURL = "http://r6x9.local:5050"
         }
 
         if let savedKey = R6X9Keychain.load(key: keychainLicenseKey) {
@@ -89,12 +80,6 @@ final class LicenseManager: ObservableObject {
 
     func copyDeviceID() {
         UIPasteboard.general.string = deviceID
-    }
-
-    func saveServerURL(_ rawURL: String) {
-        let normalized = normalizeBaseURL(rawURL)
-        serverURL = normalized
-        UserDefaults.standard.set(normalized, forKey: serverURLDefaultsKey)
     }
 
     func verifyStoredLicenseOnLaunch() {
@@ -124,7 +109,7 @@ final class LicenseManager: ObservableObject {
                     } else {
                         self.lockSession(
                             clearKeychain: true,
-                            reason: response.message ?? "انتهت صلاحية التفعيل أو تم إلغاؤه."
+                            reason: response.message ?? "انتهت صلاحية الاشتراك أو تم إلغاؤه."
                         )
                     }
                 case .failure(let err):
@@ -149,7 +134,6 @@ final class LicenseManager: ObservableObject {
             return
         }
 
-        saveServerURL(serverURL)
         isSubmitting = true
         errorMessage = nil
 
@@ -236,7 +220,6 @@ final class LicenseManager: ObservableObject {
                         )
                     }
                 case .failure:
-                    // Check local expiry timestamp if transiently offline
                     if let expStr = R6X9Keychain.load(key: self.keychainExpiryKey),
                        let expTs = TimeInterval(expStr),
                        Date().timeIntervalSince1970 >= expTs {
@@ -247,30 +230,15 @@ final class LicenseManager: ObservableObject {
         }
     }
 
-    // MARK: - Signed Networking
-
-    private func normalizeBaseURL(_ raw: String) -> String {
-        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        while trimmed.hasSuffix("/") {
-            trimmed.removeLast()
-        }
-        if trimmed.isEmpty {
-            return "http://r6x9.local:5050"
-        }
-        if !trimmed.lowercased().hasPrefix("http://") && !trimmed.lowercased().hasPrefix("https://") {
-            trimmed = "http://\(trimmed)"
-        }
-        return trimmed
-    }
+    // MARK: - Signed HTTPS Networking
 
     private func sendSignedLicenseRequest(
         endpoint: String,
         key: String,
         completion: @escaping (Result<LicenseResponseBody, Error>) -> Void
     ) {
-        let base = normalizeBaseURL(serverURL)
-        guard let url = URL(string: "\(base)\(endpoint)") else {
-            completion(.failure(LicenseError.message("رابط خادم التفعيل غير صحيح.")))
+        guard let url = URL(string: "\(permanentLicenseServerURL)\(endpoint)") else {
+            completion(.failure(LicenseError.message("رابط خادم التفعيل غير صالح.")))
             return
         }
 
@@ -283,12 +251,13 @@ final class LicenseManager: ObservableObject {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.httpBody = bodyData
-        request.timeoutInterval = 12.0
+        request.timeoutInterval = 15.0
+        request.allowsCellularAccess = true
         SecurityGuard.shared.signRequest(&request, body: bodyData)
 
         URLSession.shared.dataTask(with: request) { data, response, error in
             if let error = error {
-                completion(.failure(LicenseError.message("تعذر الاتصال بخادم R6X9: \(error.localizedDescription)")))
+                completion(.failure(LicenseError.message("تعذر الاتصال بالإنترنت للتحقق من الاشتراك: \(error.localizedDescription)")))
                 return
             }
 
@@ -298,7 +267,7 @@ final class LicenseManager: ObservableObject {
             }
 
             guard SecurityGuard.shared.verifyResponse(data: data, response: httpResp) else {
-                completion(.failure(LicenseError.message("فشل التحقق من توقيع الخادم (خادم غير موثوق).")))
+                completion(.failure(LicenseError.message("فشل التحقق من توقيع الأمان (خادم غير موثوق).")))
                 return
             }
 
@@ -334,11 +303,10 @@ private enum LicenseError: LocalizedError {
     }
 }
 
-// MARK: - Activation Gate UI
+// MARK: - Streamlined Activation Gate UI
 
 struct LicenseGateView: View {
     @ObservedObject var licenseManager: LicenseManager
-    @State private var showServerConfig: Bool = false
     @State private var copiedDeviceFeedback: Bool = false
 
     private let midnightBlue = Color(red: 9.0 / 255.0, green: 18.0 / 255.0, blue: 32.0 / 255.0)
@@ -370,7 +338,7 @@ struct LicenseGateView: View {
             ProgressView()
                 .tint(.purple)
                 .scaleEffect(1.2)
-            Text("جاري التحقق من الاشتراك وحماية التطبيق...")
+            Text("جاري التحقق من الاشتراك...")
                 .font(.subheadline.weight(.semibold))
                 .foregroundColor(.white.opacity(0.85))
         }
@@ -378,12 +346,12 @@ struct LicenseGateView: View {
 
     private var activationScrollView: some View {
         ScrollView {
-            VStack(spacing: 22) {
-                Spacer(minLength: 28)
+            VStack(spacing: 24) {
+                Spacer(minLength: 36)
                 brandEmblem
                 headerTitleSection
                 activationCard
-                Spacer(minLength: 20)
+                Spacer(minLength: 24)
                 Text("R6X9 • Protected Security Engine")
                     .font(.system(.caption2, design: .monospaced).weight(.semibold))
                     .foregroundColor(.white.opacity(0.4))
@@ -399,7 +367,7 @@ struct LicenseGateView: View {
                 .font(.title2.weight(.black))
                 .foregroundColor(.white)
 
-            Text("أدخل مفتاح التفعيل المرتبط بجهازك للمتابعة")
+            Text("أدخل مفتاح التفعيل الخاص بك للدخول مباشرة")
                 .font(.footnote)
                 .foregroundColor(.gray)
                 .multilineTextAlignment(.center)
@@ -407,9 +375,8 @@ struct LicenseGateView: View {
     }
 
     private var activationCard: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 16) {
             licenseKeyInputSection
-            serverConfigSection
             errorBanner
             activateButton
             deviceIDRow
@@ -426,7 +393,7 @@ struct LicenseGateView: View {
 
     private var licenseKeyInputSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("مفتاح التفعيل (License Key)")
+            Text("مفتاح التفعيل")
                 .font(.caption.weight(.bold))
                 .foregroundColor(.gray)
 
@@ -460,7 +427,7 @@ struct LicenseGateView: View {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 11)
+            .padding(.vertical, 12)
             .background(Color.black.opacity(0.78))
             .overlay(
                 RoundedRectangle(cornerRadius: 13, style: .continuous)
@@ -468,45 +435,6 @@ struct LicenseGateView: View {
             )
             .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         }
-    }
-
-    private var serverConfigSection: some View {
-        DisclosureGroup(
-            isExpanded: $showServerConfig,
-            content: {
-                VStack(alignment: .leading, spacing: 6) {
-                    TextField("http://192.168.1.100:5050", text: $licenseManager.serverURL)
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundColor(.white)
-                        .keyboardType(.URL)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                        .environment(\.layoutDirection, .leftToRight)
-                        .padding(10)
-                        .background(Color.black.opacity(0.75))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .stroke(Color.white.opacity(0.15), lineWidth: 1)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-
-                    Text("عنوان خادم التفعيل (الافتراضي المنفذ 5050)")
-                        .font(.caption2)
-                        .foregroundColor(.gray)
-                }
-                .padding(.top, 6)
-            },
-            label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "server.rack")
-                        .foregroundColor(.purple)
-                    Text("إعدادات خادم التفعيل")
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(.white.opacity(0.85))
-                }
-            }
-        )
-        .tint(.purple)
     }
 
     @ViewBuilder

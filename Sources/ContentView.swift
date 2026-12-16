@@ -1,6 +1,7 @@
 import SwiftUI
 import MapKit
 import CoreLocation
+import UniformTypeIdentifiers
 
 // MARK: - Theme Palette
 
@@ -84,8 +85,11 @@ struct ContentView: View {
     @State private var isSearching: Bool = false
     @FocusState private var isSearchFocused: Bool
 
-    @State private var showManualIPSheet: Bool = false
+    @State private var showPairingSheet: Bool = false
+    @State private var showHiddenDeveloperSheet: Bool = false
     @State private var showSavedLocationsSheet: Bool = false
+    @State private var showPairingFileImporter: Bool = false
+    @State private var pairingAlertMessage: String?
 
     @State private var joystickContainerOffset: CGSize = .zero
     @State private var joystickContainerDrag: CGSize = .zero
@@ -93,108 +97,9 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             Color.midnightBlue.ignoresSafeArea()
-
-            // MARK: Full-Screen MapKit Interface
-            MapReader { proxy in
-                Map(position: $cameraPosition) {
-                    UserAnnotation()
-
-                    if manager.mode == .route, let routeStart = manager.routeStartCoordinate {
-                        MapPolyline(coordinates: [routeStart, manager.targetCoordinate])
-                            .stroke(
-                                Color.r6x9PurpleAccent,
-                                style: StrokeStyle(lineWidth: 4, lineCap: .round, dash: [8, 6])
-                            )
-                    }
-
-                    Annotation("الهدف", coordinate: manager.targetCoordinate) {
-                        TargetMapPin(isActive: manager.isSpoofing)
-                    }
-
-                    if manager.mode == .route, let spoofed = manager.spoofedCoordinate {
-                        Annotation("الموقع الحالي", coordinate: spoofed) {
-                            SpoofActiveDot()
-                        }
-                    }
-                }
-                .mapStyle(mapStyleOption.style)
-                .mapControls {
-                    MapCompass()
-                }
-                .onTapGesture(coordinateSpace: .local) { screenPoint in
-                    isSearchFocused = false
-                    showSearchResults = false
-                    if let coordinate = proxy.convert(screenPoint, from: .local) {
-                        manager.selectTarget(coordinate)
-                    }
-                }
-            }
-            .ignoresSafeArea()
-
-            // MARK: Overlay Controls
-            VStack(spacing: 10) {
-                topBarSection
-                infoBarSection
-
-                if showSearchResults && !searchResults.isEmpty {
-                    searchResultsDropdown
-                }
-
-                Spacer()
-
-                HStack(alignment: .bottom) {
-                    if manager.mode == .joystick {
-                        JoystickView(
-                            vector: $manager.joystickVector,
-                            isSpoofing: manager.isSpoofing
-                        )
-                        .offset(
-                            x: joystickContainerOffset.width + joystickContainerDrag.width,
-                            y: joystickContainerOffset.height + joystickContainerDrag.height
-                        )
-                        .simultaneousGesture(
-                            DragGesture()
-                                .onChanged { value in
-                                    // Reposition only if dragged near top drag handle area
-                                    if value.startLocation.y < 24 {
-                                        joystickContainerDrag = value.translation
-                                    }
-                                }
-                                .onEnded { value in
-                                    if value.startLocation.y < 24 {
-                                        joystickContainerOffset.width += value.translation.width
-                                        joystickContainerOffset.height += value.translation.height
-                                    }
-                                    joystickContainerDrag = .zero
-                                }
-                        )
-                        .transition(.scale.combined(with: .opacity))
-                    }
-
-                    Spacer()
-
-                    floatingSideButtons
-                }
-                .padding(.bottom, 6)
-
-                bottomControlCard
-            }
-            .padding(.horizontal, 14)
-            .padding(.top, 8)
-            .padding(.bottom, 10)
-
-            // MARK: 5-Second Location Services Reset Countdown Modal
-            if manager.showResetAlert {
-                ResetLocationAlertOverlay(
-                    countdown: manager.resetCountdown,
-                    distanceKm: manager.formattedDistanceKm,
-                    onDismiss: {
-                        manager.dismissResetAlert()
-                    }
-                )
-                .transition(.opacity.combined(with: .scale(scale: 0.95)))
-                .zIndex(100)
-            }
+            mapLayer
+            controlsOverlayLayer
+            resetAlertLayer
         }
         .animation(.easeInOut(duration: 0.22), value: manager.mode)
         .animation(.easeInOut(duration: 0.22), value: manager.showResetAlert)
@@ -205,10 +110,32 @@ struct ContentView: View {
                 centerMap(on: real, spanDelta: 0.025)
             }
         }
-        .sheet(isPresented: $showManualIPSheet) {
-            ManualIPSheet(manager: manager, licenseManager: licenseManager)
-                .environment(\.layoutDirection, .rightToLeft)
-                .preferredColorScheme(.dark)
+        .sheet(isPresented: $showPairingSheet) {
+            PairingSetupSheet(
+                manager: manager,
+                onPickFile: {
+                    showPairingSheet = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                        showPairingFileImporter = true
+                    }
+                }
+            )
+            .environment(\.layoutDirection, .rightToLeft)
+            .preferredColorScheme(.dark)
+        }
+        .sheet(isPresented: $showHiddenDeveloperSheet) {
+            HiddenDeveloperSheet(
+                manager: manager,
+                licenseManager: licenseManager,
+                onImportPairing: {
+                    showHiddenDeveloperSheet = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                        showPairingFileImporter = true
+                    }
+                }
+            )
+            .environment(\.layoutDirection, .rightToLeft)
+            .preferredColorScheme(.dark)
         }
         .sheet(isPresented: $showSavedLocationsSheet) {
             SavedLocationsSheet(manager: manager) { location in
@@ -219,6 +146,134 @@ struct ContentView: View {
             .environment(\.layoutDirection, .rightToLeft)
             .preferredColorScheme(.dark)
         }
+        .fileImporter(
+            isPresented: $showPairingFileImporter,
+            allowedContentTypes: [.propertyList, .xml, .data],
+            allowsMultipleSelection: false
+        ) { result in
+            handlePairingImportResult(result)
+        }
+        .alert("حالة ملف الاقتران", isPresented: Binding(
+            get: { pairingAlertMessage != nil },
+            set: { if !$0 { pairingAlertMessage = nil } }
+        )) {
+            Button("حسناً", role: .cancel) {
+                pairingAlertMessage = nil
+            }
+        } message: {
+            Text(pairingAlertMessage ?? "")
+        }
+    }
+
+    // MARK: - Map Layer
+
+    private var mapLayer: some View {
+        MapReader { proxy in
+            Map(position: $cameraPosition) {
+                UserAnnotation()
+
+                if manager.mode == .route, let routeStart = manager.routeStartCoordinate {
+                    MapPolyline(coordinates: [routeStart, manager.targetCoordinate])
+                        .stroke(
+                            Color.r6x9PurpleAccent,
+                            style: StrokeStyle(lineWidth: 4, lineCap: .round, dash: [8, 6])
+                        )
+                }
+
+                Annotation("الهدف", coordinate: manager.targetCoordinate) {
+                    TargetMapPin(isActive: manager.isSpoofing)
+                }
+
+                if manager.mode == .route, let spoofed = manager.spoofedCoordinate {
+                    Annotation("الموقع الحالي", coordinate: spoofed) {
+                        SpoofActiveDot()
+                    }
+                }
+            }
+            .mapStyle(mapStyleOption.style)
+            .mapControls {
+                MapCompass()
+            }
+            .onTapGesture(coordinateSpace: .local) { screenPoint in
+                isSearchFocused = false
+                showSearchResults = false
+                if let coordinate = proxy.convert(screenPoint, from: .local) {
+                    manager.selectTarget(coordinate)
+                }
+            }
+        }
+        .ignoresSafeArea()
+    }
+
+    // MARK: - Overlay Controls Layer
+
+    private var controlsOverlayLayer: some View {
+        VStack(spacing: 10) {
+            topBarSection
+            infoBarSection
+
+            if showSearchResults && !searchResults.isEmpty {
+                searchResultsDropdown
+            }
+
+            Spacer()
+
+            HStack(alignment: .bottom) {
+                if manager.mode == .joystick {
+                    draggableJoystickContainer
+                }
+                Spacer()
+                floatingSideButtons
+            }
+            .padding(.bottom, 6)
+
+            bottomControlCard
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
+    }
+
+    @ViewBuilder
+    private var resetAlertLayer: some View {
+        if manager.showResetAlert {
+            ResetLocationAlertOverlay(
+                countdown: manager.resetCountdown,
+                distanceKm: manager.formattedDistanceKm,
+                onDismiss: {
+                    manager.dismissResetAlert()
+                }
+            )
+            .transition(.opacity.combined(with: .scale(scale: 0.95)))
+            .zIndex(100)
+        }
+    }
+
+    private var draggableJoystickContainer: some View {
+        JoystickView(
+            vector: $manager.joystickVector,
+            isSpoofing: manager.isSpoofing
+        )
+        .offset(
+            x: joystickContainerOffset.width + joystickContainerDrag.width,
+            y: joystickContainerOffset.height + joystickContainerDrag.height
+        )
+        .simultaneousGesture(
+            DragGesture()
+                .onChanged { value in
+                    if value.startLocation.y < 24 {
+                        joystickContainerDrag = value.translation
+                    }
+                }
+                .onEnded { value in
+                    if value.startLocation.y < 24 {
+                        joystickContainerOffset.width += value.translation.width
+                        joystickContainerOffset.height += value.translation.height
+                    }
+                    joystickContainerDrag = .zero
+                }
+        )
+        .transition(.scale.combined(with: .opacity))
     }
 
     // MARK: - Top Bar
@@ -226,22 +281,22 @@ struct ContentView: View {
     private var topBarSection: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                // Connection Status Pill
+                // On-Device Engine Status Pill (Zero IP / Zero PC config)
                 Button {
-                    showManualIPSheet = true
+                    showPairingSheet = true
                 } label: {
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(manager.isConnected ? Color.green : Color.orange)
+                            .fill(manager.isEngineReady ? Color.green : Color.orange)
                             .frame(width: 9, height: 9)
-                            .shadow(color: (manager.isConnected ? Color.green : Color.orange).opacity(0.8), radius: 4)
+                            .shadow(color: (manager.isEngineReady ? Color.green : Color.orange).opacity(0.8), radius: 4)
 
-                        Text(manager.connectionStatusText)
+                        Text(manager.engineStatusText)
                             .font(.caption.weight(.semibold))
                             .foregroundColor(.white)
                             .lineLimit(1)
 
-                        Image(systemName: "wifi")
+                        Image(systemName: manager.isEngineReady ? "antenna.radiowaves.left.and.right" : "doc.badge.plus")
                             .font(.caption2.weight(.bold))
                             .foregroundColor(.r6x9PurpleAccent)
                     }
@@ -250,7 +305,7 @@ struct ContentView: View {
                     .background(Color.midnightBlue.opacity(0.94))
                     .overlay(
                         Capsule()
-                            .stroke(manager.isConnected ? Color.r6x9PurpleAccent.opacity(0.7) : Color.black, lineWidth: 1.2)
+                            .stroke(manager.isEngineReady ? Color.r6x9PurpleAccent.opacity(0.7) : Color.black, lineWidth: 1.2)
                     )
                     .clipShape(Capsule())
                     .shadow(color: .black.opacity(0.45), radius: 6, y: 3)
@@ -258,7 +313,7 @@ struct ContentView: View {
 
                 Spacer()
 
-                // App Brand Badge
+                // R6X9 Brand Badge (Long-press opens hidden developer diagnostics menu)
                 Text("R6X9")
                     .font(.caption.weight(.black))
                     .tracking(1.6)
@@ -271,6 +326,9 @@ struct ContentView: View {
                             .stroke(Color.r6x9Purple.opacity(0.9), lineWidth: 1.2)
                     )
                     .clipShape(Capsule())
+                    .onLongPressGesture(minimumDuration: 1.5) {
+                        showHiddenDeveloperSheet = true
+                    }
 
                 // Favorites & Recents Sheet Button
                 Button {
@@ -448,7 +506,6 @@ struct ContentView: View {
 
             Spacer()
 
-            // Bookmark Favorite Toggle Button
             Button {
                 manager.toggleFavoriteForCurrentTarget()
             } label: {
@@ -487,7 +544,6 @@ struct ContentView: View {
 
     private var floatingSideButtons: some View {
         VStack(spacing: 10) {
-            // Cycle Map Style (Standard -> Imagery -> Hybrid)
             Button {
                 mapStyleOption = mapStyleOption.next()
             } label: {
@@ -510,7 +566,6 @@ struct ContentView: View {
             }
             .accessibilityLabel("تبديل نمط الخريطة")
 
-            // Jump to Real GPS Location
             Button {
                 if let real = manager.realCoordinate {
                     centerMap(on: real, spanDelta: 0.015)
@@ -536,126 +591,10 @@ struct ContentView: View {
 
     private var bottomControlCard: some View {
         VStack(spacing: 12) {
-            // Segmented Mode Picker
-            HStack(spacing: 6) {
-                ForEach(SpoofMode.allCases) { modeOption in
-                    let isSelected = manager.mode == modeOption
-                    Button {
-                        manager.handleModeChange(to: modeOption)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: modeOption.iconName)
-                                .font(.caption.weight(.bold))
-                            Text(modeOption.rawValue)
-                                .font(.subheadline.weight(.bold))
-                        }
-                        .foregroundColor(isSelected ? .white : .gray)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(
-                            Group {
-                                if isSelected {
-                                    LinearGradient(
-                                        colors: [Color.r6x9Purple, Color.r6x9PurpleAccent],
-                                        startPoint: .leading,
-                                        endPoint: .trailing
-                                    )
-                                } else {
-                                    Color.black.opacity(0.65)
-                                }
-                            }
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    }
-                }
-            }
-            .padding(4)
-            .background(Color.black.opacity(0.75))
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-
-            // Speed Slider (5 - 120 km/h)
-            VStack(spacing: 4) {
-                HStack {
-                    Label("السرعة", systemImage: "speedometer")
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(.gray)
-
-                    Spacer()
-
-                    Text("\(Int(manager.speedKmh)) كم/ساعة")
-                        .font(.caption.weight(.bold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.black.opacity(0.7))
-                        .clipShape(Capsule())
-                }
-
-                Slider(value: $manager.speedKmh, in: 5...120, step: 1)
-                    .tint(.r6x9PurpleAccent)
-            }
-
-            // Primary Start / Stop Spoofing Button
-            Button {
-                isSearchFocused = false
-                showSearchResults = false
-                manager.toggleSpoofing()
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: manager.isSpoofing ? "stop.circle.fill" : "play.circle.fill")
-                        .font(.title3.weight(.bold))
-
-                    Text(manager.isSpoofing ? "إيقاف التزوير والعودة للحقيقي" : "بدء التزوير الآن")
-                        .font(.headline.weight(.bold))
-                }
-                .foregroundColor(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 14)
-                .background(
-                    Group {
-                        if manager.isSpoofing {
-                            LinearGradient(
-                                colors: [Color(red: 0.72, green: 0.08, blue: 0.16), Color.red],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                        } else {
-                            LinearGradient(
-                                colors: [Color.r6x9Purple, Color.r6x9PurpleAccent],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                        }
-                    }
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(Color.white.opacity(0.15), lineWidth: 1)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .shadow(
-                    color: (manager.isSpoofing ? Color.red : Color.r6x9PurpleAccent).opacity(0.45),
-                    radius: 10,
-                    y: 4
-                )
-            }
-            // Minimal Dark-Mode R6X9 Credit Footer
-            HStack {
-                Text("R6X9")
-                    .font(.system(size: 10, weight: .black, design: .monospaced))
-                    .tracking(1.5)
-                    .foregroundColor(.r6x9PurpleAccent.opacity(0.85))
-
-                Text("•")
-                    .font(.system(size: 10))
-                    .foregroundColor(.gray.opacity(0.5))
-
-                Text(licenseManager.remainingDisplay.isEmpty ? "Protected Engine" : "المتبقي: \(licenseManager.remainingDisplay)")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundColor(.white.opacity(0.45))
-                    .lineLimit(1)
-            }
-            .padding(.top, 2)
+            modePickerRow
+            speedSliderRow
+            primarySpoofButton
+            creditFooterRow
         }
         .padding(14)
         .background(Color.midnightBlue.opacity(0.96))
@@ -665,6 +604,132 @@ struct ContentView: View {
         )
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
         .shadow(color: .black.opacity(0.65), radius: 14, y: 6)
+    }
+
+    private var modePickerRow: some View {
+        HStack(spacing: 6) {
+            ForEach(SpoofMode.allCases) { modeOption in
+                let isSelected = manager.mode == modeOption
+                Button {
+                    manager.handleModeChange(to: modeOption)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: modeOption.iconName)
+                            .font(.caption.weight(.bold))
+                        Text(modeOption.rawValue)
+                            .font(.subheadline.weight(.bold))
+                    }
+                    .foregroundColor(isSelected ? .white : .gray)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 9)
+                    .background(
+                        Group {
+                            if isSelected {
+                                LinearGradient(
+                                    colors: [Color.r6x9Purple, Color.r6x9PurpleAccent],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            } else {
+                                Color.black.opacity(0.65)
+                            }
+                        }
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+            }
+        }
+        .padding(4)
+        .background(Color.black.opacity(0.75))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var speedSliderRow: some View {
+        VStack(spacing: 4) {
+            HStack {
+                Label("السرعة", systemImage: "speedometer")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.gray)
+
+                Spacer()
+
+                Text("\(Int(manager.speedKmh)) كم/ساعة")
+                    .font(.caption.weight(.bold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Color.black.opacity(0.7))
+                    .clipShape(Capsule())
+            }
+
+            Slider(value: $manager.speedKmh, in: 5...120, step: 1)
+                .tint(.r6x9PurpleAccent)
+        }
+    }
+
+    private var primarySpoofButton: some View {
+        Button {
+            isSearchFocused = false
+            showSearchResults = false
+            manager.toggleSpoofing()
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: manager.isSpoofing ? "stop.circle.fill" : "location.north.circle.fill")
+                    .font(.title3.weight(.bold))
+
+                Text(manager.isSpoofing ? "إيقاف التثبيت والعودة للحقيقي" : "تثبيت الموقع الآن")
+                    .font(.headline.weight(.bold))
+            }
+            .foregroundColor(.white)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 14)
+            .background(
+                Group {
+                    if manager.isSpoofing {
+                        LinearGradient(
+                            colors: [Color(red: 0.72, green: 0.08, blue: 0.16), Color.red],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    } else {
+                        LinearGradient(
+                            colors: [Color.r6x9Purple, Color.r6x9PurpleAccent],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    }
+                }
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(Color.white.opacity(0.15), lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .shadow(
+                color: (manager.isSpoofing ? Color.red : Color.r6x9PurpleAccent).opacity(0.45),
+                radius: 10,
+                y: 4
+            )
+        }
+    }
+
+    private var creditFooterRow: some View {
+        HStack {
+            Text("R6X9")
+                .font(.system(size: 10, weight: .black, design: .monospaced))
+                .tracking(1.5)
+                .foregroundColor(.r6x9PurpleAccent.opacity(0.85))
+
+            Text("•")
+                .font(.system(size: 10))
+                .foregroundColor(.gray.opacity(0.5))
+
+            Text(licenseManager.remainingDisplay.isEmpty ? "5G / Wi-Fi Direct" : "المتبقي: \(licenseManager.remainingDisplay)")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundColor(.white.opacity(0.45))
+                .lineLimit(1)
+        }
+        .padding(.top, 2)
     }
 
     // MARK: - Actions
@@ -677,6 +742,21 @@ struct ContentView: View {
                     span: MKCoordinateSpan(latitudeDelta: spanDelta, longitudeDelta: spanDelta)
                 )
             )
+        }
+    }
+
+    private func handlePairingImportResult(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            do {
+                try manager.importPairingFile(from: url)
+                pairingAlertMessage = "تم استيراد ملف pairing.plist وتفعيله بنجاح. يمكنك الآن تثبيت الموقع مباشرة عبر 5G أو Wi-Fi."
+            } catch {
+                pairingAlertMessage = error.localizedDescription
+            }
+        case .failure(let error):
+            pairingAlertMessage = "تعذر فتح الملف: \(error.localizedDescription)"
         }
     }
 
@@ -819,7 +899,6 @@ struct JoystickView: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            // Grab handle for repositioning the floating joystick
             Capsule()
                 .fill(Color.white.opacity(0.35))
                 .frame(width: 34, height: 4)
@@ -837,7 +916,6 @@ struct JoystickView: View {
                             )
                     )
 
-                // Cardinal Indicators (physical LTR coordinates: N=top, S=bottom, E=right, W=left)
                 Image(systemName: "chevron.up")
                     .font(.caption2.weight(.bold))
                     .foregroundColor(.white.opacity(0.45))
@@ -858,7 +936,6 @@ struct JoystickView: View {
                     .foregroundColor(.white.opacity(0.45))
                     .offset(x: outerRadius - 12)
 
-                // Draggable Thumb Knob
                 Circle()
                     .fill(
                         LinearGradient(
@@ -938,7 +1015,6 @@ private struct ResetLocationAlertOverlay: View {
                         .foregroundColor(.white)
                 }
 
-                // Circular 5-second countdown indicator
                 ZStack {
                     Circle()
                         .stroke(Color.black, lineWidth: 8)
@@ -969,7 +1045,7 @@ private struct ResetLocationAlertOverlay: View {
                         .foregroundColor(.orange)
                         .multilineTextAlignment(.center)
 
-                    Text("لضمان استقرار التزوير وعدم ارتداد الإشارة، قم بإيقاف خدمات الموقع (Location Services) ثم إعادة تشغيلها الآن.")
+                    Text("لضمان استقرار التثبيت وعدم ارتداد الإشارة، قم بإيقاف خدمات الموقع (Location Services) ثم إعادة تشغيلها الآن.")
                         .font(.footnote)
                         .foregroundColor(.white.opacity(0.88))
                         .multilineTextAlignment(.center)
@@ -1004,178 +1080,47 @@ private struct ResetLocationAlertOverlay: View {
     }
 }
 
-// MARK: - Manual IP & Connection Sheet
+// MARK: - Plug-and-Play On-Device Pairing Sheet (Zero IP / Zero PC)
 
-private struct ManualIPSheet: View {
+private struct PairingSetupSheet: View {
     @ObservedObject var manager: LocationBridgeManager
-    @ObservedObject var licenseManager: LicenseManager
+    let onPickFile: () -> Void
     @Environment(\.dismiss) private var dismiss
-
-    @State private var ipDraft: String = ""
 
     var body: some View {
         NavigationStack {
             ZStack {
                 Color.midnightBlue.ignoresSafeArea()
 
-                ScrollView {
-                    VStack(spacing: 16) {
-                        // Current Status Card
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Circle()
-                                    .fill(manager.isConnected ? Color.green : Color.orange)
-                                    .frame(width: 10, height: 10)
-                                Text(manager.connectionStatusText)
-                                    .font(.headline)
-                                    .foregroundColor(.white)
-                                Spacer()
-                            }
+                VStack(spacing: 18) {
+                    statusCard
+                    importPairingButton
 
-                            Text("الخدمة التلقائية: _r6x9._tcp • المنفذ: 8765")
-                                .font(.caption)
-                                .foregroundColor(.gray)
-
-                            if let discovered = manager.discoveredServiceName {
-                                Text("الجسر المكتشف: \(discovered)")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundColor(.r6x9PurpleAccent)
-                            }
-
-                            if !licenseManager.remainingDisplay.isEmpty {
-                                Text("الاشتراك نشط • المتبقي: \(licenseManager.remainingDisplay)")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundColor(.green.opacity(0.9))
-                            }
-
-                            if let err = manager.lastNetworkError, !err.isEmpty {
-                                Text(err)
-                                    .font(.caption2)
-                                    .foregroundColor(.orange)
-                                    .lineLimit(2)
-                            }
-                        }
-                        .padding(14)
-                        .background(Color.black.opacity(0.6))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(Color.r6x9Purple.opacity(0.5), lineWidth: 1)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-
-                        // Manual IP Entry
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("عنوان IP اليدوي لجسر R6X9 (اختياري)")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundColor(.white)
-
-                            TextField("192.168.1.100", text: $ipDraft)
-                                .keyboardType(.decimalPad)
-                                .autocorrectionDisabled()
-                                .textInputAutocapitalization(.never)
-                                .environment(\.layoutDirection, .leftToRight)
-                                .font(.system(.body, design: .monospaced))
-                                .foregroundColor(.white)
-                                .padding(12)
-                                .background(Color.black.opacity(0.75))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .stroke(Color.r6x9PurpleAccent.opacity(0.6), lineWidth: 1)
-                                )
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        }
-
-                        // Optional TLS Encryption Toggle
-                        Toggle(isOn: Binding(
-                            get: { manager.useTLS },
-                            set: { manager.setUseTLS($0) }
-                        )) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("تشفير الاتصال عبر SSL/TLS")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundColor(.white)
-                                Text("يتطلب تشغيل الجسر بوضع --tls وتثبيت ملف R6X9_SSL_Profile")
-                                    .font(.caption2)
-                                    .foregroundColor(.gray)
-                            }
-                        }
-                        .tint(.r6x9PurpleAccent)
-                        .padding(12)
-                        .background(Color.black.opacity(0.55))
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                        // Primary Save & Connect Button
-                        Button {
-                            manager.saveManualIP(ipDraft)
-                            dismiss()
-                        } label: {
-                            Text("حفظ والاتصال اليدوي")
-                                .font(.headline)
-                                .foregroundColor(.white)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 13)
-                                .background(
-                                    LinearGradient(
-                                        colors: [Color.r6x9Purple, Color.r6x9PurpleAccent],
-                                        startPoint: .leading,
-                                        endPoint: .trailing
-                                    )
-                                )
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        }
-
-                        // Switch Back to Auto-Discovery
-                        Button {
-                            manager.enableAutoDiscovery()
-                            dismiss()
-                        } label: {
-                            HStack {
-                                Image(systemName: "dot.radiowaves.left.and.right")
-                                Text("استخدام الاكتشاف التلقائي (Bonjour)")
-                            }
-                            .font(.subheadline.weight(.bold))
+                    Button {
+                        manager.refreshOnDeviceEngine()
+                    } label: {
+                        Label("إعادة فحص المحرك المحلي", systemImage: "arrow.clockwise")
+                            .font(.subheadline.weight(.semibold))
                             .foregroundColor(.r6x9PurpleAccent)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 12)
-                            .background(Color.black.opacity(0.65))
+                            .background(Color.black.opacity(0.6))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .stroke(Color.r6x9PurpleAccent.opacity(0.7), lineWidth: 1)
+                                    .stroke(Color.r6x9PurpleAccent.opacity(0.6), lineWidth: 1)
                             )
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        }
-
-                        HStack(spacing: 16) {
-                            Button {
-                                manager.reconnect()
-                            } label: {
-                                Label("إعادة الاتصال", systemImage: "arrow.clockwise")
-                                    .font(.footnote.weight(.semibold))
-                                    .foregroundColor(.gray)
-                            }
-
-                            Spacer()
-
-                            Button {
-                                dismiss()
-                                licenseManager.logoutAndLock()
-                            } label: {
-                                Label("تسجيل الخروج", systemImage: "lock.fill")
-                                    .font(.footnote.weight(.semibold))
-                                    .foregroundColor(.red.opacity(0.9))
-                            }
-                        }
-                        .padding(.top, 4)
-
-                        Text("R6X9 • Secure GPS Bridge")
-                            .font(.system(.caption2, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.35))
-                            .padding(.top, 6)
                     }
-                    .padding(18)
+
+                    Spacer()
+
+                    Text("R6X9 • On-Device 5G / Wi-Fi Engine")
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.35))
                 }
+                .padding(18)
             }
-            .navigationTitle("إعدادات جسر R6X9")
+            .navigationTitle("محرك الموقع المباشر")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1185,11 +1130,192 @@ private struct ManualIPSheet: View {
                     .foregroundColor(.r6x9PurpleAccent)
                 }
             }
-            .onAppear {
-                ipDraft = manager.manualIP
+        }
+        .presentationDetents([.medium])
+    }
+
+    private var statusCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(manager.isEngineReady ? Color.green : Color.orange)
+                    .frame(width: 10, height: 10)
+                Text(manager.engineStatusText)
+                    .font(.headline)
+                    .foregroundColor(.white)
+                Spacer()
+            }
+
+            if !manager.engineNote.isEmpty {
+                Text(manager.engineNote)
+                    .font(.caption)
+                    .foregroundColor(.white.opacity(0.8))
+            }
+
+            if let pairing = manager.pairingInfo {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.seal.fill")
+                        .foregroundColor(.green)
+                    Text("ملف الاقتران محفوظ: \(pairing.shortUDID)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.green)
+                }
+            }
+        }
+        .padding(14)
+        .background(Color.black.opacity(0.6))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.r6x9Purple.opacity(0.55), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var importPairingButton: some View {
+        Button(action: onPickFile) {
+            HStack(spacing: 8) {
+                Image(systemName: "doc.badge.plus")
+                    .font(.headline)
+                Text(manager.pairingInfo == nil ? "استيراد ملف pairing.plist" : "تحديث ملف pairing.plist")
+                    .font(.headline.weight(.bold))
+            }
+            .foregroundColor(.white)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 14)
+            .background(
+                LinearGradient(
+                    colors: [Color.r6x9Purple, Color.r6x9PurpleAccent],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        }
+    }
+}
+
+// MARK: - Hidden Developer Diagnostics Sheet (Long-Press R6X9 Logo)
+
+private struct HiddenDeveloperSheet: View {
+    @ObservedObject var manager: LocationBridgeManager
+    @ObservedObject var licenseManager: LicenseManager
+    let onImportPairing: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color.midnightBlue.ignoresSafeArea()
+
+                ScrollView {
+                    VStack(spacing: 14) {
+                        diagnosticsCard
+                        licenseCard
+                        actionsSection
+                    }
+                    .padding(18)
+                }
+            }
+            .navigationTitle("R6X9 Developer Menu")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("إغلاق") {
+                        dismiss()
+                    }
+                    .foregroundColor(.r6x9PurpleAccent)
+                }
             }
         }
         .presentationDetents([.medium, .large])
+    }
+
+    private var diagnosticsCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("On-Device Engine")
+                .font(.caption.weight(.bold))
+                .foregroundColor(.r6x9PurpleAccent)
+
+            Text(manager.engineDiagnosticText)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundColor(.white)
+                .environment(\.layoutDirection, .leftToRight)
+
+            if let pairing = manager.pairingInfo {
+                Text("Pairing UDID: \(pairing.udid)")
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundColor(.gray)
+                    .environment(\.layoutDirection, .leftToRight)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(Color.black.opacity(0.65))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var licenseCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Subscription & HWID")
+                .font(.caption.weight(.bold))
+                .foregroundColor(.r6x9PurpleAccent)
+
+            Text("HWID: \(licenseManager.deviceID)")
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundColor(.gray)
+                .environment(\.layoutDirection, .leftToRight)
+
+            if !licenseManager.remainingDisplay.isEmpty {
+                Text("المتبقي: \(licenseManager.remainingDisplay)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.green)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(Color.black.opacity(0.65))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var actionsSection: some View {
+        VStack(spacing: 10) {
+            Button(action: onImportPairing) {
+                Label("استيراد / استبدال pairing.plist", systemImage: "doc.badge.plus")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(Color.r6x9Purple)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            if manager.pairingInfo != nil {
+                Button {
+                    manager.removePairingFile()
+                } label: {
+                    Label("حذف ملف pairing.plist", systemImage: "trash")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.orange)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(Color.black.opacity(0.6))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+            }
+
+            Button {
+                dismiss()
+                licenseManager.logoutAndLock()
+            } label: {
+                Label("تسجيل الخروج وقفل التطبيق", systemImage: "lock.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.red)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(Color.black.opacity(0.6))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+        }
     }
 }
 

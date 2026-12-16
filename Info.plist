@@ -22,19 +22,15 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
 	<key>NSAppTransportSecurity</key>
 	<dict>
-		<key>NSAllowsArbitraryLoads</key>
-		<true/>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
-	<key>NSBonjourServices</key>
-	<array>
-		<string>_r6x9._tcp</string>
-	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>يحتاج تطبيق R6X9 إلى الوصول إلى الشبكة المحلية لاكتشاف جسر R6X9 والاتصال به تلقائياً.</string>
+	<string>يحتاج تطبيق R6X9 للوصول إلى النفق المحلي على الجهاز لتشغيل محاكاة الموقع مباشرة عبر شبكات 5G و Wi-Fi.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>يحتاج تطبيق R6X9 إلى موقعك الحالي لعرضه على الخريطة وحساب المسافة بين الموقع الحقيقي والموقع المستهدف.</string>
 	<key>UIApplicationSceneManifest</key>
@@ -42,6 +38,8 @@
 		<key>UIApplicationSupportsMultipleScenes</key>
 		<false/>
 	</dict>
+	<key>UIFileSharingEnabled</key>
+	<true/>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UIRequiredDeviceCapabilities</key>
