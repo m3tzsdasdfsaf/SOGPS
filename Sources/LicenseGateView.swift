@@ -348,7 +348,6 @@ struct LicenseGateView: View {
         ZStack {
             midnightBlue.ignoresSafeArea()
 
-            // Ambient purple glow
             RadialGradient(
                 colors: [Color.purple.opacity(0.24), Color.clear],
                 center: .top,
@@ -358,210 +357,231 @@ struct LicenseGateView: View {
             .ignoresSafeArea()
 
             if licenseManager.isCheckingOnLaunch {
-                VStack(spacing: 16) {
-                    brandEmblem
-                    ProgressView()
-                        .tint(.purple)
-                        .scaleEffect(1.2)
-                    Text("جاري التحقق من الاشتراك وحماية التطبيق...")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundColor(.white.opacity(0.85))
-                }
+                checkingView
             } else {
-                ScrollView {
-                    VStack(spacing: 22) {
-                        Spacer(minLength: 28)
+                activationScrollView
+            }
+        }
+    }
 
-                        brandEmblem
+    private var checkingView: some View {
+        VStack(spacing: 16) {
+            brandEmblem
+            ProgressView()
+                .tint(.purple)
+                .scaleEffect(1.2)
+            Text("جاري التحقق من الاشتراك وحماية التطبيق...")
+                .font(.subheadline.weight(.semibold))
+                .foregroundColor(.white.opacity(0.85))
+        }
+    }
 
-                        VStack(spacing: 6) {
-                            Text("تفعيل اشتراك R6X9")
-                                .font(.title2.weight(.black))
-                                .foregroundColor(.white)
+    private var activationScrollView: some View {
+        ScrollView {
+            VStack(spacing: 22) {
+                Spacer(minLength: 28)
+                brandEmblem
+                headerTitleSection
+                activationCard
+                Spacer(minLength: 20)
+                Text("R6X9 • Protected Security Engine")
+                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                    .foregroundColor(.white.opacity(0.4))
+                    .padding(.bottom, 12)
+            }
+            .padding(.horizontal, 20)
+        }
+    }
 
-                            Text("أدخل مفتاح التفعيل المرتبط بجهازك للمتابعة")
-                                .font(.footnote)
-                                .foregroundColor(.gray)
-                                .multilineTextAlignment(.center)
-                        }
+    private var headerTitleSection: some View {
+        VStack(spacing: 6) {
+            Text("تفعيل اشتراك R6X9")
+                .font(.title2.weight(.black))
+                .foregroundColor(.white)
 
-                        // Activation Card
-                        VStack(spacing: 14) {
-                            // License Key Input + Quick Paste Button
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("مفتاح التفعيل (License Key)")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundColor(.gray)
+            Text("أدخل مفتاح التفعيل المرتبط بجهازك للمتابعة")
+                .font(.footnote)
+                .foregroundColor(.gray)
+                .multilineTextAlignment(.center)
+        }
+    }
 
-                                HStack(spacing: 8) {
-                                    TextField("R6X9-XXXX-XXXX-XXXX", text: $licenseManager.licenseKeyInput)
-                                        .font(.system(.subheadline, design: .monospaced).weight(.semibold))
-                                        .foregroundColor(.white)
-                                        .autocorrectionDisabled()
-                                        .textInputAutocapitalization(.characters)
-                                        .environment(\.layoutDirection, .leftToRight)
-                                        .tint(.purple)
+    private var activationCard: some View {
+        VStack(spacing: 14) {
+            licenseKeyInputSection
+            serverConfigSection
+            errorBanner
+            activateButton
+            deviceIDRow
+        }
+        .padding(18)
+        .background(Color.black.opacity(0.55))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(Color.purple.opacity(0.45), lineWidth: 1.5)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .shadow(color: .black.opacity(0.6), radius: 14, y: 6)
+    }
 
-                                    Button {
-                                        licenseManager.pasteFromClipboard()
-                                    } label: {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: "doc.on.clipboard.fill")
-                                                .font(.caption)
-                                            Text("لصق")
-                                                .font(.caption.weight(.bold))
-                                        }
-                                        .foregroundColor(.white)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 7)
-                                        .background(Color.purple.opacity(0.35))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                                .stroke(Color.purple.opacity(0.7), lineWidth: 1)
-                                        )
-                                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                    }
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 11)
-                                .background(Color.black.opacity(0.78))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                        .stroke(Color.purple.opacity(0.55), lineWidth: 1.2)
-                                )
-                                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-                            }
+    private var licenseKeyInputSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("مفتاح التفعيل (License Key)")
+                .font(.caption.weight(.bold))
+                .foregroundColor(.gray)
 
-                            // Server URL Toggle & Config
-                            DisclosureGroup(
-                                isExpanded: $showServerConfig,
-                                content: {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        TextField("http://192.168.1.100:5050", text: $licenseManager.serverURL)
-                                            .font(.system(.caption, design: .monospaced))
-                                            .foregroundColor(.white)
-                                            .keyboardType(.URL)
-                                            .autocorrectionDisabled()
-                                            .textInputAutocapitalization(.never)
-                                            .environment(\.layoutDirection, .leftToRight)
-                                            .padding(10)
-                                            .background(Color.black.opacity(0.75))
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                    .stroke(Color.white.opacity(0.15), lineWidth: 1)
-                                            )
-                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            HStack(spacing: 8) {
+                TextField("R6X9-XXXX-XXXX-XXXX", text: $licenseManager.licenseKeyInput)
+                    .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                    .foregroundColor(.white)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.characters)
+                    .environment(\.layoutDirection, .leftToRight)
+                    .tint(.purple)
 
-                                        Text("عنوان خادم التفعيل (الافتراضي المنفذ 5050)")
-                                            .font(.caption2)
-                                            .foregroundColor(.gray)
-                                    }
-                                    .padding(.top, 6)
-                                },
-                                label: {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: "server.rack")
-                                            .foregroundColor(.purple)
-                                        Text("إعدادات خادم التفعيل")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundColor(.white.opacity(0.85))
-                                    }
-                                }
-                            )
-                            .tint(.purple)
-
-                            // Error Banner
-                            if let error = licenseManager.errorMessage, !error.isEmpty {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "exclamationmark.shield.fill")
-                                        .foregroundColor(.orange)
-                                    Text(error)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundColor(.orange)
-                                        .multilineTextAlignment(.leading)
-                                    Spacer()
-                                }
-                                .padding(10)
-                                .background(Color.orange.opacity(0.12))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .stroke(Color.orange.opacity(0.45), lineWidth: 1)
-                                )
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            }
-
-                            // Primary Activate Button
-                            Button {
-                                licenseManager.activateCurrentKey()
-                            } label: {
-                                HStack(spacing: 8) {
-                                    if licenseManager.isSubmitting {
-                                        ProgressView()
-                                            .tint(.white)
-                                    } else {
-                                        Image(systemName: "checkmark.shield.fill")
-                                            .font(.headline)
-                                    }
-                                    Text(licenseManager.isSubmitting ? "جاري التفعيل..." : "تفعيل الدخول")
-                                        .font(.headline.weight(.bold))
-                                }
-                                .foregroundColor(.white)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 14)
-                                .background(
-                                    LinearGradient(
-                                        colors: [r6x9Purple, Color.purple],
-                                        startPoint: .leading,
-                                        endPoint: .trailing
-                                    )
-                                )
-                                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-                                .shadow(color: Color.purple.opacity(0.45), radius: 10, y: 4)
-                            }
-                            .disabled(licenseManager.isSubmitting)
-
-                            // Device HWID Strip
-                            Button {
-                                licenseManager.copyDeviceID()
-                                copiedDeviceFeedback = true
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                                    copiedDeviceFeedback = false
-                                }
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: copiedDeviceFeedback ? "checkmark.circle.fill" : "iphone.gen3")
-                                        .font(.caption)
-                                        .foregroundColor(copiedDeviceFeedback ? .green : .gray)
-                                    Text(copiedDeviceFeedback ? "تم نسخ معرّف الجهاز" : "HWID: \(licenseManager.deviceID)")
-                                        .font(.system(.caption2, design: .monospaced))
-                                        .foregroundColor(.gray)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                        .environment(\.layoutDirection, .leftToRight)
-                                }
-                                .padding(.top, 4)
-                            }
-                        }
-                        .padding(18)
-                        .background(Color.black.opacity(0.55))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                .stroke(Color.purple.opacity(0.45), lineWidth: 1.5)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                        .shadow(color: .black.opacity(0.6), radius: 14, y: 6)
-
-                        Spacer(minLength: 20)
-
-                        // Minimal Dark-Mode R6X9 Credit Footer
-                        Text("R6X9 • Protected Security Engine")
-                            .font(.system(.caption2, design: .monospaced).weight(.semibold))
-                            .foregroundColor(.white.opacity(0.4))
-                            .padding(.bottom, 12)
+                Button {
+                    licenseManager.pasteFromClipboard()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "doc.on.clipboard.fill")
+                            .font(.caption)
+                        Text("لصق")
+                            .font(.caption.weight(.bold))
                     }
-                    .padding(.horizontal, 20)
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Color.purple.opacity(0.35))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .stroke(Color.purple.opacity(0.7), lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 }
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 11)
+            .background(Color.black.opacity(0.78))
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .stroke(Color.purple.opacity(0.55), lineWidth: 1.2)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        }
+    }
+
+    private var serverConfigSection: some View {
+        DisclosureGroup(
+            isExpanded: $showServerConfig,
+            content: {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("http://192.168.1.100:5050", text: $licenseManager.serverURL)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundColor(.white)
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .environment(\.layoutDirection, .leftToRight)
+                        .padding(10)
+                        .background(Color.black.opacity(0.75))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(Color.white.opacity(0.15), lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                    Text("عنوان خادم التفعيل (الافتراضي المنفذ 5050)")
+                        .font(.caption2)
+                        .foregroundColor(.gray)
+                }
+                .padding(.top, 6)
+            },
+            label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "server.rack")
+                        .foregroundColor(.purple)
+                    Text("إعدادات خادم التفعيل")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.white.opacity(0.85))
+                }
+            }
+        )
+        .tint(.purple)
+    }
+
+    @ViewBuilder
+    private var errorBanner: some View {
+        if let error = licenseManager.errorMessage, !error.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.shield.fill")
+                    .foregroundColor(.orange)
+                Text(error)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.orange)
+                    .multilineTextAlignment(.leading)
+                Spacer()
+            }
+            .padding(10)
+            .background(Color.orange.opacity(0.12))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(Color.orange.opacity(0.45), lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+    }
+
+    private var activateButton: some View {
+        Button {
+            licenseManager.activateCurrentKey()
+        } label: {
+            HStack(spacing: 8) {
+                if licenseManager.isSubmitting {
+                    ProgressView()
+                        .tint(.white)
+                } else {
+                    Image(systemName: "checkmark.shield.fill")
+                        .font(.headline)
+                }
+                Text(licenseManager.isSubmitting ? "جاري التفعيل..." : "تفعيل الدخول")
+                    .font(.headline.weight(.bold))
+            }
+            .foregroundColor(.white)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 14)
+            .background(
+                LinearGradient(
+                    colors: [r6x9Purple, Color.purple],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .shadow(color: Color.purple.opacity(0.45), radius: 10, y: 4)
+        }
+        .disabled(licenseManager.isSubmitting)
+    }
+
+    private var deviceIDRow: some View {
+        Button {
+            licenseManager.copyDeviceID()
+            copiedDeviceFeedback = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                copiedDeviceFeedback = false
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: copiedDeviceFeedback ? "checkmark.circle.fill" : "iphone.gen3")
+                    .font(.caption)
+                    .foregroundColor(copiedDeviceFeedback ? .green : .gray)
+                Text(copiedDeviceFeedback ? "تم نسخ معرّف الجهاز" : "HWID: \(licenseManager.deviceID)")
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundColor(.gray)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .environment(\.layoutDirection, .leftToRight)
+            }
+            .padding(.top, 4)
         }
     }
 
