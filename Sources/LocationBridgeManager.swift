@@ -172,7 +172,23 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
     // MARK: - On-Device Pairing & Engine Actions
 
     func importPairingFile(from url: URL) throws {
-        try onDeviceEngine.importPairingFile(from: url)
+        _ = try onDeviceEngine.importPairingFile(from: url)
+    }
+
+    func importPairingFileAsync(from url: URL, completion: @escaping (Result<PairingRecordInfo, Error>) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            do {
+                let record = try self.onDeviceEngine.importPairingFile(from: url)
+                DispatchQueue.main.async {
+                    completion(.success(record))
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    completion(.failure(error))
+                }
+            }
+        }
     }
 
     func removePairingFile() {

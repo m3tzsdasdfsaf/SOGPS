@@ -138,20 +138,34 @@ final class OnDeviceLocationEngine: ObservableObject {
         return folder.appendingPathComponent("pairing.plist")
     }
 
-    func importPairingFile(from sourceURL: URL) throws {
-        let scoped = sourceURL.startAccessingSecurityScopedResource()
+    @discardableResult
+    func importPairingFile(from sourceURL: URL) throws -> PairingRecordInfo {
+        let didStart = sourceURL.startAccessingSecurityScopedResource()
         defer {
-            if scoped {
+            if didStart {
                 sourceURL.stopAccessingSecurityScopedResource()
             }
         }
 
-        guard let rawData = try? Data(contentsOf: sourceURL), !rawData.isEmpty else {
+        // Read bytes immediately using NSFileCoordinator (safe for iCloud Drive & local Files providers)
+        var coordinatedError: NSError?
+        var readData: Data?
+        let coordinator = NSFileCoordinator()
+        coordinator.coordinate(readingItemAt: sourceURL, options: [.withoutChanges], error: &coordinatedError) { readableURL in
+            readData = try? Data(contentsOf: readableURL)
+        }
+
+        // Fallback direct read if coordinator did not populate data
+        if readData == nil {
+            readData = try? Data(contentsOf: sourceURL)
+        }
+
+        guard let rawData = readData, !rawData.isEmpty else {
             throw PairingImportError.unreadableFile
         }
 
+        // Copy bytes into Application Support/R6X9/pairing.plist immediately after validation
         let parsed = try parsePairingPlist(data: rawData, fileName: sourceURL.lastPathComponent)
-
         let destination = pairingStorageURL
         try rawData.write(to: destination, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
 
@@ -161,6 +175,7 @@ final class OnDeviceLocationEngine: ObservableObject {
         }
 
         refreshEngine()
+        return parsed
     }
 
     func removePairingFile() {

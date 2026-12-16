@@ -64,11 +64,25 @@ private struct SearchResultItem: Identifiable {
     let coordinate: CLLocationCoordinate2D
 }
 
+private enum ActiveMapSheet: Identifiable {
+    case pairingSetup
+    case hiddenDeveloper
+    case savedLocations
+
+    var id: Int {
+        switch self {
+        case .pairingSetup: return 0
+        case .hiddenDeveloper: return 1
+        case .savedLocations: return 2
+        }
+    }
+}
+
 // MARK: - Main ContentView
 
 struct ContentView: View {
     @ObservedObject var licenseManager: LicenseManager
-    @StateObject private var manager = LocationBridgeManager()
+    @ObservedObject var manager: LocationBridgeManager
 
     @State private var cameraPosition: MapCameraPosition = .region(
         MKCoordinateRegion(
@@ -85,11 +99,13 @@ struct ContentView: View {
     @State private var isSearching: Bool = false
     @FocusState private var isSearchFocused: Bool
 
-    @State private var showPairingSheet: Bool = false
-    @State private var showHiddenDeveloperSheet: Bool = false
-    @State private var showSavedLocationsSheet: Bool = false
+    @State private var activeSheet: ActiveMapSheet?
     @State private var showPairingFileImporter: Bool = false
+    @State private var pendingPairingPicker: Bool = false
+    @State private var isImportingPairing: Bool = false
+    @State private var pairingAlertTitle: String = "حالة ملف الاقتران"
     @State private var pairingAlertMessage: String?
+    @State private var pairingToastMessage: String?
 
     @State private var joystickContainerOffset: CGSize = .zero
     @State private var joystickContainerDrag: CGSize = .zero
@@ -99,61 +115,68 @@ struct ContentView: View {
             Color.midnightBlue.ignoresSafeArea()
             mapLayer
             controlsOverlayLayer
+            pairingToastLayer
             resetAlertLayer
         }
         .animation(.easeInOut(duration: 0.22), value: manager.mode)
         .animation(.easeInOut(duration: 0.22), value: manager.showResetAlert)
         .animation(.easeInOut(duration: 0.2), value: showSearchResults)
+        .animation(.easeInOut(duration: 0.22), value: pairingToastMessage)
         .onChange(of: manager.realCoordinate?.latitude) { _, _ in
             if !didCenterOnInitialRealLocation, let real = manager.realCoordinate {
                 didCenterOnInitialRealLocation = true
                 centerMap(on: real, spanDelta: 0.025)
             }
         }
-        .sheet(isPresented: $showPairingSheet) {
-            PairingSetupSheet(
-                manager: manager,
-                onPickFile: {
-                    showPairingSheet = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                        showPairingFileImporter = true
+        .sheet(
+            item: $activeSheet,
+            onDismiss: { openPendingPairingPickerIfNeeded() }
+        ) { sheet in
+            switch sheet {
+            case .pairingSetup:
+                PairingSetupSheet(
+                    manager: manager,
+                    onPickFile: {
+                        pendingPairingPicker = true
+                        activeSheet = nil
                     }
-                }
-            )
-            .environment(\.layoutDirection, .rightToLeft)
-            .preferredColorScheme(.dark)
-        }
-        .sheet(isPresented: $showHiddenDeveloperSheet) {
-            HiddenDeveloperSheet(
-                manager: manager,
-                licenseManager: licenseManager,
-                onImportPairing: {
-                    showHiddenDeveloperSheet = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                        showPairingFileImporter = true
+                )
+                .environment(\.layoutDirection, .rightToLeft)
+                .preferredColorScheme(.dark)
+
+            case .hiddenDeveloper:
+                HiddenDeveloperSheet(
+                    manager: manager,
+                    licenseManager: licenseManager,
+                    onImportPairing: {
+                        pendingPairingPicker = true
+                        activeSheet = nil
                     }
+                )
+                .environment(\.layoutDirection, .rightToLeft)
+                .preferredColorScheme(.dark)
+
+            case .savedLocations:
+                SavedLocationsSheet(manager: manager) { location in
+                    manager.selectTarget(location.coordinate, name: location.name)
+                    centerMap(on: location.coordinate, spanDelta: 0.015)
+                    activeSheet = nil
                 }
-            )
-            .environment(\.layoutDirection, .rightToLeft)
-            .preferredColorScheme(.dark)
-        }
-        .sheet(isPresented: $showSavedLocationsSheet) {
-            SavedLocationsSheet(manager: manager) { location in
-                manager.selectTarget(location.coordinate, name: location.name)
-                centerMap(on: location.coordinate, spanDelta: 0.015)
-                showSavedLocationsSheet = false
+                .environment(\.layoutDirection, .rightToLeft)
+                .preferredColorScheme(.dark)
             }
-            .environment(\.layoutDirection, .rightToLeft)
-            .preferredColorScheme(.dark)
         }
-        .fileImporter(
-            isPresented: $showPairingFileImporter,
-            allowedContentTypes: [.propertyList, .xml, .data],
-            allowsMultipleSelection: false
-        ) { result in
-            handlePairingImportResult(result)
-        }
-        .alert("حالة ملف الاقتران", isPresented: Binding(
+        .background(
+            Color.clear
+                .fileImporter(
+                    isPresented: $showPairingFileImporter,
+                    allowedContentTypes: [.propertyList, .xml, .data, .item],
+                    allowsMultipleSelection: false
+                ) { result in
+                    handlePairingImportResult(result)
+                }
+        )
+        .alert(pairingAlertTitle, isPresented: Binding(
             get: { pairingAlertMessage != nil },
             set: { if !$0 { pairingAlertMessage = nil } }
         )) {
@@ -235,6 +258,43 @@ struct ContentView: View {
     }
 
     @ViewBuilder
+    private var pairingToastLayer: some View {
+        if let toast = pairingToastMessage {
+            VStack {
+                HStack(spacing: 8) {
+                    if isImportingPairing {
+                        ProgressView()
+                            .tint(.r6x9PurpleAccent)
+                            .scaleEffect(0.85)
+                    } else {
+                        Image(systemName: "checkmark.seal.fill")
+                            .foregroundColor(.green)
+                    }
+                    Text(toast)
+                        .font(.caption.weight(.bold))
+                        .foregroundColor(.white)
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color.black.opacity(0.92))
+                .overlay(
+                    Capsule()
+                        .stroke(Color.r6x9PurpleAccent.opacity(0.8), lineWidth: 1.2)
+                )
+                .clipShape(Capsule())
+                .shadow(color: .black.opacity(0.6), radius: 10, y: 4)
+                .padding(.top, 12)
+                .padding(.horizontal, 16)
+
+                Spacer()
+            }
+            .transition(.move(edge: .top).combined(with: .opacity))
+            .zIndex(90)
+        }
+    }
+
+    @ViewBuilder
     private var resetAlertLayer: some View {
         if manager.showResetAlert {
             ResetLocationAlertOverlay(
@@ -283,7 +343,7 @@ struct ContentView: View {
             HStack(spacing: 8) {
                 // On-Device Engine Status Pill (Zero IP / Zero PC config)
                 Button {
-                    showPairingSheet = true
+                    activeSheet = .pairingSetup
                 } label: {
                     HStack(spacing: 6) {
                         Circle()
@@ -327,14 +387,14 @@ struct ContentView: View {
                     )
                     .clipShape(Capsule())
                     .onLongPressGesture(minimumDuration: 1.5) {
-                        showHiddenDeveloperSheet = true
+                        activeSheet = .hiddenDeveloper
                     }
 
                 // Favorites & Recents Sheet Button
                 Button {
                     isSearchFocused = false
                     showSearchResults = false
-                    showSavedLocationsSheet = true
+                    activeSheet = .savedLocations
                 } label: {
                     Image(systemName: "star.circle.fill")
                         .font(.title3)
@@ -745,18 +805,47 @@ struct ContentView: View {
         }
     }
 
+    private func openPendingPairingPickerIfNeeded() {
+        guard pendingPairingPicker else { return }
+        pendingPairingPicker = false
+        DispatchQueue.main.async {
+            showPairingFileImporter = true
+        }
+    }
+
     private func handlePairingImportResult(_ result: Result<[URL], Error>) {
         switch result {
         case .success(let urls):
             guard let url = urls.first else { return }
-            do {
-                try manager.importPairingFile(from: url)
-                pairingAlertMessage = "تم استيراد ملف pairing.plist وتفعيله بنجاح. يمكنك الآن تثبيت الموقع مباشرة عبر 5G أو Wi-Fi."
-            } catch {
+            importPairingURL(url)
+        case .failure(let error):
+            pairingAlertTitle = "تعذر اختيار الملف"
+            pairingAlertMessage = "تعذر فتح الملف: \(error.localizedDescription)"
+        }
+    }
+
+    private func importPairingURL(_ url: URL) {
+        isImportingPairing = true
+        pairingToastMessage = "جاري قراءة وحفظ ملف الاقتران..."
+
+        manager.importPairingFileAsync(from: url) { result in
+            isImportingPairing = false
+            switch result {
+            case .success(let record):
+                let successMsg = "تم حفظ ملف الاقتران بنجاح (\(record.shortUDID))"
+                pairingToastMessage = successMsg
+                pairingAlertTitle = "تم تفعيل ملف الاقتران"
+                pairingAlertMessage = "تم استيراد ملف pairing.plist وتفعيله بنجاح (\(record.shortUDID)). يمكنك الآن تثبيت الموقع مباشرة عبر 5G أو Wi-Fi."
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
+                    if pairingToastMessage == successMsg {
+                        pairingToastMessage = nil
+                    }
+                }
+            case .failure(let error):
+                pairingToastMessage = nil
+                pairingAlertTitle = "خطأ في ملف الاقتران"
                 pairingAlertMessage = error.localizedDescription
             }
-        case .failure(let error):
-            pairingAlertMessage = "تعذر فتح الملف: \(error.localizedDescription)"
         }
     }
 
