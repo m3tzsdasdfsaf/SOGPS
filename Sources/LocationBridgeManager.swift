@@ -55,15 +55,16 @@ struct SavedLocation: Codable, Identifiable, Equatable {
 final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     // MARK: - Constants
 
-    private let bonjourType = "_sogps._tcp"
+    private let bonjourType = "_r6x9._tcp"
     private let bonjourDomain = "local."
     private let bridgePort: UInt16 = 8765
     private let resetDistanceThresholdKm: Double = 15.0
 
     private let favoritesKey = "saved_favorites"
     private let recentSearchesKey = "recent_searches"
-    private let manualIPKey = "manual_bridge_ip"
-    private let useManualIPKey = "use_manual_ip"
+    private let manualIPKey = "r6x9_manual_bridge_ip"
+    private let useManualIPKey = "r6x9_use_manual_ip"
+    private let useTLSKey = "r6x9_use_tls"
 
     // MARK: - Published Location & Spoofing State
 
@@ -89,6 +90,7 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
     @Published var lastNetworkError: String?
     @Published var manualIP: String = ""
     @Published var useManualIP: Bool = false
+    @Published var useTLS: Bool = false
 
     // MARK: - Published Alert State
 
@@ -103,7 +105,7 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
     // MARK: - Private Properties
 
     private let locationManager = CLLocationManager()
-    private let networkQueue = DispatchQueue(label: "com.mjro7.sogps.network", qos: .userInitiated)
+    private let networkQueue = DispatchQueue(label: "com.r6x9.gps.network", qos: .userInitiated)
     private let posixLocale = Locale(identifier: "en_US_POSIX")
 
     private var browser: NWBrowser?
@@ -518,7 +520,7 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
                 if case .service(let name, _, _, _) = first.endpoint {
                     serviceName = name
                 } else {
-                    serviceName = "SOGPS Bridge"
+                    serviceName = "R6X9-Bridge"
                 }
 
                 DispatchQueue.main.async {
@@ -580,6 +582,12 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
         }
     }
 
+    func setUseTLS(_ enabled: Bool) {
+        useTLS = enabled
+        UserDefaults.standard.set(enabled, forKey: useTLSKey)
+        connectToActiveEndpoint()
+    }
+
     func reconnect() {
         reconnectWorkItem?.cancel()
         if !useManualIP && discoveredEndpoint == nil {
@@ -629,7 +637,8 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
         tcpOptions.enableKeepalive = true
         tcpOptions.keepaliveIdle = 10
         tcpOptions.connectionTimeout = 6
-        let params = NWParameters(tls: nil, tcp: tcpOptions)
+        let tlsOptions: NWProtocolTLS.Options? = useTLS ? NWProtocolTLS.Options() : nil
+        let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
 
         let newConnection = NWConnection(to: target.endpoint, using: params)
         connection = newConnection
@@ -740,6 +749,7 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
     private func loadPersistedState() {
         manualIP = UserDefaults.standard.string(forKey: manualIPKey) ?? ""
         useManualIP = UserDefaults.standard.bool(forKey: useManualIPKey)
+        useTLS = UserDefaults.standard.bool(forKey: useTLSKey)
 
         if let favData = UserDefaults.standard.data(forKey: favoritesKey),
            let decodedFavs = try? JSONDecoder().decode([SavedLocation].self, from: favData) {

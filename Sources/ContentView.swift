@@ -6,9 +6,8 @@ import CoreLocation
 
 private extension Color {
     static let midnightBlue = Color(red: 9.0 / 255.0, green: 18.0 / 255.0, blue: 32.0 / 255.0)
-    static let midnightSurface = Color(red: 15.0 / 255.0, green: 28.0 / 255.0, blue: 48.0 / 255.0)
-    static let soPurple = Color(red: 128.0 / 255.0, green: 0.0 / 255.0, blue: 128.0 / 255.0)
-    static let soPurpleAccent = Color.purple
+    static let r6x9Purple = Color(red: 128.0 / 255.0, green: 0.0 / 255.0, blue: 128.0 / 255.0)
+    static let r6x9PurpleAccent = Color.purple
 }
 
 // MARK: - Supporting Models
@@ -67,6 +66,7 @@ private struct SearchResultItem: Identifiable {
 // MARK: - Main ContentView
 
 struct ContentView: View {
+    @ObservedObject var licenseManager: LicenseManager
     @StateObject private var manager = LocationBridgeManager()
 
     @State private var cameraPosition: MapCameraPosition = .region(
@@ -102,7 +102,7 @@ struct ContentView: View {
                     if manager.mode == .route, let routeStart = manager.routeStartCoordinate {
                         MapPolyline(coordinates: [routeStart, manager.targetCoordinate])
                             .stroke(
-                                Color.soPurpleAccent,
+                                Color.r6x9PurpleAccent,
                                 style: StrokeStyle(lineWidth: 4, lineCap: .round, dash: [8, 6])
                             )
                     }
@@ -206,7 +206,7 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $showManualIPSheet) {
-            ManualIPSheet(manager: manager)
+            ManualIPSheet(manager: manager, licenseManager: licenseManager)
                 .environment(\.layoutDirection, .rightToLeft)
                 .preferredColorScheme(.dark)
         }
@@ -243,14 +243,14 @@ struct ContentView: View {
 
                         Image(systemName: "wifi")
                             .font(.caption2.weight(.bold))
-                            .foregroundColor(.soPurpleAccent)
+                            .foregroundColor(.r6x9PurpleAccent)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .background(Color.midnightBlue.opacity(0.94))
                     .overlay(
                         Capsule()
-                            .stroke(manager.isConnected ? Color.soPurpleAccent.opacity(0.7) : Color.black, lineWidth: 1.2)
+                            .stroke(manager.isConnected ? Color.r6x9PurpleAccent.opacity(0.7) : Color.black, lineWidth: 1.2)
                     )
                     .clipShape(Capsule())
                     .shadow(color: .black.opacity(0.45), radius: 6, y: 3)
@@ -259,16 +259,16 @@ struct ContentView: View {
                 Spacer()
 
                 // App Brand Badge
-                Text("SO GPS")
+                Text("R6X9")
                     .font(.caption.weight(.black))
-                    .tracking(1.2)
+                    .tracking(1.6)
                     .foregroundColor(.white)
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 12)
                     .padding(.vertical, 6)
-                    .background(Color.black.opacity(0.85))
+                    .background(Color.black.opacity(0.88))
                     .overlay(
                         Capsule()
-                            .stroke(Color.soPurple.opacity(0.85), lineWidth: 1)
+                            .stroke(Color.r6x9Purple.opacity(0.9), lineWidth: 1.2)
                     )
                     .clipShape(Capsule())
 
@@ -280,7 +280,7 @@ struct ContentView: View {
                 } label: {
                     Image(systemName: "star.circle.fill")
                         .font(.title3)
-                        .foregroundColor(.soPurpleAccent)
+                        .foregroundColor(.r6x9PurpleAccent)
                         .frame(width: 38, height: 38)
                         .background(Color.midnightBlue.opacity(0.95))
                         .overlay(
@@ -296,13 +296,13 @@ struct ContentView: View {
             // Search Bar (Place names via MKLocalSearch & pasted lat, lon)
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundColor(.soPurpleAccent)
+                    .foregroundColor(.r6x9PurpleAccent)
                     .font(.subheadline.weight(.semibold))
 
                 TextField("ابحث عن مكان أو الصق الإحداثيات (lat, lon)", text: $searchText)
                     .font(.subheadline)
                     .foregroundColor(.white)
-                    .tint(.soPurpleAccent)
+                    .tint(.r6x9PurpleAccent)
                     .focused($isSearchFocused)
                     .submitLabel(.search)
                     .onSubmit {
@@ -311,7 +311,7 @@ struct ContentView: View {
 
                 if isSearching {
                     ProgressView()
-                        .tint(.soPurpleAccent)
+                        .tint(.r6x9PurpleAccent)
                         .scaleEffect(0.8)
                 } else if !searchText.isEmpty {
                     Button {
@@ -334,7 +334,7 @@ struct ContentView: View {
                         .padding(.vertical, 6)
                         .background(
                             LinearGradient(
-                                colors: [Color.soPurple, Color.soPurpleAccent],
+                                colors: [Color.r6x9Purple, Color.r6x9PurpleAccent],
                                 startPoint: .leading,
                                 endPoint: .trailing
                             )
@@ -374,7 +374,7 @@ struct ContentView: View {
                     } label: {
                         HStack(spacing: 10) {
                             Image(systemName: "mappin.circle.fill")
-                                .foregroundColor(.soPurpleAccent)
+                                .foregroundColor(.r6x9PurpleAccent)
                                 .font(.title3)
 
                             VStack(alignment: .leading, spacing: 2) {
@@ -410,7 +410,7 @@ struct ContentView: View {
         .background(Color.midnightBlue.opacity(0.97))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color.soPurple.opacity(0.6), lineWidth: 1)
+                .stroke(Color.r6x9Purple.opacity(0.6), lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .shadow(color: .black.opacity(0.6), radius: 10, y: 5)
@@ -424,7 +424,7 @@ struct ContentView: View {
                 HStack(spacing: 6) {
                     Image(systemName: manager.isSpoofing ? "location.fill" : "scope")
                         .font(.caption)
-                        .foregroundColor(manager.isSpoofing ? .soPurpleAccent : .gray)
+                        .foregroundColor(manager.isSpoofing ? .r6x9PurpleAccent : .gray)
 
                     Text(manager.formattedCoordinates)
                         .font(.system(.caption, design: .monospaced).weight(.semibold))
@@ -441,7 +441,7 @@ struct ContentView: View {
                     if manager.mode == .route && manager.isSpoofing {
                         Text(manager.routeCompleted ? "• وصلت للوجهة" : "• \(Int(manager.routeProgress * 100))%")
                             .font(.caption2.weight(.bold))
-                            .foregroundColor(.soPurpleAccent)
+                            .foregroundColor(.r6x9PurpleAccent)
                     }
                 }
             }
@@ -455,7 +455,7 @@ struct ContentView: View {
                 HStack(spacing: 4) {
                     Image(systemName: manager.isCurrentTargetFavorite ? "bookmark.fill" : "bookmark")
                         .font(.subheadline.weight(.bold))
-                        .foregroundColor(manager.isCurrentTargetFavorite ? .soPurpleAccent : .white)
+                        .foregroundColor(manager.isCurrentTargetFavorite ? .r6x9PurpleAccent : .white)
 
                     Text(manager.isCurrentTargetFavorite ? "محفوظ" : "حفظ")
                         .font(.caption2.weight(.bold))
@@ -463,10 +463,10 @@ struct ContentView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
-                .background(manager.isCurrentTargetFavorite ? Color.soPurple.opacity(0.45) : Color.black.opacity(0.7))
+                .background(manager.isCurrentTargetFavorite ? Color.r6x9Purple.opacity(0.45) : Color.black.opacity(0.7))
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(Color.soPurpleAccent.opacity(0.6), lineWidth: 1)
+                        .stroke(Color.r6x9PurpleAccent.opacity(0.6), lineWidth: 1)
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
@@ -494,7 +494,7 @@ struct ContentView: View {
                 VStack(spacing: 3) {
                     Image(systemName: mapStyleOption.iconName)
                         .font(.system(size: 17, weight: .semibold))
-                        .foregroundColor(.soPurpleAccent)
+                        .foregroundColor(.r6x9PurpleAccent)
                     Text(mapStyleOption.title)
                         .font(.system(size: 9, weight: .bold))
                         .foregroundColor(.white)
@@ -556,7 +556,7 @@ struct ContentView: View {
                             Group {
                                 if isSelected {
                                     LinearGradient(
-                                        colors: [Color.soPurple, Color.soPurpleAccent],
+                                        colors: [Color.r6x9Purple, Color.r6x9PurpleAccent],
                                         startPoint: .leading,
                                         endPoint: .trailing
                                     )
@@ -592,7 +592,7 @@ struct ContentView: View {
                 }
 
                 Slider(value: $manager.speedKmh, in: 5...120, step: 1)
-                    .tint(.soPurpleAccent)
+                    .tint(.r6x9PurpleAccent)
             }
 
             // Primary Start / Stop Spoofing Button
@@ -621,7 +621,7 @@ struct ContentView: View {
                             )
                         } else {
                             LinearGradient(
-                                colors: [Color.soPurple, Color.soPurpleAccent],
+                                colors: [Color.r6x9Purple, Color.r6x9PurpleAccent],
                                 startPoint: .leading,
                                 endPoint: .trailing
                             )
@@ -634,11 +634,28 @@ struct ContentView: View {
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .shadow(
-                    color: (manager.isSpoofing ? Color.red : Color.soPurpleAccent).opacity(0.45),
+                    color: (manager.isSpoofing ? Color.red : Color.r6x9PurpleAccent).opacity(0.45),
                     radius: 10,
                     y: 4
                 )
             }
+            // Minimal Dark-Mode R6X9 Credit Footer
+            HStack {
+                Text("R6X9")
+                    .font(.system(size: 10, weight: .black, design: .monospaced))
+                    .tracking(1.5)
+                    .foregroundColor(.r6x9PurpleAccent.opacity(0.85))
+
+                Text("•")
+                    .font(.system(size: 10))
+                    .foregroundColor(.gray.opacity(0.5))
+
+                Text(licenseManager.remainingDisplay.isEmpty ? "Protected Engine" : "المتبقي: \(licenseManager.remainingDisplay)")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(.white.opacity(0.45))
+                    .lineLimit(1)
+            }
+            .padding(.top, 2)
         }
         .padding(14)
         .background(Color.midnightBlue.opacity(0.96))
@@ -730,13 +747,13 @@ private struct TargetMapPin: View {
         VStack(spacing: 0) {
             ZStack {
                 Circle()
-                    .fill(isActive ? Color.soPurpleAccent.opacity(0.3) : Color.soPurple.opacity(0.25))
+                    .fill(isActive ? Color.r6x9PurpleAccent.opacity(0.3) : Color.r6x9Purple.opacity(0.25))
                     .frame(width: 40, height: 40)
 
                 Circle()
                     .fill(
                         LinearGradient(
-                            colors: [Color.soPurple, Color.soPurpleAccent],
+                            colors: [Color.r6x9Purple, Color.r6x9PurpleAccent],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )
@@ -753,7 +770,7 @@ private struct TargetMapPin: View {
             }
 
             TrianglePointer()
-                .fill(Color.soPurple)
+                .fill(Color.r6x9Purple)
                 .frame(width: 10, height: 7)
                 .offset(y: -2)
         }
@@ -776,16 +793,16 @@ private struct SpoofActiveDot: View {
     var body: some View {
         ZStack {
             Circle()
-                .fill(Color.soPurpleAccent.opacity(0.35))
+                .fill(Color.r6x9PurpleAccent.opacity(0.35))
                 .frame(width: 28, height: 28)
             Circle()
                 .fill(Color.white)
                 .frame(width: 14, height: 14)
             Circle()
-                .fill(Color.soPurple)
+                .fill(Color.r6x9Purple)
                 .frame(width: 9, height: 9)
         }
-        .shadow(color: .soPurpleAccent.opacity(0.7), radius: 5)
+        .shadow(color: .r6x9PurpleAccent.opacity(0.7), radius: 5)
     }
 }
 
@@ -815,7 +832,7 @@ struct JoystickView: View {
                     .overlay(
                         Circle()
                             .stroke(
-                                isSpoofing ? Color.soPurpleAccent : Color.soPurple.opacity(0.5),
+                                isSpoofing ? Color.r6x9PurpleAccent : Color.r6x9Purple.opacity(0.5),
                                 lineWidth: 2
                             )
                     )
@@ -845,7 +862,7 @@ struct JoystickView: View {
                 Circle()
                     .fill(
                         LinearGradient(
-                            colors: [Color.soPurple, Color.soPurpleAccent],
+                            colors: [Color.r6x9Purple, Color.r6x9PurpleAccent],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )
@@ -855,7 +872,7 @@ struct JoystickView: View {
                         Circle()
                             .stroke(Color.white.opacity(0.7), lineWidth: 1.5)
                     )
-                    .shadow(color: Color.soPurpleAccent.opacity(0.65), radius: 6)
+                    .shadow(color: Color.r6x9PurpleAccent.opacity(0.65), radius: 6)
                     .offset(knobOffset)
                     .gesture(
                         DragGesture(minimumDistance: 0)
@@ -931,7 +948,7 @@ private struct ResetLocationAlertOverlay: View {
                         .trim(from: 0, to: CGFloat(max(0, min(5, countdown))) / 5.0)
                         .stroke(
                             LinearGradient(
-                                colors: [Color.soPurple, Color.soPurpleAccent],
+                                colors: [Color.r6x9Purple, Color.r6x9PurpleAccent],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             ),
@@ -966,7 +983,7 @@ private struct ResetLocationAlertOverlay: View {
                         .padding(.vertical, 12)
                         .background(
                             LinearGradient(
-                                colors: [Color.soPurple, Color.soPurpleAccent],
+                                colors: [Color.r6x9Purple, Color.r6x9PurpleAccent],
                                 startPoint: .leading,
                                 endPoint: .trailing
                             )
@@ -978,7 +995,7 @@ private struct ResetLocationAlertOverlay: View {
             .background(Color.midnightBlue)
             .overlay(
                 RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .stroke(Color.soPurpleAccent.opacity(0.8), lineWidth: 1.5)
+                    .stroke(Color.r6x9PurpleAccent.opacity(0.8), lineWidth: 1.5)
             )
             .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
             .shadow(color: .black.opacity(0.75), radius: 20)
@@ -991,6 +1008,7 @@ private struct ResetLocationAlertOverlay: View {
 
 private struct ManualIPSheet: View {
     @ObservedObject var manager: LocationBridgeManager
+    @ObservedObject var licenseManager: LicenseManager
     @Environment(\.dismiss) private var dismiss
 
     @State private var ipDraft: String = ""
@@ -1000,134 +1018,178 @@ private struct ManualIPSheet: View {
             ZStack {
                 Color.midnightBlue.ignoresSafeArea()
 
-                VStack(spacing: 18) {
-                    // Current Status Card
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Circle()
-                                .fill(manager.isConnected ? Color.green : Color.orange)
-                                .frame(width: 10, height: 10)
-                            Text(manager.connectionStatusText)
+                ScrollView {
+                    VStack(spacing: 16) {
+                        // Current Status Card
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Circle()
+                                    .fill(manager.isConnected ? Color.green : Color.orange)
+                                    .frame(width: 10, height: 10)
+                                Text(manager.connectionStatusText)
+                                    .font(.headline)
+                                    .foregroundColor(.white)
+                                Spacer()
+                            }
+
+                            Text("الخدمة التلقائية: _r6x9._tcp • المنفذ: 8765")
+                                .font(.caption)
+                                .foregroundColor(.gray)
+
+                            if let discovered = manager.discoveredServiceName {
+                                Text("الجسر المكتشف: \(discovered)")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.r6x9PurpleAccent)
+                            }
+
+                            if !licenseManager.remainingDisplay.isEmpty {
+                                Text("الاشتراك نشط • المتبقي: \(licenseManager.remainingDisplay)")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.green.opacity(0.9))
+                            }
+
+                            if let err = manager.lastNetworkError, !err.isEmpty {
+                                Text(err)
+                                    .font(.caption2)
+                                    .foregroundColor(.orange)
+                                    .lineLimit(2)
+                            }
+                        }
+                        .padding(14)
+                        .background(Color.black.opacity(0.6))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(Color.r6x9Purple.opacity(0.5), lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                        // Manual IP Entry
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("عنوان IP اليدوي لجسر R6X9 (اختياري)")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(.white)
+
+                            TextField("192.168.1.100", text: $ipDraft)
+                                .keyboardType(.decimalPad)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                                .environment(\.layoutDirection, .leftToRight)
+                                .font(.system(.body, design: .monospaced))
+                                .foregroundColor(.white)
+                                .padding(12)
+                                .background(Color.black.opacity(0.75))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .stroke(Color.r6x9PurpleAccent.opacity(0.6), lineWidth: 1)
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        }
+
+                        // Optional TLS Encryption Toggle
+                        Toggle(isOn: Binding(
+                            get: { manager.useTLS },
+                            set: { manager.setUseTLS($0) }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("تشفير الاتصال عبر SSL/TLS")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(.white)
+                                Text("يتطلب تشغيل الجسر بوضع --tls وتثبيت ملف R6X9_SSL_Profile")
+                                    .font(.caption2)
+                                    .foregroundColor(.gray)
+                            }
+                        }
+                        .tint(.r6x9PurpleAccent)
+                        .padding(12)
+                        .background(Color.black.opacity(0.55))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                        // Primary Save & Connect Button
+                        Button {
+                            manager.saveManualIP(ipDraft)
+                            dismiss()
+                        } label: {
+                            Text("حفظ والاتصال اليدوي")
                                 .font(.headline)
                                 .foregroundColor(.white)
-                            Spacer()
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 13)
+                                .background(
+                                    LinearGradient(
+                                        colors: [Color.r6x9Purple, Color.r6x9PurpleAccent],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
 
-                        Text("الخدمة التلقائية: _sogps._tcp • المنفذ: 8765")
-                            .font(.caption)
-                            .foregroundColor(.gray)
-
-                        if let discovered = manager.discoveredServiceName {
-                            Text("الجسر المكتشف: \(discovered)")
-                                .font(.caption.weight(.semibold))
-                                .foregroundColor(.soPurpleAccent)
-                        }
-
-                        if let err = manager.lastNetworkError, !err.isEmpty {
-                            Text(err)
-                                .font(.caption2)
-                                .foregroundColor(.orange)
-                                .lineLimit(2)
-                        }
-                    }
-                    .padding(14)
-                    .background(Color.black.opacity(0.6))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(Color.soPurple.opacity(0.5), lineWidth: 1)
-                    )
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-
-                    // Manual IP Entry
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("عنوان IP اليدوي لجهاز ويندوز (اختياري)")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundColor(.white)
-
-                        TextField("192.168.1.100", text: $ipDraft)
-                            .keyboardType(.decimalPad)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                            .environment(\.layoutDirection, .leftToRight)
-                            .font(.system(.body, design: .monospaced))
-                            .foregroundColor(.white)
-                            .padding(12)
-                            .background(Color.black.opacity(0.75))
+                        // Switch Back to Auto-Discovery
+                        Button {
+                            manager.enableAutoDiscovery()
+                            dismiss()
+                        } label: {
+                            HStack {
+                                Image(systemName: "dot.radiowaves.left.and.right")
+                                Text("استخدام الاكتشاف التلقائي (Bonjour)")
+                            }
+                            .font(.subheadline.weight(.bold))
+                            .foregroundColor(.r6x9PurpleAccent)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(Color.black.opacity(0.65))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .stroke(Color.soPurpleAccent.opacity(0.6), lineWidth: 1)
+                                    .stroke(Color.r6x9PurpleAccent.opacity(0.7), lineWidth: 1)
                             )
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
-
-                    // Primary Save & Connect Button
-                    Button {
-                        manager.saveManualIP(ipDraft)
-                        dismiss()
-                    } label: {
-                        Text("حفظ والاتصال اليدوي")
-                            .font(.headline)
-                            .foregroundColor(.white)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 13)
-                            .background(
-                                LinearGradient(
-                                    colors: [Color.soPurple, Color.soPurpleAccent],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                )
-                            )
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
-
-                    // Switch Back to Auto-Discovery
-                    Button {
-                        manager.enableAutoDiscovery()
-                        dismiss()
-                    } label: {
-                        HStack {
-                            Image(systemName: "dot.radiowaves.left.and.right")
-                            Text("استخدام الاكتشاف التلقائي (Bonjour)")
                         }
-                        .font(.subheadline.weight(.bold))
-                        .foregroundColor(.soPurpleAccent)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(Color.black.opacity(0.65))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(Color.soPurpleAccent.opacity(0.7), lineWidth: 1)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
 
-                    Button {
-                        manager.reconnect()
-                    } label: {
-                        Label("إعادة الاتصال الآن", systemImage: "arrow.clockwise")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundColor(.gray)
-                    }
+                        HStack(spacing: 16) {
+                            Button {
+                                manager.reconnect()
+                            } label: {
+                                Label("إعادة الاتصال", systemImage: "arrow.clockwise")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundColor(.gray)
+                            }
 
-                    Spacer()
+                            Spacer()
+
+                            Button {
+                                dismiss()
+                                licenseManager.logoutAndLock()
+                            } label: {
+                                Label("تسجيل الخروج", systemImage: "lock.fill")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundColor(.red.opacity(0.9))
+                            }
+                        }
+                        .padding(.top, 4)
+
+                        Text("R6X9 • Secure GPS Bridge")
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.35))
+                            .padding(.top, 6)
+                    }
+                    .padding(18)
                 }
-                .padding(18)
             }
-            .navigationTitle("إعدادات الجسر")
+            .navigationTitle("إعدادات جسر R6X9")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("إغلاق") {
                         dismiss()
                     }
-                    .foregroundColor(.soPurpleAccent)
+                    .foregroundColor(.r6x9PurpleAccent)
                 }
             }
             .onAppear {
                 ipDraft = manager.manualIP
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
     }
 }
 
@@ -1178,7 +1240,7 @@ private struct SavedLocationsSheet: View {
                     Button("إغلاق") {
                         dismiss()
                     }
-                    .foregroundColor(.soPurpleAccent)
+                    .foregroundColor(.r6x9PurpleAccent)
                 }
 
                 if selectedTab == 1 && !manager.recentSearches.isEmpty {
@@ -1206,7 +1268,7 @@ private struct SavedLocationsSheet: View {
                 Spacer()
                 Image(systemName: emptyIcon)
                     .font(.system(size: 38))
-                    .foregroundColor(.soPurpleAccent.opacity(0.6))
+                    .foregroundColor(.r6x9PurpleAccent.opacity(0.6))
                 Text(emptyMessage)
                     .font(.subheadline)
                     .foregroundColor(.gray)
@@ -1223,7 +1285,7 @@ private struct SavedLocationsSheet: View {
                             } label: {
                                 HStack(spacing: 10) {
                                     Image(systemName: selectedTab == 0 ? "bookmark.fill" : "clock.fill")
-                                        .foregroundColor(.soPurpleAccent)
+                                        .foregroundColor(.r6x9PurpleAccent)
                                         .font(.title3)
 
                                     VStack(alignment: .leading, spacing: 3) {
@@ -1262,7 +1324,7 @@ private struct SavedLocationsSheet: View {
                         .background(Color.black.opacity(0.65))
                         .overlay(
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(Color.soPurple.opacity(0.45), lineWidth: 1)
+                                .stroke(Color.r6x9Purple.opacity(0.45), lineWidth: 1)
                         )
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }

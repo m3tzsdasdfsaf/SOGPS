@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>ar</string>
 	<key>CFBundleDisplayName</key>
-	<string>SO GPS</string>
+	<string>R6X9</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -22,14 +22,21 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>NSBonjourServices</key>
 	<array>
-		<string>_sogps._tcp</string>
+		<string>_r6x9._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>يحتاج تطبيق SO GPS إلى الوصول إلى الشبكة المحلية لاكتشاف جسر التحكم على جهاز ويندوز والاتصال به تلقائياً.</string>
+	<string>يحتاج تطبيق R6X9 إلى الوصول إلى الشبكة المحلية لاكتشاف جسر R6X9 والاتصال به تلقائياً.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>يحتاج تطبيق SO GPS إلى موقعك الحالي لعرضه على الخريطة وحساب المسافة بين الموقع الحقيقي والموقع المستهدف.</string>
+	<string>يحتاج تطبيق R6X9 إلى موقعك الحالي لعرضه على الخريطة وحساب المسافة بين الموقع الحقيقي والموقع المستهدف.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

@@ -1,4 +1,4 @@
-name: Build SOGPS Unsigned IPA
+name: Build R6X9 Unsigned IPA
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
 
 jobs:
   build-ipa:
-    name: Build Unsigned IPA
+    name: Build R6X9 Unsigned IPA
     runs-on: macos-latest
 
     steps:
@@ -25,11 +25,11 @@ jobs:
       - name: Build unsigned Release archive
         run: |
           xcodebuild \
-            -project SOGPS.xcodeproj \
-            -scheme SOGPS \
+            -project R6X9.xcodeproj \
+            -scheme R6X9 \
             -configuration Release \
             -sdk iphoneos \
-            -archivePath build/SOGPS.xcarchive \
+            -archivePath build/R6X9.xcarchive \
             archive \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
@@ -37,20 +37,20 @@ jobs:
 
       - name: Package unsigned IPA
         run: |
-          APP_PATH="build/SOGPS.xcarchive/Products/Applications/SOGPS.app"
+          APP_PATH="build/R6X9.xcarchive/Products/Applications/R6X9.app"
           if [ ! -d "$APP_PATH" ]; then
             echo "Error: $APP_PATH not found"
             exit 1
           fi
-          rm -rf build/Payload SOGPS.ipa
+          rm -rf build/Payload R6X9.ipa
           mkdir -p build/Payload
           cp -r "$APP_PATH" build/Payload/
           cd build
-          zip -qr ../SOGPS.ipa Payload
+          zip -qr ../R6X9.ipa Payload
 
-      - name: Upload SOGPS-IPA artifact
+      - name: Upload R6X9-IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SOGPS-IPA
-          path: SOGPS.ipa
+          name: R6X9-IPA
+          path: R6X9.ipa
           if-no-files-found: error

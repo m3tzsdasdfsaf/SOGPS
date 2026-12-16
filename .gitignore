@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+build/
+*.ipa
+*.xcodeproj/
+*.xcarchive/
+.DS_Store
+license_server/licenses.db
+license_server/R6X9_keys_*.txt
