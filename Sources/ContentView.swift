@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import MapKit
 import CoreLocation
 import UniformTypeIdentifiers
@@ -20,34 +21,25 @@ private enum MapStyleOption: Int, CaseIterable {
 
     var title: String {
         switch self {
-        case .standard:
-            return "عادي"
-        case .imagery:
-            return "قمر"
-        case .hybrid:
-            return "هجين"
+        case .standard: return "عادي"
+        case .imagery: return "قمر"
+        case .hybrid: return "هجين"
         }
     }
 
     var iconName: String {
         switch self {
-        case .standard:
-            return "map.fill"
-        case .imagery:
-            return "globe.europe.africa.fill"
-        case .hybrid:
-            return "square.3.layers.3d.top.filled"
+        case .standard: return "map.fill"
+        case .imagery: return "globe.europe.africa.fill"
+        case .hybrid: return "square.3.layers.3d.top.filled"
         }
     }
 
     var style: MapStyle {
         switch self {
-        case .standard:
-            return .standard(elevation: .realistic)
-        case .imagery:
-            return .imagery(elevation: .realistic)
-        case .hybrid:
-            return .hybrid(elevation: .realistic)
+        case .standard: return .standard(elevation: .realistic)
+        case .imagery: return .imagery(elevation: .realistic)
+        case .hybrid: return .hybrid(elevation: .realistic)
         }
     }
 
@@ -65,15 +57,61 @@ private struct SearchResultItem: Identifiable {
 }
 
 private enum ActiveMapSheet: Identifiable {
-    case pairingSetup
+    case connectionControl
+    case pastePairing
+    case nativeDocumentPicker
     case hiddenDeveloper
     case savedLocations
 
     var id: Int {
         switch self {
-        case .pairingSetup: return 0
-        case .hiddenDeveloper: return 1
-        case .savedLocations: return 2
+        case .connectionControl: return 0
+        case .pastePairing: return 1
+        case .nativeDocumentPicker: return 2
+        case .hiddenDeveloper: return 3
+        case .savedLocations: return 4
+        }
+    }
+}
+
+// MARK: - Native UIKit Document Picker (Zero Freeze, asCopy: true)
+
+private struct NativePairingDocumentPicker: UIViewControllerRepresentable {
+    let onPickedURL: (URL) -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPickedURL: onPickedURL, onCancel: onCancel)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPickedURL: (URL) -> Void
+        let onCancel: () -> Void
+
+        init(onPickedURL: @escaping (URL) -> Void, onCancel: @escaping () -> Void) {
+            self.onPickedURL = onPickedURL
+            self.onCancel = onCancel
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard let url = urls.first else {
+                onCancel()
+                return
+            }
+            onPickedURL(url)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onCancel()
         }
     }
 }
@@ -100,8 +138,7 @@ struct ContentView: View {
     @FocusState private var isSearchFocused: Bool
 
     @State private var activeSheet: ActiveMapSheet?
-    @State private var showPairingFileImporter: Bool = false
-    @State private var pendingPairingPicker: Bool = false
+    @State private var queuedNextSheet: ActiveMapSheet?
     @State private var isImportingPairing: Bool = false
     @State private var pairingAlertTitle: String = "حالة ملف الاقتران"
     @State private var pairingAlertMessage: String?
@@ -120,6 +157,7 @@ struct ContentView: View {
         }
         .animation(.easeInOut(duration: 0.22), value: manager.mode)
         .animation(.easeInOut(duration: 0.22), value: manager.showResetAlert)
+        .animation(.easeInOut(duration: 0.22), value: manager.showVPNDisconnectBanner)
         .animation(.easeInOut(duration: 0.2), value: showSearchResults)
         .animation(.easeInOut(duration: 0.22), value: pairingToastMessage)
         .onChange(of: manager.realCoordinate?.latitude) { _, _ in
@@ -130,52 +168,10 @@ struct ContentView: View {
         }
         .sheet(
             item: $activeSheet,
-            onDismiss: { openPendingPairingPickerIfNeeded() }
+            onDismiss: { openQueuedSheetIfNeeded() }
         ) { sheet in
-            switch sheet {
-            case .pairingSetup:
-                PairingSetupSheet(
-                    manager: manager,
-                    onPickFile: {
-                        pendingPairingPicker = true
-                        activeSheet = nil
-                    }
-                )
-                .environment(\.layoutDirection, .rightToLeft)
-                .preferredColorScheme(.dark)
-
-            case .hiddenDeveloper:
-                HiddenDeveloperSheet(
-                    manager: manager,
-                    licenseManager: licenseManager,
-                    onImportPairing: {
-                        pendingPairingPicker = true
-                        activeSheet = nil
-                    }
-                )
-                .environment(\.layoutDirection, .rightToLeft)
-                .preferredColorScheme(.dark)
-
-            case .savedLocations:
-                SavedLocationsSheet(manager: manager) { location in
-                    manager.selectTarget(location.coordinate, name: location.name)
-                    centerMap(on: location.coordinate, spanDelta: 0.015)
-                    activeSheet = nil
-                }
-                .environment(\.layoutDirection, .rightToLeft)
-                .preferredColorScheme(.dark)
-            }
+            sheetContent(for: sheet)
         }
-        .background(
-            Color.clear
-                .fileImporter(
-                    isPresented: $showPairingFileImporter,
-                    allowedContentTypes: [.propertyList, .xml, .data, .item],
-                    allowsMultipleSelection: false
-                ) { result in
-                    handlePairingImportResult(result)
-                }
-        )
         .alert(pairingAlertTitle, isPresented: Binding(
             get: { pairingAlertMessage != nil },
             set: { if !$0 { pairingAlertMessage = nil } }
@@ -185,6 +181,76 @@ struct ContentView: View {
             }
         } message: {
             Text(pairingAlertMessage ?? "")
+        }
+    }
+
+    @ViewBuilder
+    private func sheetContent(for sheet: ActiveMapSheet) -> some View {
+        switch sheet {
+        case .connectionControl:
+            ConnectionControlSheet(
+                manager: manager,
+                onOpenPasteSheet: {
+                    queuedNextSheet = .pastePairing
+                    activeSheet = nil
+                },
+                onOpenNativePicker: {
+                    queuedNextSheet = .nativeDocumentPicker
+                    activeSheet = nil
+                },
+                onScanDocumentsFolder: {
+                    scanDocumentsFolderManually()
+                }
+            )
+            .environment(\.layoutDirection, .rightToLeft)
+            .preferredColorScheme(.dark)
+
+        case .pastePairing:
+            PastePairingSheet(
+                onSaveText: { rawText in
+                    activeSheet = nil
+                    importPairingText(rawText)
+                }
+            )
+            .environment(\.layoutDirection, .rightToLeft)
+            .preferredColorScheme(.dark)
+
+        case .nativeDocumentPicker:
+            NativePairingDocumentPicker(
+                onPickedURL: { url in
+                    activeSheet = nil
+                    importPairingURL(url)
+                },
+                onCancel: {
+                    activeSheet = nil
+                }
+            )
+            .ignoresSafeArea()
+
+        case .hiddenDeveloper:
+            HiddenDeveloperSheet(
+                manager: manager,
+                licenseManager: licenseManager,
+                onOpenPasteSheet: {
+                    queuedNextSheet = .pastePairing
+                    activeSheet = nil
+                },
+                onOpenNativePicker: {
+                    queuedNextSheet = .nativeDocumentPicker
+                    activeSheet = nil
+                }
+            )
+            .environment(\.layoutDirection, .rightToLeft)
+            .preferredColorScheme(.dark)
+
+        case .savedLocations:
+            SavedLocationsSheet(manager: manager) { location in
+                manager.selectTarget(location.coordinate, name: location.name)
+                centerMap(on: location.coordinate, spanDelta: 0.015)
+                activeSheet = nil
+            }
+            .environment(\.layoutDirection, .rightToLeft)
+            .preferredColorScheme(.dark)
         }
     }
 
@@ -235,6 +301,10 @@ struct ContentView: View {
             topBarSection
             infoBarSection
 
+            if manager.showVPNDisconnectBanner && manager.transportMode == .cellular5G {
+                vpnDisconnectReminderBanner
+            }
+
             if showSearchResults && !searchResults.isEmpty {
                 searchResultsDropdown
             }
@@ -255,6 +325,39 @@ struct ContentView: View {
         .padding(.horizontal, 14)
         .padding(.top, 8)
         .padding(.bottom, 10)
+    }
+
+    private var vpnDisconnectReminderBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "checkmark.shield.fill")
+                .font(.title3)
+                .foregroundColor(.green)
+
+            Text(manager.vpnDisconnectMessage)
+                .font(.caption.weight(.bold))
+                .foregroundColor(.white)
+                .multilineTextAlignment(.leading)
+
+            Spacer(minLength: 4)
+
+            Button {
+                manager.dismissVPNDisconnectBanner()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.subheadline)
+                    .foregroundColor(.white.opacity(0.75))
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color(red: 0.05, green: 0.34, blue: 0.16).opacity(0.96))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.green.opacity(0.85), lineWidth: 1.4)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .shadow(color: Color.green.opacity(0.35), radius: 8, y: 3)
+        .transition(.move(edge: .top).combined(with: .opacity))
     }
 
     @ViewBuilder
@@ -341,22 +444,22 @@ struct ContentView: View {
     private var topBarSection: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                // On-Device Engine Status Pill (Zero IP / Zero PC config)
+                // Dual-Mode Status Pill (Opens Wi-Fi / 5G Control Sheet)
                 Button {
-                    activeSheet = .pairingSetup
+                    activeSheet = .connectionControl
                 } label: {
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(manager.isEngineReady ? Color.green : Color.orange)
+                            .fill(manager.isTransportReady ? Color.green : Color.orange)
                             .frame(width: 9, height: 9)
-                            .shadow(color: (manager.isEngineReady ? Color.green : Color.orange).opacity(0.8), radius: 4)
+                            .shadow(color: (manager.isTransportReady ? Color.green : Color.orange).opacity(0.8), radius: 4)
 
-                        Text(manager.engineStatusText)
+                        Text(manager.activeStatusPillText)
                             .font(.caption.weight(.semibold))
                             .foregroundColor(.white)
                             .lineLimit(1)
 
-                        Image(systemName: manager.isEngineReady ? "antenna.radiowaves.left.and.right" : "doc.badge.plus")
+                        Image(systemName: manager.transportMode.iconName)
                             .font(.caption2.weight(.bold))
                             .foregroundColor(.r6x9PurpleAccent)
                     }
@@ -365,7 +468,7 @@ struct ContentView: View {
                     .background(Color.midnightBlue.opacity(0.94))
                     .overlay(
                         Capsule()
-                            .stroke(manager.isEngineReady ? Color.r6x9PurpleAccent.opacity(0.7) : Color.black, lineWidth: 1.2)
+                            .stroke(manager.isTransportReady ? Color.r6x9PurpleAccent.opacity(0.7) : Color.black, lineWidth: 1.2)
                     )
                     .clipShape(Capsule())
                     .shadow(color: .black.opacity(0.45), radius: 6, y: 3)
@@ -373,7 +476,7 @@ struct ContentView: View {
 
                 Spacer()
 
-                // R6X9 Brand Badge (Long-press opens hidden developer diagnostics menu)
+                // R6X9 Brand Badge (Long-press opens hidden developer menu)
                 Text("R6X9")
                     .font(.caption.weight(.black))
                     .tracking(1.6)
@@ -737,7 +840,7 @@ struct ContentView: View {
                 Image(systemName: manager.isSpoofing ? "stop.circle.fill" : "location.north.circle.fill")
                     .font(.title3.weight(.bold))
 
-                Text(manager.isSpoofing ? "إيقاف التثبيت والعودة للحقيقي" : "تثبيت الموقع الآن")
+                Text(manager.isSpoofing ? "إيقاف تزييف الموقع" : "تثبيت الموقع الآن")
                     .font(.headline.weight(.bold))
             }
             .foregroundColor(.white)
@@ -784,7 +887,7 @@ struct ContentView: View {
                 .font(.system(size: 10))
                 .foregroundColor(.gray.opacity(0.5))
 
-            Text(licenseManager.remainingDisplay.isEmpty ? "5G / Wi-Fi Direct" : "المتبقي: \(licenseManager.remainingDisplay)")
+            Text(licenseManager.remainingDisplay.isEmpty ? manager.transportMode.shortTitle : "المتبقي: \(licenseManager.remainingDisplay)")
                 .font(.system(size: 10, weight: .medium))
                 .foregroundColor(.white.opacity(0.45))
                 .lineLimit(1)
@@ -805,22 +908,20 @@ struct ContentView: View {
         }
     }
 
-    private func openPendingPairingPickerIfNeeded() {
-        guard pendingPairingPicker else { return }
-        pendingPairingPicker = false
+    private func openQueuedSheetIfNeeded() {
+        guard let next = queuedNextSheet else { return }
+        queuedNextSheet = nil
         DispatchQueue.main.async {
-            showPairingFileImporter = true
+            activeSheet = next
         }
     }
 
-    private func handlePairingImportResult(_ result: Result<[URL], Error>) {
-        switch result {
-        case .success(let urls):
-            guard let url = urls.first else { return }
-            importPairingURL(url)
-        case .failure(let error):
-            pairingAlertTitle = "تعذر اختيار الملف"
-            pairingAlertMessage = "تعذر فتح الملف: \(error.localizedDescription)"
+    private func importPairingText(_ rawText: String) {
+        isImportingPairing = true
+        pairingToastMessage = "جاري التحقق من محتوى pairing.plist..."
+
+        manager.importPairingFromTextAsync(rawText) { result in
+            handlePairingCompletion(result)
         }
     }
 
@@ -829,23 +930,41 @@ struct ContentView: View {
         pairingToastMessage = "جاري قراءة وحفظ ملف الاقتران..."
 
         manager.importPairingFileAsync(from: url) { result in
-            isImportingPairing = false
-            switch result {
-            case .success(let record):
-                let successMsg = "تم حفظ ملف الاقتران بنجاح (\(record.shortUDID))"
-                pairingToastMessage = successMsg
-                pairingAlertTitle = "تم تفعيل ملف الاقتران"
-                pairingAlertMessage = "تم استيراد ملف pairing.plist وتفعيله بنجاح (\(record.shortUDID)). يمكنك الآن تثبيت الموقع مباشرة عبر 5G أو Wi-Fi."
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
-                    if pairingToastMessage == successMsg {
-                        pairingToastMessage = nil
-                    }
+            handlePairingCompletion(result)
+        }
+    }
+
+    private func scanDocumentsFolderManually() {
+        manager.autoScanDocumentsPairing { record in
+            let msg = "تم اكتشاف واستيراد pairing.plist من مجلد R6X9 تلقائياً (\(record.shortUDID))"
+            pairingToastMessage = msg
+            pairingAlertTitle = "تم تفعيل ملف الاقتران"
+            pairingAlertMessage = msg
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
+                if pairingToastMessage == msg {
+                    pairingToastMessage = nil
                 }
-            case .failure(let error):
-                pairingToastMessage = nil
-                pairingAlertTitle = "خطأ في ملف الاقتران"
-                pairingAlertMessage = error.localizedDescription
             }
+        }
+    }
+
+    private func handlePairingCompletion(_ result: Result<PairingRecordInfo, Error>) {
+        isImportingPairing = false
+        switch result {
+        case .success(let record):
+            let successMsg = "تم حفظ وتفعيل pairing.plist بنجاح (\(record.shortUDID))"
+            pairingToastMessage = successMsg
+            pairingAlertTitle = "تم تفعيل ملف الاقتران"
+            pairingAlertMessage = "تم حفظ ملف pairing.plist وتفعيله بنجاح (\(record.shortUDID)). يمكنك الآن التثبيت عبر الشريحة (5G/LTE)."
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) {
+                if pairingToastMessage == successMsg {
+                    pairingToastMessage = nil
+                }
+            }
+        case .failure(let error):
+            pairingToastMessage = nil
+            pairingAlertTitle = "خطأ في ملف الاقتران"
+            pairingAlertMessage = error.localizedDescription
         }
     }
 
@@ -1169,47 +1288,41 @@ private struct ResetLocationAlertOverlay: View {
     }
 }
 
-// MARK: - Plug-and-Play On-Device Pairing Sheet (Zero IP / Zero PC)
+// MARK: - Dual-Mode Connection Control Sheet (Wi-Fi Bridge vs. Cellular 5G)
 
-private struct PairingSetupSheet: View {
+private struct ConnectionControlSheet: View {
     @ObservedObject var manager: LocationBridgeManager
-    let onPickFile: () -> Void
+    let onOpenPasteSheet: () -> Void
+    let onOpenNativePicker: () -> Void
+    let onScanDocumentsFolder: () -> Void
+
     @Environment(\.dismiss) private var dismiss
+    @State private var manualIPDraft: String = ""
 
     var body: some View {
         NavigationStack {
             ZStack {
                 Color.midnightBlue.ignoresSafeArea()
 
-                VStack(spacing: 18) {
-                    statusCard
-                    importPairingButton
+                ScrollView {
+                    VStack(spacing: 16) {
+                        modeSwitcherCard
 
-                    Button {
-                        manager.refreshOnDeviceEngine()
-                    } label: {
-                        Label("إعادة فحص المحرك المحلي", systemImage: "arrow.clockwise")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundColor(.r6x9PurpleAccent)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
-                            .background(Color.black.opacity(0.6))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .stroke(Color.r6x9PurpleAccent.opacity(0.6), lineWidth: 1)
-                            )
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        if manager.transportMode == .wifiBridge {
+                            wifiBridgeSection
+                        } else {
+                            cellular5GSection
+                        }
+
+                        Text("R6X9 • Dual-Mode GPS Engine")
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.35))
+                            .padding(.top, 4)
                     }
-
-                    Spacer()
-
-                    Text("R6X9 • On-Device 5G / Wi-Fi Engine")
-                        .font(.system(.caption2, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.35))
+                    .padding(18)
                 }
-                .padding(18)
             }
-            .navigationTitle("محرك الموقع المباشر")
+            .navigationTitle("وضع التحضير والاتصال")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1219,67 +1332,390 @@ private struct PairingSetupSheet: View {
                     .foregroundColor(.r6x9PurpleAccent)
                 }
             }
+            .onAppear {
+                manualIPDraft = manager.wifiManualIP
+            }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.large])
     }
 
-    private var statusCard: some View {
+    private var modeSwitcherCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(manager.isEngineReady ? Color.green : Color.orange)
-                    .frame(width: 10, height: 10)
-                Text(manager.engineStatusText)
-                    .font(.headline)
-                    .foregroundColor(.white)
-                Spacer()
-            }
+            Text("اختر طريقة التشغيل")
+                .font(.caption.weight(.bold))
+                .foregroundColor(.gray)
 
-            if !manager.engineNote.isEmpty {
-                Text(manager.engineNote)
-                    .font(.caption)
-                    .foregroundColor(.white.opacity(0.8))
-            }
+            VStack(spacing: 8) {
+                ForEach(ConnectionTransportMode.allCases) { option in
+                    let isSelected = manager.transportMode == option
+                    Button {
+                        manager.setTransportMode(option)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: option.iconName)
+                                .font(.headline)
+                                .foregroundColor(isSelected ? .white : .r6x9PurpleAccent)
+                                .frame(width: 26)
 
-            if let pairing = manager.pairingInfo {
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark.seal.fill")
-                        .foregroundColor(.green)
-                    Text("ملف الاقتران محفوظ: \(pairing.shortUDID)")
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(.green)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(option.title)
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundColor(.white)
+                                Text(option == .wifiBridge
+                                     ? "اتصال تلقائي عبر Bonjour (_r6x9._tcp) أو IP محلي"
+                                     : "تثبيت مباشر بدون كمبيوتر عبر pairing.plist و LocalDevVPN")
+                                    .font(.caption2)
+                                    .foregroundColor(isSelected ? .white.opacity(0.85) : .gray)
+                            }
+
+                            Spacer()
+
+                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                .foregroundColor(isSelected ? .white : .gray)
+                        }
+                        .padding(12)
+                        .background(
+                            Group {
+                                if isSelected {
+                                    LinearGradient(
+                                        colors: [Color.r6x9Purple, Color.r6x9PurpleAccent],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
+                                } else {
+                                    Color.black.opacity(0.65)
+                                }
+                            }
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                .stroke(isSelected ? Color.white.opacity(0.25) : Color.r6x9Purple.opacity(0.35), lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    }
                 }
             }
         }
         .padding(14)
-        .background(Color.black.opacity(0.6))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color.r6x9Purple.opacity(0.55), lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(Color.black.opacity(0.45))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    private var importPairingButton: some View {
-        Button(action: onPickFile) {
-            HStack(spacing: 8) {
-                Image(systemName: "doc.badge.plus")
-                    .font(.headline)
-                Text(manager.pairingInfo == nil ? "استيراد ملف pairing.plist" : "تحديث ملف pairing.plist")
-                    .font(.headline.weight(.bold))
+    // MARK: Mode 1 — Wi-Fi Network Bridge
+
+    private var wifiBridgeSection: some View {
+        VStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Circle()
+                        .fill(manager.isWifiConnected ? Color.green : Color.orange)
+                        .frame(width: 10, height: 10)
+                    Text(manager.wifiConnectionStatusText)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundColor(.white)
+                    Spacer()
+                }
+
+                Text("البحث التلقائي: _r6x9._tcp • المنفذ 8765")
+                    .font(.caption2)
+                    .foregroundColor(.gray)
+
+                if let bridgeName = manager.discoveredBridgeName {
+                    Text("الجسر المكتشف: \(bridgeName)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.green)
+                }
+
+                if let err = manager.wifiLastError, !err.isEmpty {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundColor(.orange)
+                        .lineLimit(2)
+                }
             }
-            .foregroundColor(.white)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 14)
-            .background(
-                LinearGradient(
-                    colors: [Color.r6x9Purple, Color.r6x9PurpleAccent],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
+            .padding(14)
+            .background(Color.black.opacity(0.6))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(Color.r6x9Purple.opacity(0.5), lineWidth: 1)
             )
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("عنوان IP المحلي للكمبيوتر (اختياري)")
+                    .font(.caption.weight(.bold))
+                    .foregroundColor(.gray)
+
+                TextField("192.168.1.100", text: $manualIPDraft)
+                    .keyboardType(.decimalPad)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .environment(\.layoutDirection, .leftToRight)
+                    .font(.system(.body, design: .monospaced))
+                    .foregroundColor(.white)
+                    .padding(12)
+                    .background(Color.black.opacity(0.75))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(Color.r6x9PurpleAccent.opacity(0.6), lineWidth: 1)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            Button {
+                manager.saveWifiManualIP(manualIPDraft)
+                dismiss()
+            } label: {
+                Text("حفظ والاتصال اليدوي")
+                    .font(.headline.weight(.bold))
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+                    .background(
+                        LinearGradient(
+                            colors: [Color.r6x9Purple, Color.r6x9PurpleAccent],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    manager.enableWifiAutoDiscovery()
+                } label: {
+                    Label("بحث تلقائي", systemImage: "dot.radiowaves.left.and.right")
+                        .font(.caption.weight(.bold))
+                        .foregroundColor(.r6x9PurpleAccent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(Color.black.opacity(0.65))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .stroke(Color.r6x9PurpleAccent.opacity(0.6), lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+
+                Button {
+                    manager.reconnectWifi()
+                } label: {
+                    Label("إعادة الاتصال", systemImage: "arrow.clockwise")
+                        .font(.caption.weight(.bold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 11)
+                        .background(Color.black.opacity(0.65))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .stroke(Color.white.opacity(0.2), lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+            }
+        }
+    }
+
+    // MARK: Mode 2 — Cellular 5G (3-Way pairing.plist Input)
+
+    private var cellular5GSection: some View {
+        VStack(spacing: 12) {
+            // Pairing Status Card
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Circle()
+                        .fill(manager.isOnDeviceReady ? Color.green : Color.orange)
+                        .frame(width: 10, height: 10)
+                    Text(manager.onDeviceStatusText)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundColor(.white)
+                    Spacer()
+                }
+
+                if !manager.onDeviceNote.isEmpty {
+                    Text(manager.onDeviceNote)
+                        .font(.caption)
+                        .foregroundColor(.white.opacity(0.82))
+                }
+
+                if let pairing = manager.pairingInfo {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.seal.fill")
+                            .foregroundColor(.green)
+                        Text("ملف الاقتران مفعّل: \(pairing.shortUDID)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.green)
+                    }
+                }
+            }
+            .padding(14)
+            .background(Color.black.opacity(0.6))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(Color.r6x9Purple.opacity(0.55), lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+            // Option 1 (Primary Fast): Paste Raw XML or Base64 Plist
+            Button(action: onOpenPasteSheet) {
+                HStack(spacing: 10) {
+                    Image(systemName: "doc.on.clipboard.fill")
+                        .font(.headline)
+                    Text("لصق محتوى الملف نصياً (Paste Plist)")
+                        .font(.subheadline.weight(.bold))
+                }
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 14)
+                .background(
+                    LinearGradient(
+                        colors: [Color.r6x9Purple, Color.r6x9PurpleAccent],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            }
+
+            // Option 2 (Secondary): Native UIKit Document Picker (Zero Freeze)
+            Button(action: onOpenNativePicker) {
+                HStack(spacing: 10) {
+                    Image(systemName: "folder.badge.plus")
+                        .font(.headline)
+                    Text("اختيار ملف pairing.plist من الملفات")
+                        .font(.subheadline.weight(.bold))
+                }
+                .foregroundColor(.r6x9PurpleAccent)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 13)
+                .background(Color.black.opacity(0.65))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        .stroke(Color.r6x9PurpleAccent.opacity(0.7), lineWidth: 1.2)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            }
+
+            // Option 3 (Tertiary): Auto-Folder Documents/pairing.plist
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "folder.fill")
+                        .foregroundColor(.r6x9PurpleAccent)
+                    Text("الاستيراد التلقائي من مجلد R6X9")
+                        .font(.caption.weight(.bold))
+                        .foregroundColor(.white)
+                }
+
+                Text("يمكنك نسخ ملف pairing.plist داخل تطبيق الملفات في المسار: «على هذا الـ iPhone > R6X9» وسيتم تفعيله تلقائياً عند فتح التطبيق.")
+                    .font(.caption2)
+                    .foregroundColor(.gray)
+
+                Button {
+                    onScanDocumentsFolder()
+                } label: {
+                    Label("فحص مجلد R6X9 الآن", systemImage: "arrow.triangle.2.circlepath")
+                        .font(.caption.weight(.bold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+            }
+            .padding(12)
+            .background(Color.black.opacity(0.5))
             .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         }
+    }
+}
+
+// MARK: - Paste Raw XML / Base64 Plist Sheet
+
+private struct PastePairingSheet: View {
+    let onSaveText: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var plistText: String = ""
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color.midnightBlue.ignoresSafeArea()
+
+                VStack(spacing: 14) {
+                    HStack {
+                        Text("الصق محتوى XML أو Base64 الخاص بـ pairing.plist")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(.gray)
+                        Spacer()
+                        Button {
+                            if let clip = UIPasteboard.general.string {
+                                plistText = clip
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "doc.on.clipboard")
+                                Text("لصق من الحافظة")
+                            }
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.r6x9Purple.opacity(0.6))
+                            .clipShape(Capsule())
+                        }
+                    }
+
+                    TextEditor(text: $plistText)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundColor(.white)
+                        .scrollContentBackground(.hidden)
+                        .environment(\.layoutDirection, .leftToRight)
+                        .padding(10)
+                        .background(Color.black.opacity(0.78))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(Color.r6x9PurpleAccent.opacity(0.65), lineWidth: 1.2)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                    Button {
+                        onSaveText(plistText)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.shield.fill")
+                            Text("حفظ وتفعيل")
+                                .font(.headline.weight(.bold))
+                        }
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                        .background(
+                            LinearGradient(
+                                colors: [Color.r6x9Purple, Color.r6x9PurpleAccent],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    }
+                    .disabled(plistText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                .padding(16)
+            }
+            .navigationTitle("لصق pairing.plist")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("إلغاء") {
+                        dismiss()
+                    }
+                    .foregroundColor(.r6x9PurpleAccent)
+                }
+            }
+        }
+        .presentationDetents([.large])
     }
 }
 
@@ -1288,7 +1724,8 @@ private struct PairingSetupSheet: View {
 private struct HiddenDeveloperSheet: View {
     @ObservedObject var manager: LocationBridgeManager
     @ObservedObject var licenseManager: LicenseManager
-    let onImportPairing: () -> Void
+    let onOpenPasteSheet: () -> Void
+    let onOpenNativePicker: () -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -1321,19 +1758,23 @@ private struct HiddenDeveloperSheet: View {
 
     private var diagnosticsCard: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("On-Device Engine")
+            Text("Active Transport")
                 .font(.caption.weight(.bold))
                 .foregroundColor(.r6x9PurpleAccent)
 
-            Text(manager.engineDiagnosticText)
-                .font(.system(.caption, design: .monospaced))
+            Text("Mode: \(manager.transportMode.title)")
+                .font(.caption.weight(.semibold))
                 .foregroundColor(.white)
+
+            Text(manager.onDeviceDiagnosticText)
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundColor(.gray)
                 .environment(\.layoutDirection, .leftToRight)
 
             if let pairing = manager.pairingInfo {
                 Text("Pairing UDID: \(pairing.udid)")
                     .font(.system(.caption2, design: .monospaced))
-                    .foregroundColor(.gray)
+                    .foregroundColor(.green)
                     .environment(\.layoutDirection, .leftToRight)
             }
         }
@@ -1368,13 +1809,23 @@ private struct HiddenDeveloperSheet: View {
 
     private var actionsSection: some View {
         VStack(spacing: 10) {
-            Button(action: onImportPairing) {
-                Label("استيراد / استبدال pairing.plist", systemImage: "doc.badge.plus")
+            Button(action: onOpenPasteSheet) {
+                Label("لصق محتوى pairing.plist نصياً", systemImage: "doc.on.clipboard.fill")
                     .font(.subheadline.weight(.bold))
                     .foregroundColor(.white)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 12)
                     .background(Color.r6x9Purple)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+
+            Button(action: onOpenNativePicker) {
+                Label("اختيار ملف pairing.plist", systemImage: "folder.badge.plus")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundColor(.r6x9PurpleAccent)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(Color.black.opacity(0.6))
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 

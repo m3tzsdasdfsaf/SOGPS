@@ -45,8 +45,12 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_r6x9._tcp</string>
+	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>يحتاج تطبيق R6X9 للوصول إلى النفق المحلي على الجهاز لتشغيل محاكاة الموقع مباشرة عبر شبكات 5G و Wi-Fi.</string>
+	<string>يحتاج تطبيق R6X9 للوصول إلى الشبكة المحلية لاكتشاف جسر Wi-Fi تلقائياً أو الاتصال بالنفق المحلي على الجهاز لوضع 5G.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>يحتاج تطبيق R6X9 إلى موقعك الحالي لعرضه على الخريطة وحساب المسافة بين الموقع الحقيقي والموقع المستهدف.</string>
 	<key>UIApplicationSceneManifest</key>

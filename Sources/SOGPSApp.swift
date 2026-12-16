@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct R6X9App: App {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var licenseManager = LicenseManager()
     @StateObject private var locationManager = LocationBridgeManager()
     @State private var incomingFileBanner: String?
@@ -50,9 +51,23 @@ struct R6X9App: App {
             .preferredColorScheme(.dark)
             .animation(.easeInOut(duration: 0.25), value: licenseManager.isActivated)
             .animation(.easeInOut(duration: 0.25), value: incomingFileBanner)
+            .onAppear {
+                scanDocumentsFolder()
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active {
+                    scanDocumentsFolder()
+                }
+            }
             .onOpenURL { url in
                 handleIncomingPairingURL(url)
             }
+        }
+    }
+
+    private func scanDocumentsFolder() {
+        locationManager.autoScanDocumentsPairing { record in
+            showTemporaryBanner("تم اكتشاف وحفظ pairing.plist تلقائياً (\(record.shortUDID))")
         }
     }
 

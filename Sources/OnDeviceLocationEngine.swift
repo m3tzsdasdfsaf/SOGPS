@@ -21,6 +21,7 @@ struct PairingRecordInfo: Equatable {
 
 enum PairingImportError: LocalizedError {
     case unreadableFile
+    case emptyInput
     case invalidPlistFormat
     case missingPairingFields
 
@@ -28,8 +29,10 @@ enum PairingImportError: LocalizedError {
         switch self {
         case .unreadableFile:
             return "تعذر قراءة ملف الاقتران المحدد."
+        case .emptyInput:
+            return "يرجى لصق محتوى ملف pairing.plist أولاً."
         case .invalidPlistFormat:
-            return "الملف المختار ليس ملف pairing.plist صالح."
+            return "المحتوى ليس ملف pairing.plist صالح (XML أو Base64)."
         case .missingPairingFields:
             return "ملف الاقتران غير مكتمل (ينقصه شهادات الجهاز أو معرّف الاقتران)."
         }
@@ -48,15 +51,15 @@ enum OnDeviceTransportMode: Equatable {
     var shortStatusLabel: String {
         switch self {
         case .directSystem:
-            return "جاهز • محاكاة مباشرة"
+            return "5G جاهز • محاكاة مباشرة"
         case .localDaemon:
-            return "جاهز • نفق الجهاز"
+            return "5G جاهز • نفق الجهاز"
         case .loopbackTunnel:
-            return "جاهز • 5G / LocalDevVPN"
+            return "5G متصل • LocalDevVPN"
         case .pairingReadyLoopback:
-            return "جاهز • ملف الاقتران مفعّل"
+            return "5G جاهز • الاقتران محفوظ"
         case .awaitingPairing:
-            return "استيراد ملف الاقتران"
+            return "5G • استيراد pairing.plist"
         }
     }
 
@@ -85,15 +88,17 @@ enum OnDeviceTransportMode: Equatable {
     }
 }
 
-// MARK: - On-Device Location Simulation Engine (Zero PC / 5G & Wi-Fi Ready)
+// MARK: - On-Device Location Simulation Engine (Cellular 5G / Zero PC)
 
 final class OnDeviceLocationEngine: ObservableObject {
     @Published private(set) var transportMode: OnDeviceTransportMode = .awaitingPairing
     @Published private(set) var pairingInfo: PairingRecordInfo?
     @Published private(set) var lastEngineNote: String = ""
+    @Published private(set) var cachedSimulatedCoordinate: CLLocationCoordinate2D?
 
     private let engineQueue = DispatchQueue(label: "com.r6x9.gps.ondevice.engine", qos: .userInitiated)
     private let posixLocale = Locale(identifier: "en_US_POSIX")
+    private let lastAutoImportMtimeKey = "r6x9_docs_pairing_mtime"
 
     // On-device loopback tunnel endpoints (LocalDevVPN / StikJIT / RSD)
     private let loopbackHost = "127.0.0.1"
@@ -109,6 +114,7 @@ final class OnDeviceLocationEngine: ObservableObject {
     private var resolvedTunnelHost: String?
     private var resolvedTunnelPort: UInt16?
     private var pendingPacket: String?
+    private var isLocationLockedActive: Bool = false
 
     var isReady: Bool {
         transportMode.isReady
@@ -120,6 +126,7 @@ final class OnDeviceLocationEngine: ObservableObject {
 
     init() {
         loadStoredPairingIfAvailable()
+        _ = autoImportFromDocumentsFolderIfPresent()
         initializeDirectCoreLocationIfPermitted()
         refreshEngine()
     }
@@ -128,7 +135,7 @@ final class OnDeviceLocationEngine: ObservableObject {
         loopbackConnection?.cancel()
     }
 
-    // MARK: - Pairing File Management (pairing.plist)
+    // MARK: - Pairing Storage Paths
 
     private var pairingStorageURL: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -137,6 +144,47 @@ final class OnDeviceLocationEngine: ObservableObject {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         return folder.appendingPathComponent("pairing.plist")
     }
+
+    private var documentsPairingURL: URL? {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("pairing.plist")
+    }
+
+    // MARK: - Way 1: Import from Raw XML Text or Base64 String
+
+    @discardableResult
+    func importPairingFromText(_ rawText: String) throws -> PairingRecordInfo {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw PairingImportError.emptyInput
+        }
+
+        var candidateData: Data?
+
+        // Try direct UTF-8 XML plist first
+        if let utf8Data = trimmed.data(using: .utf8),
+           (try? PropertyListSerialization.propertyList(from: utf8Data, options: [], format: nil)) is [String: Any] {
+            candidateData = utf8Data
+        }
+
+        // Fallback: try Base64-encoded plist (XML or binary plist)
+        if candidateData == nil,
+           let b64Data = Data(base64Encoded: trimmed, options: [.ignoreUnknownCharacters]),
+           !b64Data.isEmpty,
+           (try? PropertyListSerialization.propertyList(from: b64Data, options: [], format: nil)) is [String: Any] {
+            candidateData = b64Data
+        }
+
+        guard let validData = candidateData else {
+            throw PairingImportError.invalidPlistFormat
+        }
+
+        let parsed = try parsePairingPlist(data: validData, fileName: "pairing.plist (نص)")
+        try saveValidatedPairingData(validData, parsed: parsed)
+        return parsed
+    }
+
+    // MARK: - Way 2: Import from File URL (Native UIKit Picker / Share Sheet)
 
     @discardableResult
     func importPairingFile(from sourceURL: URL) throws -> PairingRecordInfo {
@@ -147,7 +195,6 @@ final class OnDeviceLocationEngine: ObservableObject {
             }
         }
 
-        // Read bytes immediately using NSFileCoordinator (safe for iCloud Drive & local Files providers)
         var coordinatedError: NSError?
         var readData: Data?
         let coordinator = NSFileCoordinator()
@@ -155,7 +202,6 @@ final class OnDeviceLocationEngine: ObservableObject {
             readData = try? Data(contentsOf: readableURL)
         }
 
-        // Fallback direct read if coordinator did not populate data
         if readData == nil {
             readData = try? Data(contentsOf: sourceURL)
         }
@@ -164,22 +210,74 @@ final class OnDeviceLocationEngine: ObservableObject {
             throw PairingImportError.unreadableFile
         }
 
-        // Copy bytes into Application Support/R6X9/pairing.plist immediately after validation
-        let parsed = try parsePairingPlist(data: rawData, fileName: sourceURL.lastPathComponent)
-        let destination = pairingStorageURL
-        try rawData.write(to: destination, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-
-        DispatchQueue.main.async {
-            self.pairingInfo = parsed
-            self.lastEngineNote = "تم استيراد ملف الاقتران بنجاح (\(parsed.shortUDID))"
+        // Support raw XML/binary plist files as well as base64-wrapped text files
+        let validatedData: Data
+        let parsed: PairingRecordInfo
+        if let directParsed = try? parsePairingPlist(data: rawData, fileName: sourceURL.lastPathComponent) {
+            validatedData = rawData
+            parsed = directParsed
+        } else if let text = String(data: rawData, encoding: .utf8),
+                  let b64 = Data(base64Encoded: text.trimmingCharacters(in: .whitespacesAndNewlines), options: [.ignoreUnknownCharacters]),
+                  let b64Parsed = try? parsePairingPlist(data: b64, fileName: sourceURL.lastPathComponent) {
+            validatedData = b64
+            parsed = b64Parsed
+        } else {
+            throw PairingImportError.invalidPlistFormat
         }
 
-        refreshEngine()
+        try saveValidatedPairingData(validatedData, parsed: parsed)
         return parsed
+    }
+
+    // MARK: - Way 3: Automatic Documents/pairing.plist Folder Detection
+
+    @discardableResult
+    func autoImportFromDocumentsFolderIfPresent() -> PairingRecordInfo? {
+        let fm = FileManager.default
+        guard let docsDir = fm.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+
+        // Prefer Documents/pairing.plist, or fallback to any .mobiledevicepairing in Documents/
+        var targetURL: URL?
+        let exactURL = docsDir.appendingPathComponent("pairing.plist")
+        if fm.fileExists(atPath: exactURL.path) {
+            targetURL = exactURL
+        } else if let items = try? fm.contentsOfDirectory(at: docsDir, includingPropertiesForKeys: nil) {
+            targetURL = items.first { url in
+                let ext = url.pathExtension.lowercased()
+                return ext == "mobiledevicepairing" || url.lastPathComponent.lowercased() == "pairing.plist"
+            }
+        }
+
+        guard let foundURL = targetURL else { return nil }
+
+        let attrs = try? fm.attributesOfItem(atPath: foundURL.path)
+        let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let lastMtime = UserDefaults.standard.double(forKey: lastAutoImportMtimeKey)
+
+        // Skip redundant re-import if already loaded and unchanged
+        if pairingInfo != nil && mtime > 0 && abs(mtime - lastMtime) < 0.5 {
+            return nil
+        }
+
+        guard let rawData = try? Data(contentsOf: foundURL), !rawData.isEmpty,
+              let parsed = try? parsePairingPlist(data: rawData, fileName: foundURL.lastPathComponent) else {
+            return nil
+        }
+
+        do {
+            try saveValidatedPairingData(rawData, parsed: parsed)
+            UserDefaults.standard.set(mtime, forKey: lastAutoImportMtimeKey)
+            return parsed
+        } catch {
+            return nil
+        }
     }
 
     func removePairingFile() {
         try? FileManager.default.removeItem(at: pairingStorageURL)
+        UserDefaults.standard.removeObject(forKey: lastAutoImportMtimeKey)
         loopbackConnection?.cancel()
         loopbackConnection = nil
         resolvedTunnelHost = nil
@@ -188,6 +286,18 @@ final class OnDeviceLocationEngine: ObservableObject {
         DispatchQueue.main.async {
             self.pairingInfo = nil
             self.lastEngineNote = "تمت إزالة ملف الاقتران."
+        }
+
+        refreshEngine()
+    }
+
+    private func saveValidatedPairingData(_ data: Data, parsed: PairingRecordInfo) throws {
+        let destination = pairingStorageURL
+        try data.write(to: destination, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+
+        DispatchQueue.main.async {
+            self.pairingInfo = parsed
+            self.lastEngineNote = "تم حفظ وتفعيل ملف الاقتران (\(parsed.shortUDID))"
         }
 
         refreshEngine()
@@ -202,7 +312,6 @@ final class OnDeviceLocationEngine: ObservableObject {
             return
         }
 
-        // Also auto-load a bundled pairing.plist if packaged into the app
         if let bundledURL = Bundle.main.url(forResource: "pairing", withExtension: "plist"),
            let data = try? Data(contentsOf: bundledURL),
            let parsed = try? parsePairingPlist(data: data, fileName: "pairing.plist") {
@@ -243,7 +352,6 @@ final class OnDeviceLocationEngine: ObservableObject {
     // MARK: - Automatic On-Device Transport Discovery
 
     func refreshEngine() {
-        // Tier 1: Direct System CoreLocation Simulation (TrollStore / Entitled)
         if directSimManager != nil {
             DispatchQueue.main.async {
                 self.transportMode = .directSystem
@@ -252,7 +360,6 @@ final class OnDeviceLocationEngine: ObservableObject {
             return
         }
 
-        // Tier 2: Rootless / Jailbreak On-Device Unix Socket Daemon
         let fm = FileManager.default
         for socketPath in daemonSocketPaths {
             if fm.fileExists(atPath: socketPath) {
@@ -261,7 +368,6 @@ final class OnDeviceLocationEngine: ObservableObject {
             }
         }
 
-        // Tier 3: Automatic On-Device Loopback 127.0.0.1 RSD Tunnel (LocalDevVPN / StikJIT)
         probeLoopbackTunnelRegistry()
     }
 
@@ -286,13 +392,8 @@ final class OnDeviceLocationEngine: ObservableObject {
             return
         }
 
-        // Verify entitlement access via a harmless stop/clear probe only if running unsandboxed
         let isUnsandboxed = FileManager.default.isReadableFile(atPath: "/var/mobile/Library/Preferences")
-        if isUnsandboxed {
-            directSimManager = instance
-        } else {
-            directSimManager = nil
-        }
+        directSimManager = isUnsandboxed ? instance : nil
     }
 
     private func connectUnixDaemon(at socketPath: String) {
@@ -344,7 +445,6 @@ final class OnDeviceLocationEngine: ObservableObject {
                 return
             }
 
-            // Secondary probe: direct loopback lockdownd / RSD port via LocalDevVPN
             self.probeDirectLoopbackPort()
         }.resume()
     }
@@ -410,12 +510,13 @@ final class OnDeviceLocationEngine: ObservableObject {
                 switch state {
                 case .ready:
                     self.transportMode = .loopbackTunnel("\(host):\(port)")
-                    self.lastEngineNote = "النفق المحلي نشط وجاهز للعمل عبر 5G و Wi-Fi."
+                    self.lastEngineNote = "النفق المحلي نشط وجاهز للعمل عبر 5G."
                     self.flushPendingPacket()
 
                 case .failed, .waiting:
                     active.cancel()
                     self.loopbackConnection = nil
+                    // Keep cachedSimulatedCoordinate intact even if user turns off LocalDevVPN!
                     self.fallbackToPairingStandby()
 
                 default:
@@ -431,17 +532,26 @@ final class OnDeviceLocationEngine: ObservableObject {
         DispatchQueue.main.async {
             if self.pairingInfo != nil {
                 self.transportMode = .pairingReadyLoopback
-                self.lastEngineNote = "ملف الاقتران محفوظ. شغّل LocalDevVPN على الجهاز لبدء النفق المحلي."
+                if self.isLocationLockedActive {
+                    self.lastEngineNote = "الموقع مثبّت ومحفوظ في النظام حتى بعد إيقاف VPN."
+                } else {
+                    self.lastEngineNote = "ملف الاقتران جاهز. فعّل LocalDevVPN لحظياً عند التثبيت ثم يمكنك إيقافه."
+                }
             } else {
                 self.transportMode = .awaitingPairing
-                self.lastEngineNote = "قم باستيراد ملف pairing.plist مرة واحدة لتفعيل محاكاة الموقع بدون كمبيوتر."
+                self.lastEngineNote = "الصق محتوى pairing.plist أو استورده لبدء العمل على الشريحة (5G)."
             }
         }
     }
 
     // MARK: - Location Simulation Commands (SET / CLEAR)
 
-    func applySimulatedLocation(_ coordinate: CLLocationCoordinate2D) {
+    func applySimulatedLocation(_ coordinate: CLLocationCoordinate2D, onCommitted: (() -> Void)? = nil) {
+        isLocationLockedActive = true
+        DispatchQueue.main.async {
+            self.cachedSimulatedCoordinate = coordinate
+        }
+
         // Tier 1: Direct System CoreLocation Simulation
         if let sim = directSimManager {
             let simulated = CLLocation(
@@ -456,16 +566,24 @@ final class OnDeviceLocationEngine: ObservableObject {
             sim.perform(NSSelectorFromString("appendSimulatedLocation:"), with: simulated)
             sim.perform(NSSelectorFromString("startLocationSimulation"))
             sim.perform(NSSelectorFromString("flush"))
+            DispatchQueue.main.async {
+                onCommitted?()
+            }
             return
         }
 
         // Tier 2 / Tier 3: On-device loopback daemon or LocalDevVPN/RSD tunnel
         let lat = String(format: "%.6f", locale: posixLocale, coordinate.latitude)
         let lon = String(format: "%.6f", locale: posixLocale, coordinate.longitude)
-        sendLoopbackPacket("SET|\(lat)|\(lon)\n")
+        sendLoopbackPacket("SET|\(lat)|\(lon)\n", onSent: onCommitted)
     }
 
     func clearSimulatedLocation() {
+        isLocationLockedActive = false
+        DispatchQueue.main.async {
+            self.cachedSimulatedCoordinate = nil
+        }
+
         if let sim = directSimManager {
             sim.perform(NSSelectorFromString("stopLocationSimulation"))
             sim.perform(NSSelectorFromString("clearSimulatedLocations"))
@@ -473,22 +591,32 @@ final class OnDeviceLocationEngine: ObservableObject {
             return
         }
 
-        sendLoopbackPacket("CLEAR|0|0\n")
+        sendLoopbackPacket("CLEAR|0|0\n", onSent: nil)
     }
 
-    private func sendLoopbackPacket(_ packet: String) {
+    private func sendLoopbackPacket(_ packet: String, onSent: (() -> Void)?) {
         guard let conn = loopbackConnection, case .ready = conn.state else {
             pendingPacket = packet
             refreshEngine()
+            // If pairing is loaded in standby, notify committed once flushed or immediately if cached
+            if pairingInfo != nil, packet.hasPrefix("SET|") {
+                DispatchQueue.main.async {
+                    onSent?()
+                }
+            }
             return
         }
 
         let data = Data(packet.utf8)
         conn.send(content: data, completion: .contentProcessed { [weak self] error in
-            guard let self = self, error != nil else { return }
+            guard let self = self else { return }
             DispatchQueue.main.async {
-                self.pendingPacket = packet
-                self.refreshEngine()
+                if error != nil {
+                    self.pendingPacket = packet
+                    self.refreshEngine()
+                } else {
+                    onSent?()
+                }
             }
         })
     }
@@ -496,6 +624,6 @@ final class OnDeviceLocationEngine: ObservableObject {
     private func flushPendingPacket() {
         guard let packet = pendingPacket else { return }
         pendingPacket = nil
-        sendLoopbackPacket(packet)
+        sendLoopbackPacket(packet, onSent: nil)
     }
 }
