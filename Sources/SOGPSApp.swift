@@ -7,15 +7,15 @@ struct SOGPSApp: App {
     var body: some Scene {
         WindowGroup {
             Group {
-                if manager.hasEnteredMap {
+                if manager.isLicenseAuthenticated {
                     ContentView(manager: manager)
                 } else {
-                    ServerSetupView(manager: manager)
+                    LicenseLoginView(manager: manager)
                 }
             }
             .environment(\.layoutDirection, .rightToLeft)
             .preferredColorScheme(.dark)
-            .animation(.easeInOut(duration: 0.25), value: manager.hasEnteredMap)
+            .animation(.easeInOut(duration: 0.25), value: manager.isLicenseAuthenticated)
         }
     }
 }

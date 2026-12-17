@@ -22,15 +22,37 @@ targets:
     sources:
       - path: Sources
       - path: Assets.xcassets
+    dependencies:
+      - target: SOGPSTunnel
+        embed: true
     settings:
       base:
         PRODUCT_NAME: SOGPS
         PRODUCT_BUNDLE_IDENTIFIER: com.mjro7.sogps
         INFOPLIST_FILE: Info.plist
         GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: SOGPS.entitlements
         CODE_SIGN_STYLE: Manual
         DEVELOPMENT_TEAM: ""
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     scheme:
       testTargets: []
       gatherCoverageData: false
+
+  SOGPSTunnel:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: TunnelExtension/Sources
+    settings:
+      base:
+        PRODUCT_NAME: SOGPSTunnel
+        PRODUCT_BUNDLE_IDENTIFIER: com.mjro7.sogps.tunnel
+        INFOPLIST_FILE: TunnelExtension/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: TunnelExtension/SOGPSTunnel.entitlements
+        CODE_SIGN_STYLE: Manual
+        DEVELOPMENT_TEAM: ""
+        SKIP_INSTALL: YES
+        APPLICATION_EXTENSION_API_ONLY: YES

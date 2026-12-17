@@ -1,26 +1,44 @@
 import Foundation
 import CoreLocation
-import Network
 import Combine
 import CoreGraphics
+import CryptoKit
+import NetworkExtension
+import UIKit
 
 // MARK: - Models
 
-enum SpoofMode: String, CaseIterable, Identifiable {
-    case pin = "تثبيت"
-    case route = "مسار"
-    case joystick = "تحكم"
+enum SpoofWorkflowPhase: Equatable {
+    case idle
+    case connectingVPN
+    case sendingCommand(String)
+    case disconnectingVPN
+    case success(String)
+    case error(String)
 
-    var id: String { rawValue }
-
-    var iconName: String {
+    var isBusy: Bool {
         switch self {
-        case .pin:
-            return "mappin.and.ellipse"
-        case .route:
-            return "point.topleft.down.to.point.bottomright.curvepath"
-        case .joystick:
-            return "gamecontroller.fill"
+        case .connectingVPN, .sendingCommand, .disconnectingVPN:
+            return true
+        default:
+            return false
+        }
+    }
+
+    var displayMessage: String {
+        switch self {
+        case .idle:
+            return ""
+        case .connectingVPN:
+            return "1/3 جاري تشغيل نفق الـ VPN والاتصال بالسيرفر..."
+        case .sendingCommand(let text):
+            return "2/3 \(text)"
+        case .disconnectingVPN:
+            return "3/3 تم التأكيد! جاري فصل الـ VPN لإخفاء الأيقونة..."
+        case .success(let text):
+            return text
+        case .error(let text):
+            return text
         }
     }
 }
@@ -54,52 +72,94 @@ struct SavedLocation: Codable, Identifiable, Equatable {
     }
 }
 
-// MARK: - LocationBridgeManager
+// MARK: - API Payloads
+
+private struct LicenseAuthRequest: Encodable {
+    let key: String
+    let device_id: String
+}
+
+private struct LicenseAuthResponse: Decodable {
+    let valid: Bool
+    let status: String
+    let remaining_seconds: Int?
+    let expires_at: String?
+    let message: String?
+}
+
+private struct LocationSetRequest: Encodable {
+    let license_key: String
+    let lat: Double
+    let lng: Double
+    let device_id: String
+    let pairing_udid: String
+}
+
+private struct LocationClearRequest: Encodable {
+    let license_key: String
+    let device_id: String
+    let pairing_udid: String
+}
+
+private struct LocationActionResponse: Decodable {
+    let status: String
+    let message: String?
+}
+
+// MARK: - LocationBridgeManager (Connect -> Set Location -> Auto Disconnect VPN)
 
 final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     // MARK: - Constants
 
-    private let bonjourType = "_sogps._tcp"
-    private let bonjourDomain = "local."
-    private let defaultBridgePort: UInt16 = 8765
-    private let resetDistanceThresholdKm: Double = 15.0
+    private let defaultVPSServerURL = "http://185.227.69.163:5050"
+    private let defaultTunnelPort = 51820
+    private let hmacReplayWindowSeconds: TimeInterval = 300.0
 
-    private let serverAddressDefaultsKey = "saved_server_address"
-    private let useManualIPDefaultsKey = "use_manual_ip"
+    // Shared HMAC-SHA256 secret (XOR 0x5A) matching vps_server/server.py & license_server/server.py
+    private let hmacMask: UInt8 = 0x5A
+    private let obfuscatedSecret: [UInt8] = [
+        0x08, 0x6C, 0x02, 0x63, 0x05, 0x09, 0x69, 0x39,
+        0x2F, 0x28, 0x69, 0x05, 0x12, 0x37, 0x3B, 0x39,
+        0x05, 0x11, 0x69, 0x23, 0x05, 0x68, 0x6A, 0x68,
+        0x6C, 0x05, 0x7B, 0x63, 0x22, 0x79, 0x6D, 0x2A,
+        0x0B, 0x68, 0x37, 0x0C, 0x62, 0x20, 0x16, 0x6E,
+        0x2D, 0x11
+    ]
+
+    private let licenseKeyStorageKey = "saved_license_key"
+    private let deviceIDStorageKey = "saved_device_id"
+    private let vpsURLStorageKey = "saved_vps_server_url"
+    private let pairingUDIDStorageKey = "saved_pairing_udid"
+    private let tunnelPortStorageKey = "saved_tunnel_port"
     private let favoritesKey = "saved_favorites"
     private let recentSearchesKey = "recent_searches"
 
-    // MARK: - Published Navigation & Connection State
+    // MARK: - Published Auth & VPS State
 
-    @Published var hasEnteredMap: Bool = false
-    @Published var serverAddress: String = ""
-    @Published var useManualIP: Bool = false
-    @Published var isConnected: Bool = false
-    @Published var isConnecting: Bool = false
-    @Published var isAutoDiscovered: Bool = false
-    @Published var discoveredServiceName: String?
-    @Published var connectionStatusText: String = "جاري البحث عن السيرفر عبر Wi-Fi..."
-    @Published var lastNetworkError: String?
+    @Published var isLicenseAuthenticated: Bool = false
+    @Published var isCheckingLicense: Bool = true
+    @Published var isActivatingLicense: Bool = false
+    @Published var licenseKeyInput: String = ""
+    @Published var licenseErrorMessage: String?
+    @Published var licenseRemainingDisplay: String = ""
 
-    // MARK: - Published Location & Spoofing State
+    @Published var vpsServerURL: String = "http://185.227.69.163:5050"
+    @Published var pairingUDID: String = ""
+    @Published var tunnelPort: Int = 51820
+
+    // MARK: - Published VPN & Workflow State
+
+    @Published var vpnStatus: NEVPNStatus = .disconnected
+    @Published var vpnStatusText: String = "VPN مفصول (مخفي)"
+    @Published var workflowPhase: SpoofWorkflowPhase = .idle
+
+    // MARK: - Published Map & Location State
 
     @Published var realCoordinate: CLLocationCoordinate2D?
     @Published var targetCoordinate: CLLocationCoordinate2D = CLLocationCoordinate2D(latitude: 24.7136, longitude: 46.6753)
     @Published var spoofedCoordinate: CLLocationCoordinate2D?
-    @Published var routeStartCoordinate: CLLocationCoordinate2D?
     @Published var selectedLocationName: String = "الرياض"
-
-    @Published var mode: SpoofMode = .pin
-    @Published var speedKmh: Double = 30.0
     @Published var isSpoofing: Bool = false
-    @Published var routeProgress: Double = 0.0
-    @Published var routeCompleted: Bool = false
-    @Published var joystickVector: CGVector = .zero
-
-    // MARK: - Published Distance Reset Alert State (> 15 km)
-
-    @Published var showResetAlert: Bool = false
-    @Published var resetCountdown: Int = 5
 
     // MARK: - Published Persistence State
 
@@ -108,20 +168,16 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
 
     // MARK: - Private Properties
 
+    let deviceID: String
+    private let vpnController = VPNTunnelController()
     private let locationManager = CLLocationManager()
-    private let networkQueue = DispatchQueue(label: "com.mjro7.sogps.network", qos: .userInitiated)
     private let posixLocale = Locale(identifier: "en_US_POSIX")
+    private var cancellables = Set<AnyCancellable>()
+    private var hasUserSelectedTarget = false
 
-    private var browser: NWBrowser?
-    private var connection: NWConnection?
-    private var discoveredEndpoint: NWEndpoint?
-    private var pendingCommand: String?
-    private var reconnectWorkItem: DispatchWorkItem?
-
-    private var movementTimer: Timer?
-    private var resetTimer: Timer?
-    private var hasUserSelectedTarget: Bool = false
-    private var totalRouteDistanceMeters: Double = 0.0
+    private lazy var hmacKey: SymmetricKey = {
+        SymmetricKey(data: Data(obfuscatedSecret.map { $0 ^ hmacMask }))
+    }()
 
     // MARK: - Computed Properties
 
@@ -156,316 +212,426 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
     // MARK: - Lifecycle
 
     override init() {
+        if let vendorID = UIDevice.current.identifierForVendor?.uuidString, !vendorID.isEmpty {
+            self.deviceID = vendorID
+            UserDefaults.standard.set(vendorID, forKey: deviceIDStorageKey)
+        } else if let savedID = UserDefaults.standard.string(forKey: deviceIDStorageKey), !savedID.isEmpty {
+            self.deviceID = savedID
+        } else {
+            let created = UUID().uuidString
+            self.deviceID = created
+            UserDefaults.standard.set(created, forKey: deviceIDStorageKey)
+        }
+
         super.init()
         loadPersistedState()
+        bindVPNController()
         configureLocationManager()
-        startBonjourDiscovery()
+        verifyStoredLicenseOnLaunch()
     }
 
-    deinit {
-        movementTimer?.invalidate()
-        resetTimer?.invalidate()
-        reconnectWorkItem?.cancel()
-        browser?.cancel()
-        connection?.cancel()
-    }
-
-    // MARK: - Server Connection & Bonjour Auto-Discovery
-
-    func parseHostAndPort(from rawInput: String) -> (host: String, port: UInt16)? {
-        var cleaned = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return nil }
-
-        if cleaned.lowercased().hasPrefix("http://") {
-            cleaned = String(cleaned.dropFirst(7))
-        } else if cleaned.lowercased().hasPrefix("https://") {
-            cleaned = String(cleaned.dropFirst(8))
-        }
-        if let slashIndex = cleaned.firstIndex(of: "/") {
-            cleaned = String(cleaned[..<slashIndex])
-        }
-
-        let parts = cleaned.split(separator: ":", maxSplits: 1)
-        let host = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !host.isEmpty else { return nil }
-
-        if parts.count == 2, let parsedPort = UInt16(parts[1]), parsedPort > 0 {
-            return (host, parsedPort)
-        }
-        return (host, defaultBridgePort)
-    }
-
-    func connectAndEnterMap(address: String) {
-        saveServerAndConnect(address)
-        hasEnteredMap = true
-    }
-
-    func useAutoDiscoveryAndEnterMap() {
-        enableAutoDiscovery()
-        hasEnteredMap = true
-    }
-
-    func saveServerAndConnect(_ rawInput: String) {
-        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        serverAddress = trimmed
-        UserDefaults.standard.set(trimmed, forKey: serverAddressDefaultsKey)
-
-        if !trimmed.isEmpty {
-            useManualIP = true
-            UserDefaults.standard.set(true, forKey: useManualIPDefaultsKey)
-            connectToActiveEndpoint()
-        } else {
-            enableAutoDiscovery()
-        }
-    }
-
-    func enableAutoDiscovery() {
-        useManualIP = false
-        UserDefaults.standard.set(false, forKey: useManualIPDefaultsKey)
-        connection?.cancel()
-        connection = nil
-        isConnected = false
-
-        if discoveredEndpoint != nil {
-            connectToActiveEndpoint()
-        } else {
-            connectionStatusText = "جاري البحث عن السيرفر عبر Wi-Fi..."
-            startBonjourDiscovery()
-        }
-    }
-
-    func reconnect() {
-        reconnectWorkItem?.cancel()
-        if !useManualIP && discoveredEndpoint == nil {
-            startBonjourDiscovery()
-        }
-        connectToActiveEndpoint()
-    }
-
-    func startBonjourDiscovery() {
-        browser?.cancel()
-        browser = nil
-
-        let parameters = NWParameters.tcp
-        parameters.includePeerToPeer = true
-        let descriptor = NWBrowser.Descriptor.bonjour(type: bonjourType, domain: bonjourDomain)
-        let newBrowser = NWBrowser(for: descriptor, using: parameters)
-
-        newBrowser.stateUpdateHandler = { [weak self] state in
-            DispatchQueue.main.async {
+    private func bindVPNController() {
+        vpnController.$status
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] newStatus in
                 guard let self = self else { return }
-                switch state {
-                case .failed(let error):
-                    self.lastNetworkError = error.localizedDescription
-                    if !self.isConnected && !self.useManualIP {
-                        self.connectionStatusText = "تعذر البحث التلقائي"
+                self.vpnStatus = newStatus
+                self.vpnStatusText = self.vpnController.statusLabel
+            }
+            .store(in: &cancellables)
+    }
+
+    // MARK: - License Key Login & Verification
+
+    func pasteLicenseFromClipboard() {
+        if let text = UIPasteboard.general.string {
+            licenseKeyInput = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        }
+    }
+
+    func copyDeviceID() {
+        UIPasteboard.general.string = deviceID
+    }
+
+    func verifyStoredLicenseOnLaunch() {
+        let savedKey = (UserDefaults.standard.string(forKey: licenseKeyStorageKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+
+        guard !savedKey.isEmpty else {
+            DispatchQueue.main.async {
+                self.isCheckingLicense = false
+                self.isLicenseAuthenticated = false
+            }
+            return
+        }
+
+        licenseKeyInput = savedKey
+        isCheckingLicense = true
+        licenseErrorMessage = nil
+
+        sendSignedPOST(
+            endpoint: "/api/verify",
+            payload: LicenseAuthRequest(key: savedKey, device_id: deviceID),
+            responseType: LicenseAuthResponse.self
+        ) { [weak self] result in
+            guard let self = self else { return }
+            DispatchQueue.main.async {
+                self.isCheckingLicense = false
+                switch result {
+                case .success(let resp):
+                    if resp.valid {
+                        self.licenseRemainingDisplay = self.formatRemaining(seconds: resp.remaining_seconds ?? 0)
+                        self.isLicenseAuthenticated = true
+                    } else {
+                        UserDefaults.standard.removeObject(forKey: self.licenseKeyStorageKey)
+                        self.isLicenseAuthenticated = false
+                        self.licenseErrorMessage = resp.message ?? "انتهت صلاحية المفتاح أو تم إلغاؤه."
                     }
-                case .ready:
-                    if !self.isConnected && !self.useManualIP {
-                        self.connectionStatusText = "جاري البحث عن السيرفر عبر Wi-Fi..."
-                    }
-                default:
-                    break
+                case .failure(let err):
+                    self.isLicenseAuthenticated = false
+                    self.licenseErrorMessage = err.localizedDescription
                 }
             }
         }
+    }
 
-        newBrowser.browseResultsChangedHandler = { [weak self] results, _ in
+    func activateLicenseKey() {
+        let cleaned = licenseKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !cleaned.isEmpty else {
+            licenseErrorMessage = "يرجى إدخال مفتاح الترخيص أولاً."
+            return
+        }
+
+        isActivatingLicense = true
+        licenseErrorMessage = nil
+
+        sendSignedPOST(
+            endpoint: "/api/activate",
+            payload: LicenseAuthRequest(key: cleaned, device_id: deviceID),
+            responseType: LicenseAuthResponse.self
+        ) { [weak self] result in
             guard let self = self else { return }
-            if let first = results.first {
-                let serviceName: String
-                if case .service(let name, _, _, _) = first.endpoint {
-                    serviceName = name
-                } else {
-                    serviceName = "SOGPS-Bridge"
+            DispatchQueue.main.async {
+                self.isActivatingLicense = false
+                switch result {
+                case .success(let resp):
+                    if resp.valid {
+                        UserDefaults.standard.set(cleaned, forKey: self.licenseKeyStorageKey)
+                        self.licenseKeyInput = cleaned
+                        self.licenseRemainingDisplay = self.formatRemaining(seconds: resp.remaining_seconds ?? 0)
+                        self.isLicenseAuthenticated = true
+                    } else {
+                        self.isLicenseAuthenticated = false
+                        self.licenseErrorMessage = resp.message ?? "مفتاح الترخيص غير صالح."
+                    }
+                case .failure(let err):
+                    self.isLicenseAuthenticated = false
+                    self.licenseErrorMessage = err.localizedDescription
                 }
+            }
+        }
+    }
 
-                DispatchQueue.main.async {
-                    let endpointChanged = self.discoveredEndpoint != first.endpoint
-                    self.discoveredEndpoint = first.endpoint
-                    self.discoveredServiceName = serviceName
-                    self.isAutoDiscovered = true
+    func logoutLicense() {
+        vpnController.disconnectImmediately()
+        isLicenseAuthenticated = false
+        isSpoofing = false
+        spoofedCoordinate = nil
+        workflowPhase = .idle
+        UserDefaults.standard.removeObject(forKey: licenseKeyStorageKey)
+    }
 
-                    if !self.useManualIP && (!self.isConnected || endpointChanged) {
-                        self.connectToActiveEndpoint()
+    // MARK: - VPS Server Configuration
+
+    func saveVPSConfiguration(url: String, pairingUDID: String, tunnelPort: Int) {
+        let normalizedURL = normalizeBaseURL(url)
+        let cleanedUDID = pairingUDID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validPort = (1...65535).contains(tunnelPort) ? tunnelPort : defaultTunnelPort
+
+        vpsServerURL = normalizedURL
+        self.pairingUDID = cleanedUDID
+        self.tunnelPort = validPort
+
+        UserDefaults.standard.set(normalizedURL, forKey: vpsURLStorageKey)
+        UserDefaults.standard.set(cleanedUDID, forKey: pairingUDIDStorageKey)
+        UserDefaults.standard.set(validPort, forKey: tunnelPortStorageKey)
+    }
+
+    // MARK: - Core Workflow: Connect VPN -> Set Location -> Auto Disconnect VPN
+
+    func setLocationWithAutoVPN() {
+        guard !workflowPhase.isBusy else { return }
+        let key = activeLicenseKey()
+        guard !key.isEmpty else {
+            workflowPhase = .error("مفتاح الترخيص مفقود — أعد تسجيل الدخول.")
+            return
+        }
+
+        let target = targetCoordinate
+        let host = extractHost(from: vpsServerURL)
+
+        workflowPhase = .connectingVPN
+
+        vpnController.connectTemporarily(serverHost: host, tunnelPort: tunnelPort) { [weak self] vpnResult in
+            guard let self = self else { return }
+            DispatchQueue.main.async {
+                var usedTunnel = false
+                switch vpnResult {
+                case .success:
+                    usedTunnel = true
+                case .failure(let vpnErr):
+                    // If running unsigned without NetworkExtension entitlement, still allow direct VPS request
+                    if case VPNTunnelError.entitlementUnavailable = vpnErr {
+                        usedTunnel = false
+                    } else {
+                        self.vpnController.disconnectImmediately()
+                        self.workflowPhase = .error(vpnErr.localizedDescription)
+                        return
                     }
                 }
-            } else {
-                DispatchQueue.main.async {
-                    self.discoveredEndpoint = nil
-                    self.discoveredServiceName = nil
-                    self.isAutoDiscovered = false
-                    if !self.useManualIP && !self.isConnected {
-                        if !self.serverAddress.isEmpty {
-                            self.connectToActiveEndpoint()
-                        } else {
-                            self.connectionStatusText = "جاري البحث عن السيرفر عبر Wi-Fi..."
+
+                self.workflowPhase = .sendingCommand("جاري إرسال الإحداثيات وتثبيت الموقع...")
+
+                let body = LocationSetRequest(
+                    license_key: key,
+                    lat: target.latitude,
+                    lng: target.longitude,
+                    device_id: self.deviceID,
+                    pairing_udid: self.pairingUDID
+                )
+
+                self.sendSignedPOST(
+                    endpoint: "/api/location/set",
+                    payload: body,
+                    responseType: LocationActionResponse.self
+                ) { apiResult in
+                    DispatchQueue.main.async {
+                        // Always disconnect VPN immediately after server response so VPN icon vanishes!
+                        self.workflowPhase = .disconnectingVPN
+                        self.vpnController.disconnectImmediately()
+
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                            switch apiResult {
+                            case .success(let resp):
+                                if resp.status.lowercased() == "ok" {
+                                    self.isSpoofing = true
+                                    self.spoofedCoordinate = target
+                                    let note = usedTunnel
+                                        ? "تم تثبيت الموقع وفصل الـ VPN تلقائياً ✅"
+                                        : "تم تثبيت الموقع عبر السيرفر بنجاح ✅"
+                                    self.showCompletedPhase(note)
+                                } else {
+                                    self.workflowPhase = .error(resp.message ?? "فشل تثبيت الموقع على السيرفر.")
+                                }
+                            case .failure(let err):
+                                self.workflowPhase = .error(err.localizedDescription)
+                            }
                         }
                     }
                 }
             }
         }
-
-        browser = newBrowser
-        newBrowser.start(queue: networkQueue)
     }
 
-    private func resolveActiveEndpoint() -> (endpoint: NWEndpoint, label: String)? {
-        if useManualIP,
-           let parsed = parseHostAndPort(from: serverAddress),
-           let port = NWEndpoint.Port(rawValue: parsed.port) {
-            return (.hostPort(host: NWEndpoint.Host(parsed.host), port: port), parsed.host)
-        }
+    // MARK: - Core Workflow: Connect VPN -> Clear Location -> Auto Disconnect VPN
 
-        if let discovered = discoveredEndpoint {
-            return (discovered, discoveredServiceName ?? "تلقائي")
-        }
-
-        if let parsed = parseHostAndPort(from: serverAddress),
-           let port = NWEndpoint.Port(rawValue: parsed.port) {
-            return (.hostPort(host: NWEndpoint.Host(parsed.host), port: port), parsed.host)
-        }
-
-        return nil
-    }
-
-    private func connectToActiveEndpoint() {
-        reconnectWorkItem?.cancel()
-        connection?.stateUpdateHandler = nil
-        connection?.cancel()
-        connection = nil
-
-        guard let target = resolveActiveEndpoint() else {
-            DispatchQueue.main.async {
-                self.isConnected = false
-                self.isConnecting = false
-                self.connectionStatusText = "غير متصل (أدخل عنوان السيرفر)"
-            }
+    func clearLocationWithAutoVPN() {
+        guard !workflowPhase.isBusy else { return }
+        let key = activeLicenseKey()
+        guard !key.isEmpty else {
+            workflowPhase = .error("مفتاح الترخيص مفقود — أعد تسجيل الدخول.")
             return
         }
 
-        let usingManual = useManualIP || discoveredEndpoint == nil
-        let targetLabel = target.label
+        let host = extractHost(from: vpsServerURL)
+        workflowPhase = .connectingVPN
 
-        DispatchQueue.main.async {
-            self.isConnecting = true
-            self.lastNetworkError = nil
-            self.connectionStatusText = "جاري الاتصال بالسيرفر..."
-        }
-
-        let tcpOptions = NWProtocolTCP.Options()
-        tcpOptions.enableKeepalive = true
-        tcpOptions.keepaliveIdle = 10
-        tcpOptions.connectionTimeout = 6
-        let params = NWParameters(tls: nil, tcp: tcpOptions)
-
-        let newConnection = NWConnection(to: target.endpoint, using: params)
-        connection = newConnection
-
-        newConnection.stateUpdateHandler = { [weak self, weak newConnection] state in
-            guard let self = self, let activeConn = newConnection else { return }
+        vpnController.connectTemporarily(serverHost: host, tunnelPort: tunnelPort) { [weak self] vpnResult in
+            guard let self = self else { return }
             DispatchQueue.main.async {
-                guard self.connection === activeConn else { return }
-                switch state {
-                case .ready:
-                    self.isConnecting = false
-                    self.isConnected = true
-                    self.lastNetworkError = nil
-                    self.connectionStatusText = usingManual ? "متصل: \(targetLabel)" : "متصل تلقائياً عبر Wi-Fi"
-                    self.flushPendingCommand()
-                    self.startReceiveLoop(on: activeConn)
+                if case .failure(let vpnErr) = vpnResult {
+                    if case VPNTunnelError.entitlementUnavailable = vpnErr {
+                        // Proceed directly if unsigned without NE entitlement
+                    } else {
+                        self.vpnController.disconnectImmediately()
+                        self.workflowPhase = .error(vpnErr.localizedDescription)
+                        return
+                    }
+                }
 
-                case .waiting(let error):
-                    self.isConnecting = false
-                    self.isConnected = false
-                    self.lastNetworkError = error.localizedDescription
-                    self.connectionStatusText = "بانتظار السيرفر..."
+                self.workflowPhase = .sendingCommand("جاري إلغاء المحاكاة والعودة للموقع الحقيقي...")
 
-                case .failed(let error):
-                    self.isConnecting = false
-                    self.isConnected = false
-                    self.lastNetworkError = error.localizedDescription
-                    self.connectionStatusText = "تعذر الاتصال بالسيرفر"
-                    self.scheduleReconnect()
+                let body = LocationClearRequest(
+                    license_key: key,
+                    device_id: self.deviceID,
+                    pairing_udid: self.pairingUDID
+                )
 
-                case .cancelled:
-                    self.isConnecting = false
-                    self.isConnected = false
+                self.sendSignedPOST(
+                    endpoint: "/api/location/clear",
+                    payload: body,
+                    responseType: LocationActionResponse.self
+                ) { apiResult in
+                    DispatchQueue.main.async {
+                        self.workflowPhase = .disconnectingVPN
+                        self.vpnController.disconnectImmediately()
 
-                default:
-                    break
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                            switch apiResult {
+                            case .success(let resp):
+                                if resp.status.lowercased() == "ok" {
+                                    self.isSpoofing = false
+                                    self.spoofedCoordinate = nil
+                                    self.showCompletedPhase("تم إلغاء المحاكاة وفصل الـ VPN بنجاح ✅")
+                                } else {
+                                    self.workflowPhase = .error(resp.message ?? "فشل إلغاء المحاكاة.")
+                                }
+                            case .failure(let err):
+                                self.workflowPhase = .error(err.localizedDescription)
+                            }
+                        }
+                    }
                 }
             }
         }
-
-        newConnection.start(queue: networkQueue)
     }
 
-    private func startReceiveLoop(on activeConnection: NWConnection) {
-        activeConnection.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self, weak activeConnection] _, _, isComplete, error in
-            guard let self = self, let conn = activeConnection else { return }
-            if isComplete || error != nil {
-                DispatchQueue.main.async {
-                    guard self.connection === conn else { return }
-                    self.isConnected = false
-                    self.connectionStatusText = "انقطع الاتصال"
-                    self.scheduleReconnect()
-                }
+    func dismissWorkflowStatus() {
+        if !workflowPhase.isBusy {
+            workflowPhase = .idle
+        }
+    }
+
+    private func showCompletedPhase(_ message: String) {
+        workflowPhase = .success(message)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { [weak self] in
+            if case .success(let current) = self?.workflowPhase, current == message {
+                self?.workflowPhase = .idle
+            }
+        }
+    }
+
+    // MARK: - Signed HTTP Networking
+
+    private func activeLicenseKey() -> String {
+        let stored = UserDefaults.standard.string(forKey: licenseKeyStorageKey) ?? licenseKeyInput
+        return stored.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    }
+
+    private func normalizeBaseURL(_ raw: String) -> String {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.hasSuffix("/") { trimmed.removeLast() }
+        if trimmed.isEmpty { return defaultVPSServerURL }
+        if !trimmed.lowercased().hasPrefix("http://") && !trimmed.lowercased().hasPrefix("https://") {
+            trimmed = "http://\(trimmed)"
+        }
+        return trimmed
+    }
+
+    private func extractHost(from urlString: String) -> String {
+        let normalized = normalizeBaseURL(urlString)
+        if let components = URLComponents(string: normalized), let host = components.host, !host.isEmpty {
+            return host
+        }
+        return "185.227.69.163"
+    }
+
+    private func sendSignedPOST<Req: Encodable, Resp: Decodable>(
+        endpoint: String,
+        payload: Req,
+        responseType: Resp.Type,
+        completion: @escaping (Result<Resp, Error>) -> Void
+    ) {
+        let base = normalizeBaseURL(vpsServerURL)
+        guard let url = URL(string: "\(base)\(endpoint)") else {
+            completion(.failure(SimpleError("رابط السيرفر غير صحيح.")))
+            return
+        }
+
+        guard let bodyData = try? JSONEncoder().encode(payload) else {
+            completion(.failure(SimpleError("تعذر تجهيز بيانات الطلب.")))
+            return
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.httpBody = bodyData
+        request.timeoutInterval = 18.0
+        request.allowsCellularAccess = true
+
+        let timestamp = String(Int(Date().timeIntervalSince1970))
+        let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let signature = computeHMAC(timestamp: timestamp, nonce: nonce, body: bodyData)
+
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(timestamp, forHTTPHeaderField: "X-R6X9-Timestamp")
+        request.setValue(nonce, forHTTPHeaderField: "X-R6X9-Nonce")
+        request.setValue(signature, forHTTPHeaderField: "X-R6X9-Signature")
+        request.setValue(Bundle.main.bundleIdentifier ?? "com.mjro7.sogps", forHTTPHeaderField: "X-R6X9-Bundle")
+
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            guard let self = self else { return }
+            if let error = error {
+                completion(.failure(SimpleError("تعذر الاتصال بالسيرفر: \(error.localizedDescription)")))
                 return
             }
-            self.startReceiveLoop(on: conn)
-        }
-    }
 
-    private func scheduleReconnect() {
-        reconnectWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            guard let self = self, !self.isConnected else { return }
-            self.connectToActiveEndpoint()
-        }
-        reconnectWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: item)
-    }
-
-    func sendSetCommand(coordinate: CLLocationCoordinate2D) {
-        let lat = String(format: "%.6f", locale: posixLocale, coordinate.latitude)
-        let lon = String(format: "%.6f", locale: posixLocale, coordinate.longitude)
-        sendRawCommand("SET|\(lat)|\(lon)\n")
-    }
-
-    func sendClearCommand() {
-        sendRawCommand("CLEAR|0|0\n")
-    }
-
-    private func sendRawCommand(_ command: String) {
-        guard let activeConn = connection, isConnected else {
-            pendingCommand = command
-            if connection == nil {
-                connectToActiveEndpoint()
+            guard let httpResp = response as? HTTPURLResponse, let data = data else {
+                completion(.failure(SimpleError("استجابة غير صالحة من السيرفر.")))
+                return
             }
-            return
-        }
 
-        let data = Data(command.utf8)
-        activeConn.send(content: data, completion: .contentProcessed { [weak self] error in
-            guard let self = self, let error = error else { return }
-            DispatchQueue.main.async {
-                self.lastNetworkError = error.localizedDescription
-                self.isConnected = false
-                self.pendingCommand = command
-                self.connectionStatusText = "إعادة الاتصال..."
-                self.scheduleReconnect()
+            guard self.verifyResponseHMAC(data: data, response: httpResp) else {
+                completion(.failure(SimpleError("فشل التحقق من توقيع الأمان للسيرفر.")))
+                return
             }
-        })
+
+            do {
+                let decoded = try JSONDecoder().decode(Resp.self, from: data)
+                completion(.success(decoded))
+            } catch {
+                completion(.failure(SimpleError("تعذر قراءة رد السيرفر (\(httpResp.statusCode)).")))
+            }
+        }.resume()
     }
 
-    private func flushPendingCommand() {
-        guard let command = pendingCommand else { return }
-        pendingCommand = nil
-        sendRawCommand(command)
+    private func computeHMAC(timestamp: String, nonce: String, body: Data) -> String {
+        var canonical = Data("\(timestamp).\(nonce).".utf8)
+        canonical.append(body)
+        let mac = HMAC<SHA256>.authenticationCode(for: canonical, using: hmacKey)
+        return mac.map { String(format: "%02x", $0) }.joined()
     }
 
-    // MARK: - Location Setup
+    private func verifyResponseHMAC(data: Data, response: HTTPURLResponse) -> Bool {
+        guard let ts = response.value(forHTTPHeaderField: "X-R6X9-Timestamp"),
+              let nonce = response.value(forHTTPHeaderField: "X-R6X9-Nonce"),
+              let sig = response.value(forHTTPHeaderField: "X-R6X9-Signature")?.lowercased(),
+              let tsVal = TimeInterval(ts),
+              abs(Date().timeIntervalSince1970 - tsVal) <= hmacReplayWindowSeconds else {
+            return false
+        }
+        let expected = computeHMAC(timestamp: ts, nonce: nonce, body: data)
+        let lhs = Array(expected.utf8)
+        let rhs = Array(sig.utf8)
+        guard lhs.count == rhs.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<lhs.count { diff |= lhs[i] ^ rhs[i] }
+        return diff == 0
+    }
+
+    private func formatRemaining(seconds: Int) -> String {
+        guard seconds > 0 else { return "" }
+        let days = seconds / 86400
+        let hours = (seconds % 86400) / 3600
+        if days > 0 {
+            return "\(days) يوم و \(hours) ساعة"
+        }
+        let minutes = (seconds % 3600) / 60
+        return "\(hours) ساعة و \(minutes) دقيقة"
+    }
+
+    // MARK: - CoreLocation Setup
 
     private func configureLocationManager() {
         locationManager.delegate = self
@@ -498,12 +664,6 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
         }
     }
 
-    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        // Retain last known real location on transient CoreLocation error.
-    }
-
-    // MARK: - Target & Spoofing Mode Controls
-
     func selectTarget(_ coordinate: CLLocationCoordinate2D, name: String? = nil) {
         hasUserSelectedTarget = true
         targetCoordinate = coordinate
@@ -517,277 +677,16 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
                 coordinate.longitude
             )
         }
-
-        if isSpoofing {
-            switch mode {
-            case .pin:
-                spoofedCoordinate = coordinate
-                sendSetCommand(coordinate: coordinate)
-            case .route:
-                beginRouteSimulation(from: spoofedCoordinate ?? realCoordinate ?? coordinate, to: coordinate)
-            case .joystick:
-                spoofedCoordinate = coordinate
-                sendSetCommand(coordinate: coordinate)
-            }
-        }
     }
 
-    func handleModeChange(to newMode: SpoofMode) {
-        mode = newMode
-        guard isSpoofing else {
-            if newMode != .route {
-                routeStartCoordinate = nil
-                routeProgress = 0.0
-                routeCompleted = false
-            }
-            if newMode != .joystick {
-                joystickVector = .zero
-            }
-            return
-        }
-
-        movementTimer?.invalidate()
-        movementTimer = nil
-        routeCompleted = false
-
-        switch newMode {
-        case .pin:
-            joystickVector = .zero
-            routeStartCoordinate = nil
-            routeProgress = 0.0
-            let current = spoofedCoordinate ?? targetCoordinate
-            targetCoordinate = current
-            spoofedCoordinate = current
-            sendSetCommand(coordinate: current)
-
-        case .route:
-            joystickVector = .zero
-            let start = spoofedCoordinate ?? realCoordinate ?? targetCoordinate
-            beginRouteSimulation(from: start, to: targetCoordinate)
-
-        case .joystick:
-            routeStartCoordinate = nil
-            routeProgress = 0.0
-            let current = spoofedCoordinate ?? targetCoordinate
-            spoofedCoordinate = current
-            targetCoordinate = current
-            sendSetCommand(coordinate: current)
-            startJoystickTimer()
-        }
-    }
-
-    func toggleSpoofing() {
-        if isSpoofing {
-            stopSpoofing()
-        } else {
-            startSpoofing()
-        }
-    }
-
-    func startSpoofing() {
-        checkDistanceAndTriggerResetAlert()
-        movementTimer?.invalidate()
-        movementTimer = nil
-        routeCompleted = false
-        isSpoofing = true
-
-        switch mode {
-        case .pin:
-            routeStartCoordinate = nil
-            routeProgress = 0.0
-            spoofedCoordinate = targetCoordinate
-            sendSetCommand(coordinate: targetCoordinate)
-
-        case .route:
-            let start = spoofedCoordinate ?? realCoordinate ?? targetCoordinate
-            beginRouteSimulation(from: start, to: targetCoordinate)
-
-        case .joystick:
-            routeStartCoordinate = nil
-            routeProgress = 0.0
-            let anchor = spoofedCoordinate ?? targetCoordinate
-            spoofedCoordinate = anchor
-            targetCoordinate = anchor
-            sendSetCommand(coordinate: anchor)
-            startJoystickTimer()
-        }
-    }
-
-    func stopSpoofing() {
-        movementTimer?.invalidate()
-        movementTimer = nil
-        isSpoofing = false
-        routeCompleted = false
-        routeProgress = 0.0
-        routeStartCoordinate = nil
-        joystickVector = .zero
-        spoofedCoordinate = nil
-        sendClearCommand()
-    }
-
-    // MARK: - Distance Alert (> 15 km)
-
-    private func checkDistanceAndTriggerResetAlert() {
-        guard let real = realCoordinate else { return }
-        let realLoc = CLLocation(latitude: real.latitude, longitude: real.longitude)
-        let destLoc = CLLocation(latitude: targetCoordinate.latitude, longitude: targetCoordinate.longitude)
-        let distKm = realLoc.distance(from: destLoc) / 1000.0
-
-        if distKm > resetDistanceThresholdKm {
-            startResetCountdownAlert()
-        }
-    }
-
-    private func startResetCountdownAlert() {
-        resetTimer?.invalidate()
-        resetCountdown = 5
-        showResetAlert = true
-
-        resetTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] timer in
-            guard let self = self else {
-                timer.invalidate()
-                return
-            }
-            if self.resetCountdown > 1 {
-                self.resetCountdown -= 1
-            } else {
-                timer.invalidate()
-                self.resetTimer = nil
-                self.resetCountdown = 0
-                self.showResetAlert = false
-            }
-        }
-    }
-
-    func dismissResetAlert() {
-        resetTimer?.invalidate()
-        resetTimer = nil
-        showResetAlert = false
-    }
-
-    // MARK: - Route Interpolation
-
-    private func beginRouteSimulation(from start: CLLocationCoordinate2D, to destination: CLLocationCoordinate2D) {
-        movementTimer?.invalidate()
-        movementTimer = nil
-
-        routeStartCoordinate = start
-        spoofedCoordinate = start
-        routeProgress = 0.0
-        routeCompleted = false
-
-        let startLoc = CLLocation(latitude: start.latitude, longitude: start.longitude)
-        let destLoc = CLLocation(latitude: destination.latitude, longitude: destination.longitude)
-        totalRouteDistanceMeters = startLoc.distance(from: destLoc)
-
-        sendSetCommand(coordinate: start)
-
-        if totalRouteDistanceMeters < 1.0 {
-            spoofedCoordinate = destination
-            routeProgress = 1.0
-            routeCompleted = true
-            sendSetCommand(coordinate: destination)
-            return
-        }
-
-        let tickInterval: TimeInterval = 0.5
-        movementTimer = Timer.scheduledTimer(withTimeInterval: tickInterval, repeats: true) { [weak self] _ in
-            self?.stepRoute(dt: tickInterval)
-        }
-    }
-
-    private func stepRoute(dt: TimeInterval) {
-        guard isSpoofing, mode == .route else {
-            movementTimer?.invalidate()
-            movementTimer = nil
-            return
-        }
-
-        let current = spoofedCoordinate ?? routeStartCoordinate ?? targetCoordinate
-        let destination = targetCoordinate
-
-        let currentLoc = CLLocation(latitude: current.latitude, longitude: current.longitude)
-        let destLoc = CLLocation(latitude: destination.latitude, longitude: destination.longitude)
-        let remainingMeters = currentLoc.distance(from: destLoc)
-
-        let metersPerSecond = max(speedKmh, 1.0) * 1000.0 / 3600.0
-        let stepMeters = metersPerSecond * dt
-
-        if remainingMeters <= stepMeters || remainingMeters < 1.0 {
-            spoofedCoordinate = destination
-            routeProgress = 1.0
-            routeCompleted = true
-            sendSetCommand(coordinate: destination)
-            movementTimer?.invalidate()
-            movementTimer = nil
-            return
-        }
-
-        let fraction = stepMeters / remainingMeters
-        let nextLat = current.latitude + (destination.latitude - current.latitude) * fraction
-        let nextLon = current.longitude + (destination.longitude - current.longitude) * fraction
-        let nextCoord = CLLocationCoordinate2D(latitude: nextLat, longitude: nextLon)
-
-        spoofedCoordinate = nextCoord
-        if totalRouteDistanceMeters > 0 {
-            let covered = max(0.0, totalRouteDistanceMeters - (remainingMeters - stepMeters))
-            routeProgress = min(1.0, covered / totalRouteDistanceMeters)
-        }
-        sendSetCommand(coordinate: nextCoord)
-    }
-
-    // MARK: - Joystick Movement
-
-    private func startJoystickTimer() {
-        movementTimer?.invalidate()
-        let tickInterval: TimeInterval = 0.4
-        movementTimer = Timer.scheduledTimer(withTimeInterval: tickInterval, repeats: true) { [weak self] _ in
-            self?.stepJoystick(dt: tickInterval)
-        }
-    }
-
-    private func stepJoystick(dt: TimeInterval) {
-        guard isSpoofing, mode == .joystick else {
-            movementTimer?.invalidate()
-            movementTimer = nil
-            return
-        }
-
-        let dx = Double(joystickVector.dx)
-        let dy = Double(joystickVector.dy)
-        let magnitude = hypot(dx, dy)
-        guard magnitude > 0.05 else { return }
-
-        let current = spoofedCoordinate ?? targetCoordinate
-        let metersPerSecond = max(speedKmh, 1.0) * 1000.0 / 3600.0
-        let maxStepMeters = metersPerSecond * dt
-
-        let northMeters = dy * maxStepMeters
-        let eastMeters = dx * maxStepMeters
-
-        let metersPerDegreeLat = 111_320.0
-        let cosLat = max(0.01, cos(current.latitude * .pi / 180.0))
-        let metersPerDegreeLon = 111_320.0 * cosLat
-
-        let rawLat = current.latitude + (northMeters / metersPerDegreeLat)
-        let rawLon = current.longitude + (eastMeters / metersPerDegreeLon)
-
-        let clampedLat = min(89.9, max(-89.9, rawLat))
-        var wrappedLon = rawLon
-        if wrappedLon > 180.0 { wrappedLon -= 360.0 }
-        if wrappedLon < -180.0 { wrappedLon += 360.0 }
-
-        let nextCoord = CLLocationCoordinate2D(latitude: clampedLat, longitude: wrappedLon)
-        spoofedCoordinate = nextCoord
-        targetCoordinate = nextCoord
-        sendSetCommand(coordinate: nextCoord)
-    }
-
-    // MARK: - Persistence (Server, Favorites, Recent Searches)
+    // MARK: - Persistence
 
     private func loadPersistedState() {
-        serverAddress = UserDefaults.standard.string(forKey: serverAddressDefaultsKey) ?? ""
-        useManualIP = UserDefaults.standard.bool(forKey: useManualIPDefaultsKey)
+        let savedURL = UserDefaults.standard.string(forKey: vpsURLStorageKey) ?? ""
+        vpsServerURL = savedURL.isEmpty ? defaultVPSServerURL : savedURL
+        pairingUDID = UserDefaults.standard.string(forKey: pairingUDIDStorageKey) ?? ""
+        let savedPort = UserDefaults.standard.integer(forKey: tunnelPortStorageKey)
+        tunnelPort = savedPort > 0 ? savedPort : defaultTunnelPort
 
         if let favData = UserDefaults.standard.data(forKey: favoritesKey),
            let decodedFavs = try? JSONDecoder().decode([SavedLocation].self, from: favData) {
@@ -916,4 +815,10 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
 
         return CLLocationCoordinate2D(latitude: lat, longitude: lon)
     }
+}
+
+private struct SimpleError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
 }

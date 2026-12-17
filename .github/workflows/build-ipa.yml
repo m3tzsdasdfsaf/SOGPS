@@ -6,11 +6,21 @@ on:
       - main
       - master
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS Runner"
+        required: false
+        default: "macos-latest"
+        type: choice
+        options:
+          - macos-latest
+          - macos-15-intel
+          - macos-14
 
 jobs:
   build-ipa:
-    name: Build Unsigned IPA
-    runs-on: macos-latest
+    name: Build Unsigned IPA (with NetworkExtension)
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
 
     steps:
       - name: Checkout repository
@@ -42,6 +52,8 @@ jobs:
             echo "Error: $APP_PATH not found"
             exit 1
           fi
+          echo "Embedded PlugIns:"
+          ls -la "$APP_PATH/PlugIns" || true
           rm -rf build/Payload SOGPS.ipa
           mkdir -p build/Payload
           cp -r "$APP_PATH" build/Payload/
