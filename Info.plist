@@ -28,25 +28,15 @@
 		<true/>
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
-		<key>NSExceptionDomains</key>
-		<dict>
-			<key>185.227.69.163</key>
-			<dict>
-				<key>NSExceptionAllowsInsecureHTTPLoads</key>
-				<true/>
-				<key>NSIncludesSubdomains</key>
-				<false/>
-			</dict>
-		</dict>
 	</dict>
 	<key>NSBonjourServices</key>
 	<array>
-		<string>_r6x9._tcp</string>
+		<string>_sogps._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>يحتاج تطبيق R6X9 للوصول إلى الشبكة المحلية لاكتشاف جسر Wi-Fi تلقائياً والاتصال به لتغيير الموقع.</string>
+	<string>يحتاج التطبيق إلى الوصول إلى الشبكة المحلية لاكتشاف جسر التحكم على جهاز ويندوز عبر Wi-Fi والاتصال به تلقائياً.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>يحتاج تطبيق R6X9 إلى موقعك الحالي لعرضه على الخريطة ومتابعة حالة خدمات الموقع أثناء التثبيت.</string>
+	<string>يحتاج التطبيق إلى موقعك الحالي لعرضه على الخريطة وحساب المسافة بين الموقع الحقيقي والموقع المستهدف.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

@@ -1,35 +1,24 @@
 import SwiftUI
 
 @main
-struct R6X9App: App {
-    @Environment(\.scenePhase) private var scenePhase
-    @StateObject private var licenseManager = LicenseManager()
-    @StateObject private var locationManager = LocationBridgeManager()
-
-    init() {
-        SecurityGuard.shared.startProtection()
-    }
+struct SOGPSApp: App {
+    @StateObject private var manager = LocationBridgeManager()
 
     var body: some Scene {
         WindowGroup {
             Group {
-                if licenseManager.isActivated {
-                    ContentView(
-                        licenseManager: licenseManager,
-                        manager: locationManager
-                    )
+                if !manager.isLicenseAuthenticated {
+                    LicenseLoginView(manager: manager)
+                } else if !manager.hasCompletedServerSetup {
+                    ServerSetupView(manager: manager)
                 } else {
-                    LicenseGateView(licenseManager: licenseManager)
+                    ContentView(manager: manager)
                 }
             }
             .environment(\.layoutDirection, .rightToLeft)
             .preferredColorScheme(.dark)
-            .animation(.easeInOut(duration: 0.25), value: licenseManager.isActivated)
-            .onChange(of: scenePhase) { _, newPhase in
-                if newPhase == .active {
-                    locationManager.handleAppBecameActive()
-                }
-            }
+            .animation(.easeInOut(duration: 0.25), value: manager.isLicenseAuthenticated)
+            .animation(.easeInOut(duration: 0.25), value: manager.hasCompletedServerSetup)
         }
     }
 }

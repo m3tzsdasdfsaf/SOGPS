@@ -1,4 +1,4 @@
-name: Build R6X9 Unsigned IPA
+name: Build SOGPS Unsigned IPA
 
 on:
   push:
@@ -6,21 +6,11 @@ on:
       - main
       - master
   workflow_dispatch:
-    inputs:
-      runner:
-        description: "macOS Runner"
-        required: false
-        default: "macos-15-intel"
-        type: choice
-        options:
-          - macos-15-intel
-          - macos-latest
-          - macos-14
 
 jobs:
   build-ipa:
-    name: Build R6X9 Unsigned IPA
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    name: Build Unsigned IPA
+    runs-on: macos-latest
 
     steps:
       - name: Checkout repository
@@ -35,11 +25,11 @@ jobs:
       - name: Build unsigned Release archive
         run: |
           xcodebuild \
-            -project R6X9.xcodeproj \
-            -scheme R6X9 \
+            -project SOGPS.xcodeproj \
+            -scheme SOGPS \
             -configuration Release \
             -sdk iphoneos \
-            -archivePath build/R6X9.xcarchive \
+            -archivePath build/SOGPS.xcarchive \
             archive \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
@@ -47,20 +37,20 @@ jobs:
 
       - name: Package unsigned IPA
         run: |
-          APP_PATH="build/R6X9.xcarchive/Products/Applications/R6X9.app"
+          APP_PATH="build/SOGPS.xcarchive/Products/Applications/SOGPS.app"
           if [ ! -d "$APP_PATH" ]; then
             echo "Error: $APP_PATH not found"
             exit 1
           fi
-          rm -rf build/Payload R6X9.ipa
+          rm -rf build/Payload SOGPS.ipa
           mkdir -p build/Payload
           cp -r "$APP_PATH" build/Payload/
           cd build
-          zip -qr ../R6X9.ipa Payload
+          zip -qr ../SOGPS.ipa Payload
 
-      - name: Upload R6X9-IPA artifact
+      - name: Upload SOGPS-IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: R6X9-IPA
-          path: R6X9.ipa
+          name: SOGPS-IPA
+          path: SOGPS.ipa
           if-no-files-found: error

@@ -1,65 +1,54 @@
 #!/usr/bin/env python3
 """
-R6X9 - Windows GPS Bridge Server
-================================
-Advertises `_r6x9._tcp.local.` (`R6X9-Bridge`) on port 8765 via Zeroconf (Bonjour/mDNS),
-runs `pymobiledevice3 remote tunneld` in a background thread, optionally wraps TCP
-connections with TLS (`ssl.SSLContext`) using `ssl_certs/R6X9_Server.crt` and
-`ssl_certs/R6X9_Server.key`, and executes location spoofing commands from the R6X9 iOS app.
+SOGPS / R6X9 - Windows Wi-Fi GPS Bridge Server
+==============================================
+Advertises `_sogps._tcp.local.` on port 8765 via Zeroconf (Bonjour/mDNS),
+runs `pymobiledevice3 remote tunneld` in a background thread, and listens
+for TCP location spoofing commands on 0.0.0.0:8765 from the iOS app.
 
-Protocol (newline-delimited UTF-8 over TCP/TLS port 8765):
+Protocol (newline-delimited UTF-8 over TCP port 8765):
     SET|<lat>|<lon>\n   -> pymobiledevice3 developer dvt simulate-location set -- <lat> <lon>
     CLEAR|0|0\n         -> pymobiledevice3 developer dvt simulate-location clear
 
 Dependencies:
     pip install zeroconf pymobiledevice3
-
-R6X9 Bridge Engine
 """
 
 from __future__ import annotations
 
-import argparse
 import ctypes
 import logging
 import os
 import shutil
 import signal
 import socket
-import ssl
 import subprocess
 import sys
 import threading
 import time
-from pathlib import Path
 from typing import Optional, Tuple
 
 try:
     from zeroconf import IPVersion, ServiceInfo, Zeroconf
 except ImportError as exc:
     print(
-        "[R6X9 ERROR] Missing dependency 'zeroconf'. Install with:\n"
+        "[ERROR] Missing dependency 'zeroconf'. Install with:\n"
         "    pip install zeroconf pymobiledevice3",
         file=sys.stderr,
     )
     raise SystemExit(1) from exc
 
-BASE_DIR = Path(__file__).resolve().parent
-CERTS_DIR = BASE_DIR / "ssl_certs"
-DEFAULT_CERT = CERTS_DIR / "R6X9_Server.crt"
-DEFAULT_KEY = CERTS_DIR / "R6X9_Server.key"
-
 HOST = "0.0.0.0"
 PORT = 8765
-SERVICE_TYPE = "_r6x9._tcp.local."
-SERVICE_NAME = f"R6X9-Bridge.{SERVICE_TYPE}"
+SERVICE_TYPE = "_sogps._tcp.local."
+SERVICE_NAME = f"SOGPS-Bridge.{SERVICE_TYPE}"
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [R6X9-BRIDGE] [%(levelname)s] %(message)s",
+    format="%(asctime)s [SOGPS-BRIDGE] [%(levelname)s] %(message)s",
     datefmt="%H:%M:%S",
 )
-logger = logging.getLogger("r6x9.bridge")
+logger = logging.getLogger("sogps.bridge")
 
 
 def is_windows_admin() -> bool:
@@ -72,7 +61,7 @@ def is_windows_admin() -> bool:
 
 
 def get_local_ip() -> str:
-    """Detect the primary LAN IPv4 address used for local network routing."""
+    """Detect the primary LAN IPv4 address used for local Wi-Fi routing."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.connect(("8.8.8.8", 80))
@@ -100,17 +89,6 @@ def get_pmd3_command() -> list[str]:
     if executable:
         return [executable]
     return [sys.executable, "-m", "pymobiledevice3"]
-
-
-def build_tls_context(cert_path: Path, key_path: Path) -> ssl.SSLContext:
-    if not cert_path.is_file() or not key_path.is_file():
-        raise FileNotFoundError(
-            f"TLS cert/key not found ({cert_path}, {key_path}). Run generate_ssl.py first."
-        )
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
-    return ctx
 
 
 class CommandExecutor:
@@ -288,22 +266,11 @@ class TunneldRunner:
                     pass
 
 
-class R6X9BridgeServer:
-    """Main TCP/TLS + Zeroconf bridge server for R6X9."""
+class SOGPSBridgeServer:
+    """Main TCP + Zeroconf bridge server."""
 
-    def __init__(
-        self,
-        use_tls: bool = False,
-        cert_path: Path = DEFAULT_CERT,
-        key_path: Path = DEFAULT_KEY,
-        port: int = PORT,
-    ) -> None:
+    def __init__(self) -> None:
         self.stop_event = threading.Event()
-        self.use_tls = use_tls
-        self.port = port
-        self.tls_context: Optional[ssl.SSLContext] = (
-            build_tls_context(cert_path, key_path) if use_tls else None
-        )
         self.pmd3_base = get_pmd3_command()
         self.executor = CommandExecutor(self.pmd3_base, self.stop_event)
         self.tunneld = TunneldRunner(self.pmd3_base, self.stop_event)
@@ -318,11 +285,10 @@ class R6X9BridgeServer:
             type_=SERVICE_TYPE,
             name=SERVICE_NAME,
             addresses=[socket.inet_aton(local_ip)],
-            port=self.port,
+            port=PORT,
             properties={
-                "app": "R6X9",
+                "app": "SOGPS",
                 "version": "1.0",
-                "tls": "1" if self.use_tls else "0",
                 "ip": local_ip,
             },
             server=server_fqdn,
@@ -330,28 +296,15 @@ class R6X9BridgeServer:
         self.zeroconf = Zeroconf(ip_version=IPVersion.V4Only)
         self.zeroconf.register_service(self.service_info)
         logger.info(
-            "Bonjour service advertised: %s -> %s:%d (TLS=%s)",
+            "Bonjour service advertised: %s -> %s:%d",
             SERVICE_NAME,
             local_ip,
-            self.port,
-            "ON" if self.use_tls else "OFF",
+            PORT,
         )
 
-    def handle_client(self, raw_conn: socket.socket, addr: Tuple[str, int]) -> None:
+    def handle_client(self, conn: socket.socket, addr: Tuple[str, int]) -> None:
         client_label = f"{addr[0]}:{addr[1]}"
-        conn: socket.socket = raw_conn
-        if self.tls_context is not None:
-            try:
-                conn = self.tls_context.wrap_socket(raw_conn, server_side=True)
-            except ssl.SSLError as exc:
-                logger.warning("TLS handshake failed from %s: %s", client_label, exc)
-                try:
-                    raw_conn.close()
-                except OSError:
-                    pass
-                return
-
-        logger.info("R6X9 iOS client connected: %s", client_label)
+        logger.info("iOS client connected: %s", client_label)
         buffer = ""
         try:
             conn.settimeout(1.0)
@@ -380,7 +333,7 @@ class R6X9BridgeServer:
                 conn.close()
             except OSError:
                 pass
-            logger.info("R6X9 iOS client disconnected: %s", client_label)
+            logger.info("iOS client disconnected: %s", client_label)
 
     def process_command(self, line: str) -> str:
         parts = line.split("|")
@@ -409,10 +362,6 @@ class R6X9BridgeServer:
         return "ERR|UNKNOWN_COMMAND"
 
     def start(self) -> None:
-        logger.info("==========================================")
-        logger.info("  R6X9 GPS Bridge | Powered by R6X9")
-        logger.info("==========================================")
-
         if not is_windows_admin():
             logger.warning(
                 "Not running as Administrator. On Windows with iOS 17+, "
@@ -425,19 +374,15 @@ class R6X9BridgeServer:
 
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((HOST, self.port))
+        srv.bind((HOST, PORT))
         srv.listen(10)
         srv.settimeout(1.0)
         self.server_socket = srv
 
-        proto = "TLS" if self.use_tls else "TCP"
-        logger.info(
-            "R6X9 %s bridge listening on %s:%d (LAN IP: %s)",
-            proto,
-            HOST,
-            self.port,
-            local_ip,
-        )
+        logger.info("=================================================")
+        logger.info("  SOGPS / R6X9 Wi-Fi Bridge listening on %s:%d", HOST, PORT)
+        logger.info("  Enter this Server IP in the iOS app: %s", local_ip)
+        logger.info("=================================================")
         logger.info("Press Ctrl+C to stop.")
 
         try:
@@ -464,7 +409,7 @@ class R6X9BridgeServer:
     def shutdown(self) -> None:
         if self.stop_event.is_set():
             return
-        logger.info("Shutting down R6X9 bridge...")
+        logger.info("Shutting down bridge...")
         self.stop_event.set()
         self.executor.wake()
 
@@ -484,27 +429,11 @@ class R6X9BridgeServer:
             self.zeroconf = None
 
         self.tunneld.stop()
-        logger.info("R6X9 bridge stopped cleanly.")
+        logger.info("Bridge stopped cleanly.")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="R6X9 Windows GPS Bridge Server")
-    parser.add_argument("--port", type=int, default=PORT, help="Listen port (default: 8765)")
-    parser.add_argument(
-        "--tls",
-        action="store_true",
-        help="Wrap TCP connections with TLS using ssl_certs/R6X9_Server.crt & .key",
-    )
-    parser.add_argument("--cert", type=Path, default=DEFAULT_CERT, help="Server TLS certificate path")
-    parser.add_argument("--key", type=Path, default=DEFAULT_KEY, help="Server TLS private key path")
-    args = parser.parse_args()
-
-    bridge = R6X9BridgeServer(
-        use_tls=args.tls,
-        cert_path=args.cert,
-        key_path=args.key,
-        port=args.port,
-    )
+    bridge = SOGPSBridgeServer()
 
     def _handle_signal(signum: int, _frame: object) -> None:
         logger.info("Received signal %d, exiting...", signum)
