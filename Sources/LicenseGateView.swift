@@ -25,8 +25,8 @@ private struct LicenseResponseBody: Decodable {
 // MARK: - License Manager
 
 final class LicenseManager: ObservableObject {
-    // Permanent hardcoded production license server (5G/LTE & Wi-Fi ready)
-    private let permanentLicenseServerURL = "https://mjro7v.pythonanywhere.com"
+    // Permanent hardcoded self-hosted license server
+    private let permanentLicenseServerURL = "http://185.227.69.163:5050"
 
     private let keychainLicenseKey = "r6x9_license_key"
     private let keychainExpiryKey = "r6x9_license_expiry"

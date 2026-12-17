@@ -3,40 +3,7 @@ import CoreLocation
 import Network
 import Combine
 import CoreGraphics
-
-enum ConnectionTransportMode: String, CaseIterable, Identifiable {
-    case wifiBridge = "wifi"
-    case cellular5G = "5g"
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .wifiBridge:
-            return "التحضير عبر الشبكة (Wi-Fi)"
-        case .cellular5G:
-            return "التحضير عبر الشريحة (5G/LTE)"
-        }
-    }
-
-    var shortTitle: String {
-        switch self {
-        case .wifiBridge:
-            return "الشبكة (Wi-Fi)"
-        case .cellular5G:
-            return "الشريحة (5G)"
-        }
-    }
-
-    var iconName: String {
-        switch self {
-        case .wifiBridge:
-            return "wifi"
-        case .cellular5G:
-            return "antenna.radiowaves.left.and.right"
-        }
-    }
-}
+import Darwin
 
 enum SpoofMode: String, CaseIterable, Identifiable {
     case pin = "تثبيت"
@@ -55,6 +22,13 @@ enum SpoofMode: String, CaseIterable, Identifiable {
             return "gamecontroller.fill"
         }
     }
+}
+
+enum LocationLockStep: Equatable {
+    case awaitingTurnOff
+    case countingDown(Int)
+    case awaitingTurnOn
+    case completed
 }
 
 struct SavedLocation: Codable, Identifiable, Equatable {
@@ -91,39 +65,21 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
 
     private let bonjourType = "_r6x9._tcp"
     private let bonjourDomain = "local."
-    private let wifiBridgePort: UInt16 = 8765
-    private let resetDistanceThresholdKm: Double = 15.0
+    private let bridgePort: UInt16 = 8765
 
-    private let transportModeKey = "r6x9_transport_mode"
-    private let wifiManualIPKey = "r6x9_wifi_manual_ip"
-    private let wifiUseManualIPKey = "r6x9_wifi_use_manual_ip"
+    static let lastBridgeIPKey = "last_bridge_ip"
     private let favoritesKey = "saved_favorites"
     private let recentSearchesKey = "recent_searches"
 
-    // MARK: - Published Dual-Mode Transport State
+    // MARK: - Published Wi-Fi Auto-Connection State
 
-    @Published var transportMode: ConnectionTransportMode = .cellular5G
+    @Published var isConnected: Bool = false
+    @Published var isScanningSubnet: Bool = false
+    @Published var connectedBridgeIP: String = ""
+    @Published var connectionStatusText: String = "جاري البحث تلقائياً..."
+    @Published var statusToastMessage: String?
 
-    // Wi-Fi Bridge State
-    @Published var isWifiConnected: Bool = false
-    @Published var discoveredBridgeName: String?
-    @Published var wifiConnectionStatusText: String = "Wi-Fi • جاري البحث عن الجسر..."
-    @Published var wifiLastError: String?
-    @Published var wifiManualIP: String = ""
-    @Published var wifiUseManualIP: Bool = false
-
-    // Cellular 5G On-Device Engine State
-    @Published var isOnDeviceReady: Bool = false
-    @Published var onDeviceStatusText: String = "5G • جاري التجهيز..."
-    @Published var onDeviceDiagnosticText: String = ""
-    @Published var onDeviceNote: String = ""
-    @Published var pairingInfo: PairingRecordInfo?
-
-    // Post-Spoof VPN Disconnect Reminder (Cellular 5G Mode)
-    @Published var showVPNDisconnectBanner: Bool = false
-    let vpnDisconnectMessage = "تم تثبيت الموقع بنجاح! يمكنك الآن إيقاف VPN والدخول لأي تطبيق بدون حظر."
-
-    // MARK: - Published Location & Spoofing State
+    // MARK: - Published Location & Mode State
 
     @Published var realCoordinate: CLLocationCoordinate2D?
     @Published var targetCoordinate: CLLocationCoordinate2D = CLLocationCoordinate2D(latitude: 24.7136, longitude: 46.6753)
@@ -138,10 +94,11 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
     @Published var routeCompleted: Bool = false
     @Published var joystickVector: CGVector = .zero
 
-    // MARK: - Published Alert State
+    // MARK: - Published Guided Lock Flow State (Button 2)
 
-    @Published var showResetAlert: Bool = false
-    @Published var resetCountdown: Int = 5
+    @Published var showLockOverlay: Bool = false
+    @Published var lockStep: LocationLockStep = .awaitingTurnOff
+    @Published var lockCountdownSeconds: Int = 10
 
     // MARK: - Published Persistence State
 
@@ -151,41 +108,27 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
     // MARK: - Private Properties
 
     private let locationManager = CLLocationManager()
-    private let onDeviceEngine = OnDeviceLocationEngine()
-    private let networkQueue = DispatchQueue(label: "com.r6x9.gps.wifi.network", qos: .userInitiated)
+    private let directEngine = OnDeviceLocationEngine()
+    private let networkQueue = DispatchQueue(label: "com.r6x9.gps.bridge.network", qos: .userInitiated)
+    private let scanQueue = DispatchQueue(label: "com.r6x9.gps.bridge.scan", qos: .userInitiated)
     private let posixLocale = Locale(identifier: "en_US_POSIX")
-    private var cancellables = Set<AnyCancellable>()
 
     private var browser: NWBrowser?
-    private var wifiConnection: NWConnection?
+    private var connection: NWConnection?
     private var discoveredEndpoint: NWEndpoint?
-    private var pendingWifiCommand: String?
+    private var pendingCommand: String?
     private var reconnectWorkItem: DispatchWorkItem?
 
+    private var scanGeneration: Int = 0
+    private var activeScanProbes: [NWConnection] = []
+
     private var movementTimer: Timer?
-    private var resetTimer: Timer?
+    private var lockCountdownTimer: Timer?
+    private var locationPollTimer: Timer?
     private var hasUserSelectedTarget: Bool = false
     private var totalRouteDistanceMeters: Double = 0.0
 
-    // MARK: - Unified Computed Properties
-
-    var isTransportReady: Bool {
-        switch transportMode {
-        case .wifiBridge:
-            return isWifiConnected
-        case .cellular5G:
-            return isOnDeviceReady
-        }
-    }
-
-    var activeStatusPillText: String {
-        switch transportMode {
-        case .wifiBridge:
-            return wifiConnectionStatusText
-        case .cellular5G:
-            return onDeviceStatusText
-        }
-    }
+    // MARK: - Computed Properties
 
     var activeDisplayCoordinate: CLLocationCoordinate2D {
         spoofedCoordinate ?? targetCoordinate
@@ -216,134 +159,51 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
     override init() {
         super.init()
         loadPersistedState()
-        bindOnDeviceEngine()
         configureLocationManager()
-
-        if transportMode == .wifiBridge {
-            startWifiDiscovery()
-            if wifiUseManualIP && !wifiManualIP.isEmpty {
-                connectToWifiEndpoint()
-            }
-        }
     }
 
     deinit {
         movementTimer?.invalidate()
-        resetTimer?.invalidate()
+        lockCountdownTimer?.invalidate()
+        locationPollTimer?.invalidate()
         reconnectWorkItem?.cancel()
+        cancelSubnetScan()
         browser?.cancel()
-        wifiConnection?.cancel()
+        connection?.cancel()
     }
 
-    private func bindOnDeviceEngine() {
-        onDeviceEngine.$transportMode
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] mode in
-                guard let self = self else { return }
-                self.isOnDeviceReady = mode.isReady
-                self.onDeviceStatusText = mode.shortStatusLabel
-                self.onDeviceDiagnosticText = mode.technicalDescription
+    // MARK: - Automatic Discovery Entrypoint (Called when entering main screen)
+
+    func startAutoDiscoveryAndConnect() {
+        startBonjourDiscovery()
+
+        let savedIP = UserDefaults.standard.string(forKey: Self.lastBridgeIPKey) ?? ""
+        if !savedIP.isEmpty {
+            connectedBridgeIP = savedIP
+            connectToHost(ip: savedIP) { [weak self] succeeded in
+                if !succeeded {
+                    self?.startParallelSubnetScan()
+                }
             }
-            .store(in: &cancellables)
-
-        onDeviceEngine.$pairingInfo
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] info in
-                self?.pairingInfo = info
-            }
-            .store(in: &cancellables)
-
-        onDeviceEngine.$lastEngineNote
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] note in
-                self?.onDeviceNote = note
-            }
-            .store(in: &cancellables)
-    }
-
-    // MARK: - Dual Mode Switching
-
-    func setTransportMode(_ newMode: ConnectionTransportMode) {
-        guard transportMode != newMode else { return }
-        transportMode = newMode
-        UserDefaults.standard.set(newMode.rawValue, forKey: transportModeKey)
-
-        switch newMode {
-        case .wifiBridge:
-            showVPNDisconnectBanner = false
-            startWifiDiscovery()
-            if wifiUseManualIP && !wifiManualIP.isEmpty {
-                connectToWifiEndpoint()
-            } else if discoveredEndpoint != nil {
-                connectToWifiEndpoint()
-            }
-
-        case .cellular5G:
-            stopWifiNetworking()
-            onDeviceEngine.refreshEngine()
+        } else {
+            startParallelSubnetScan()
         }
     }
 
-    // MARK: - On-Device 5G Pairing Controls (3-Way Input)
-
-    func importPairingFromTextAsync(_ text: String, completion: @escaping (Result<PairingRecordInfo, Error>) -> Void) {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            do {
-                let record = try self.onDeviceEngine.importPairingFromText(text)
-                DispatchQueue.main.async {
-                    completion(.success(record))
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    completion(.failure(error))
-                }
-            }
-        }
+    func rescanWiFiBridge() {
+        reconnectWorkItem?.cancel()
+        cancelSubnetScan()
+        connection?.stateUpdateHandler = nil
+        connection?.cancel()
+        connection = nil
+        isConnected = false
+        connectionStatusText = "جاري البحث تلقائياً..."
+        startAutoDiscoveryAndConnect()
     }
 
-    func importPairingFileAsync(from url: URL, completion: @escaping (Result<PairingRecordInfo, Error>) -> Void) {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            do {
-                let record = try self.onDeviceEngine.importPairingFile(from: url)
-                DispatchQueue.main.async {
-                    completion(.success(record))
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    completion(.failure(error))
-                }
-            }
-        }
-    }
+    // MARK: - Bonjour Discovery (_r6x9._tcp)
 
-    func autoScanDocumentsPairing(onAutoImported: ((PairingRecordInfo) -> Void)? = nil) {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let self = self else { return }
-            if let imported = self.onDeviceEngine.autoImportFromDocumentsFolderIfPresent() {
-                DispatchQueue.main.async {
-                    onAutoImported?(imported)
-                }
-            }
-        }
-    }
-
-    func removePairingFile() {
-        onDeviceEngine.removePairingFile()
-    }
-
-    func refreshOnDeviceEngine() {
-        onDeviceEngine.refreshEngine()
-    }
-
-    func dismissVPNDisconnectBanner() {
-        showVPNDisconnectBanner = false
-    }
-
-    // MARK: - Wi-Fi Bridge Bonjour & Manual LAN IP
-
-    func startWifiDiscovery() {
+    private func startBonjourDiscovery() {
         browser?.cancel()
         browser = nil
 
@@ -352,55 +212,14 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
         let descriptor = NWBrowser.Descriptor.bonjour(type: bonjourType, domain: bonjourDomain)
         let newBrowser = NWBrowser(for: descriptor, using: params)
 
-        newBrowser.stateUpdateHandler = { [weak self] state in
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                switch state {
-                case .failed(let error):
-                    self.wifiLastError = error.localizedDescription
-                    if !self.isWifiConnected && !self.wifiUseManualIP {
-                        self.wifiConnectionStatusText = "Wi-Fi • تعذر البحث التلقائي"
-                    }
-                case .ready:
-                    if !self.isWifiConnected && !self.wifiUseManualIP {
-                        self.wifiConnectionStatusText = "Wi-Fi • جاري البحث عن الجسر..."
-                    }
-                default:
-                    break
-                }
-            }
-        }
-
         newBrowser.browseResultsChangedHandler = { [weak self] results, _ in
-            guard let self = self else { return }
-            if let first = results.first {
-                let serviceName: String
-                if case .service(let name, _, _, _) = first.endpoint {
-                    serviceName = name
-                } else {
-                    serviceName = "R6X9-Bridge"
-                }
-
-                DispatchQueue.main.async {
-                    let changed = self.discoveredEndpoint != first.endpoint
-                    self.discoveredEndpoint = first.endpoint
-                    self.discoveredBridgeName = serviceName
-
-                    if self.transportMode == .wifiBridge && !self.wifiUseManualIP && (!self.isWifiConnected || changed) {
-                        self.connectToWifiEndpoint()
-                    }
-                }
-            } else {
-                DispatchQueue.main.async {
-                    self.discoveredEndpoint = nil
-                    self.discoveredBridgeName = nil
-                    if self.transportMode == .wifiBridge && !self.wifiUseManualIP && !self.isWifiConnected {
-                        if !self.wifiManualIP.isEmpty {
-                            self.connectToWifiEndpoint()
-                        } else {
-                            self.wifiConnectionStatusText = "Wi-Fi • جاري البحث عن الجسر..."
-                        }
-                    }
+            guard let self = self, let first = results.first else { return }
+            DispatchQueue.main.async {
+                let endpointChanged = self.discoveredEndpoint != first.endpoint
+                self.discoveredEndpoint = first.endpoint
+                if !self.isConnected || endpointChanged {
+                    self.cancelSubnetScan()
+                    self.connectToEndpoint(first.endpoint)
                 }
             }
         }
@@ -409,125 +228,267 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
         newBrowser.start(queue: networkQueue)
     }
 
-    func saveWifiManualIP(_ ip: String) {
-        let cleaned = ip.trimmingCharacters(in: .whitespacesAndNewlines)
-        wifiManualIP = cleaned
-        UserDefaults.standard.set(cleaned, forKey: wifiManualIPKey)
+    // MARK: - Fast Parallel /24 LAN Subnet Scan on en0 (Port 8765)
 
-        if !cleaned.isEmpty {
-            wifiUseManualIP = true
-            UserDefaults.standard.set(true, forKey: wifiUseManualIPKey)
-            if transportMode == .wifiBridge {
-                connectToWifiEndpoint()
-            }
-        } else {
-            enableWifiAutoDiscovery()
-        }
-    }
-
-    func enableWifiAutoDiscovery() {
-        wifiUseManualIP = false
-        UserDefaults.standard.set(false, forKey: wifiUseManualIPKey)
-        wifiConnection?.cancel()
-        wifiConnection = nil
-        isWifiConnected = false
-
-        if transportMode == .wifiBridge {
-            if discoveredEndpoint != nil {
-                connectToWifiEndpoint()
-            } else {
-                wifiConnectionStatusText = "Wi-Fi • جاري البحث عن الجسر..."
-                startWifiDiscovery()
-            }
-        }
-    }
-
-    func reconnectWifi() {
-        reconnectWorkItem?.cancel()
-        if !wifiUseManualIP && discoveredEndpoint == nil {
-            startWifiDiscovery()
-        }
-        connectToWifiEndpoint()
-    }
-
-    private func stopWifiNetworking() {
-        reconnectWorkItem?.cancel()
-        browser?.cancel()
-        browser = nil
-        wifiConnection?.stateUpdateHandler = nil
-        wifiConnection?.cancel()
-        wifiConnection = nil
-        isWifiConnected = false
-    }
-
-    private func resolveWifiEndpoint() -> (endpoint: NWEndpoint, label: String)? {
-        if wifiUseManualIP, !wifiManualIP.isEmpty, let port = NWEndpoint.Port(rawValue: wifiBridgePort) {
-            return (.hostPort(host: NWEndpoint.Host(wifiManualIP), port: port), wifiManualIP)
-        }
-        if let discovered = discoveredEndpoint {
-            return (discovered, discoveredBridgeName ?? "تلقائي")
-        }
-        if !wifiManualIP.isEmpty, let port = NWEndpoint.Port(rawValue: wifiBridgePort) {
-            return (.hostPort(host: NWEndpoint.Host(wifiManualIP), port: port), wifiManualIP)
-        }
-        return nil
-    }
-
-    private func connectToWifiEndpoint() {
-        reconnectWorkItem?.cancel()
-        wifiConnection?.stateUpdateHandler = nil
-        wifiConnection?.cancel()
-        wifiConnection = nil
-
-        guard let target = resolveWifiEndpoint() else {
+    private func startParallelSubnetScan() {
+        guard !isConnected else { return }
+        guard let wifiIP = currentWiFiIPv4Address() else {
             DispatchQueue.main.async {
-                self.isWifiConnected = false
-                self.wifiConnectionStatusText = "Wi-Fi • بانتظار الجسر أو IP"
+                self.isScanningSubnet = false
+                if !self.isConnected {
+                    self.connectionStatusText = "جاري البحث تلقائياً..."
+                }
             }
             return
         }
 
-        let usingManual = wifiUseManualIP || discoveredEndpoint == nil
-        let targetLabel = target.label
+        let octets = wifiIP.split(separator: ".")
+        guard octets.count == 4 else { return }
+        let prefix = "\(octets[0]).\(octets[1]).\(octets[2])"
+        let selfHost = Int(octets[3]) ?? -1
+
+        cancelSubnetScan()
+        scanGeneration += 1
+        let currentGen = scanGeneration
 
         DispatchQueue.main.async {
-            self.wifiConnectionStatusText = "Wi-Fi • جاري الاتصال..."
+            self.isScanningSubnet = true
+            if !self.isConnected {
+                self.connectionStatusText = "جاري البحث تلقائياً..."
+            }
         }
+
+        var candidates: [String] = []
+        for host in 1...254 where host != selfHost {
+            candidates.append("\(prefix).\(host)")
+        }
+
+        // Batch concurrent TCP probes (36 at a time, 0.45s timeout) so /24 scan finishes in ~3s safely
+        let batchSize = 36
+        scanNextBatch(candidates: candidates, startIndex: 0, batchSize: batchSize, generation: currentGen)
+    }
+
+    private func scanNextBatch(candidates: [String], startIndex: Int, batchSize: Int, generation: Int) {
+        scanQueue.async { [weak self] in
+            guard let self = self else { return }
+            guard self.scanGeneration == generation, !self.isConnected else { return }
+
+            if startIndex >= candidates.count {
+                DispatchQueue.main.async {
+                    if self.scanGeneration == generation {
+                        self.isScanningSubnet = false
+                        if !self.isConnected {
+                            self.connectionStatusText = "جاري البحث تلقائياً..."
+                            self.scheduleAutoRetry()
+                        }
+                    }
+                }
+                return
+            }
+
+            let endIndex = min(startIndex + batchSize, candidates.count)
+            let slice = Array(candidates[startIndex..<endIndex])
+            let group = DispatchGroup()
+            var foundIP: String?
+            let foundLock = NSLock()
+
+            for ip in slice {
+                guard let port = NWEndpoint.Port(rawValue: self.bridgePort) else { continue }
+                group.enter()
+
+                let tcpOptions = NWProtocolTCP.Options()
+                tcpOptions.connectionTimeout = 1
+                let params = NWParameters(tls: nil, tcp: tcpOptions)
+                let probe = NWConnection(host: NWEndpoint.Host(ip), port: port, using: params)
+
+                var completed = false
+                let doneLock = NSLock()
+                let finishProbe: (Bool) -> Void = { matched in
+                    doneLock.lock()
+                    if completed {
+                        doneLock.unlock()
+                        return
+                    }
+                    completed = true
+                    doneLock.unlock()
+
+                    probe.stateUpdateHandler = nil
+                    probe.cancel()
+
+                    if matched {
+                        foundLock.lock()
+                        if foundIP == nil {
+                            foundIP = ip
+                        }
+                        foundLock.unlock()
+                    }
+                    group.leave()
+                }
+
+                probe.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        finishProbe(true)
+                    case .failed, .cancelled:
+                        finishProbe(false)
+                    default:
+                        break
+                    }
+                }
+
+                self.activeScanProbes.append(probe)
+                probe.start(queue: self.scanQueue)
+
+                self.scanQueue.asyncAfter(deadline: .now() + 0.45) {
+                    finishProbe(false)
+                }
+            }
+
+            group.notify(queue: self.scanQueue) { [weak self] in
+                guard let self = self, self.scanGeneration == generation else { return }
+                self.activeScanProbes.removeAll()
+
+                if let matchedIP = foundIP {
+                    DispatchQueue.main.async {
+                        self.isScanningSubnet = false
+                        self.persistBridgeIP(matchedIP)
+                        self.connectToHost(ip: matchedIP, onResult: nil)
+                    }
+                } else {
+                    self.scanNextBatch(
+                        candidates: candidates,
+                        startIndex: endIndex,
+                        batchSize: batchSize,
+                        generation: generation
+                    )
+                }
+            }
+        }
+    }
+
+    private func cancelSubnetScan() {
+        scanGeneration += 1
+        let probes = activeScanProbes
+        activeScanProbes.removeAll()
+        for probe in probes {
+            probe.stateUpdateHandler = nil
+            probe.cancel()
+        }
+        DispatchQueue.main.async {
+            self.isScanningSubnet = false
+        }
+    }
+
+    private func currentWiFiIPv4Address() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = ptr {
+            let interface = current.pointee
+            if let sa = interface.ifa_addr,
+               sa.pointee.sa_family == UInt8(AF_INET),
+               let namePtr = interface.ifa_name {
+                let name = String(cString: namePtr)
+                if name == "en0" {
+                    var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    let res = getnameinfo(
+                        sa,
+                        socklen_t(sa.pointee.sa_len),
+                        &hostname,
+                        socklen_t(hostname.count),
+                        nil,
+                        0,
+                        NI_NUMERICHOST
+                    )
+                    if res == 0 {
+                        let ip = String(cString: hostname)
+                        if !ip.isEmpty && !ip.hasPrefix("127.") {
+                            return ip
+                        }
+                    }
+                }
+            }
+            ptr = interface.ifa_next
+        }
+        return nil
+    }
+
+    // MARK: - TCP Bridge Connection Management
+
+    private func persistBridgeIP(_ ip: String) {
+        let cleaned = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        connectedBridgeIP = cleaned
+        UserDefaults.standard.set(cleaned, forKey: Self.lastBridgeIPKey)
+    }
+
+    private func connectToHost(ip: String, onResult: ((Bool) -> Void)?) {
+        guard let port = NWEndpoint.Port(rawValue: bridgePort) else {
+            onResult?(false)
+            return
+        }
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(ip), port: port)
+        connectToEndpoint(endpoint, explicitIP: ip, onResult: onResult)
+    }
+
+    private func connectToEndpoint(
+        _ endpoint: NWEndpoint,
+        explicitIP: String? = nil,
+        onResult: ((Bool) -> Void)? = nil
+    ) {
+        reconnectWorkItem?.cancel()
+        connection?.stateUpdateHandler = nil
+        connection?.cancel()
+        connection = nil
 
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.enableKeepalive = true
         tcpOptions.keepaliveIdle = 10
-        tcpOptions.connectionTimeout = 6
+        tcpOptions.connectionTimeout = 3
         let params = NWParameters(tls: nil, tcp: tcpOptions)
 
-        let conn = NWConnection(to: target.endpoint, using: params)
-        wifiConnection = conn
+        let newConn = NWConnection(to: endpoint, using: params)
+        connection = newConn
 
-        conn.stateUpdateHandler = { [weak self, weak conn] state in
-            guard let self = self, let active = conn else { return }
+        var didReportResult = false
+        let reportOnce: (Bool) -> Void = { ok in
+            guard !didReportResult else { return }
+            didReportResult = true
+            onResult?(ok)
+        }
+
+        newConn.stateUpdateHandler = { [weak self, weak newConn] state in
+            guard let self = self, let active = newConn else { return }
             DispatchQueue.main.async {
-                guard self.wifiConnection === active else { return }
+                guard self.connection === active else { return }
                 switch state {
                 case .ready:
-                    self.isWifiConnected = true
-                    self.wifiLastError = nil
-                    self.wifiConnectionStatusText = usingManual ? "Wi-Fi متصل: \(targetLabel)" : "Wi-Fi • متصل تلقائياً"
-                    self.flushPendingWifiCommand()
-                    self.startWifiReceiveLoop(on: active)
+                    self.isConnected = true
+                    self.cancelSubnetScan()
+                    if let ip = explicitIP ?? self.extractIPv4(from: active.currentPath?.remoteEndpoint) {
+                        self.persistBridgeIP(ip)
+                    }
+                    self.connectionStatusText = "متصل عبر Wi-Fi"
+                    self.flushPendingCommand()
+                    self.startReceiveLoop(on: active)
+                    reportOnce(true)
 
-                case .waiting(let error):
-                    self.isWifiConnected = false
-                    self.wifiLastError = error.localizedDescription
-                    self.wifiConnectionStatusText = "Wi-Fi • بانتظار الجسر..."
-
-                case .failed(let error):
-                    self.isWifiConnected = false
-                    self.wifiLastError = error.localizedDescription
-                    self.wifiConnectionStatusText = "Wi-Fi • انقطع الاتصال"
-                    self.scheduleWifiReconnect()
+                case .waiting, .failed:
+                    self.isConnected = false
+                    self.connectionStatusText = "جاري البحث تلقائياً..."
+                    if onResult != nil {
+                        active.cancel()
+                        self.connection = nil
+                        reportOnce(false)
+                    } else {
+                        self.scheduleAutoRetry()
+                    }
 
                 case .cancelled:
-                    self.isWifiConnected = false
+                    self.isConnected = false
+                    reportOnce(false)
 
                 default:
                     break
@@ -535,93 +496,269 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
             }
         }
 
-        conn.start(queue: networkQueue)
+        newConn.start(queue: networkQueue)
     }
 
-    private func startWifiReceiveLoop(on activeConnection: NWConnection) {
+    private func extractIPv4(from endpoint: NWEndpoint?) -> String? {
+        guard case .hostPort(let host, _) = endpoint else { return nil }
+        if case .ipv4(let addr) = host {
+            return addr.debugDescription.split(separator: "%").first.map(String.init)
+        }
+        return nil
+    }
+
+    private func startReceiveLoop(on activeConnection: NWConnection) {
         activeConnection.receive(minimumIncompleteLength: 1, maximumLength: 1024) { [weak self, weak activeConnection] _, _, isComplete, error in
             guard let self = self, let conn = activeConnection else { return }
             if isComplete || error != nil {
                 DispatchQueue.main.async {
-                    guard self.wifiConnection === conn else { return }
-                    self.isWifiConnected = false
-                    self.wifiConnectionStatusText = "Wi-Fi • انقطع الاتصال"
-                    self.scheduleWifiReconnect()
+                    guard self.connection === conn else { return }
+                    self.isConnected = false
+                    self.connectionStatusText = "جاري البحث تلقائياً..."
+                    self.scheduleAutoRetry()
                 }
                 return
             }
-            self.startWifiReceiveLoop(on: conn)
+            self.startReceiveLoop(on: conn)
         }
     }
 
-    private func scheduleWifiReconnect() {
-        guard transportMode == .wifiBridge else { return }
+    private func scheduleAutoRetry() {
         reconnectWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
-            if self.transportMode == .wifiBridge && !self.isWifiConnected {
-                self.connectToWifiEndpoint()
-            }
+            guard let self = self, !self.isConnected else { return }
+            self.startAutoDiscoveryAndConnect()
         }
         reconnectWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: item)
     }
 
-    private func sendWifiRawCommand(_ command: String) {
-        guard let activeConn = wifiConnection, isWifiConnected else {
-            pendingWifiCommand = command
-            if wifiConnection == nil {
-                connectToWifiEndpoint()
+    private func sendBridgeCoordinate(_ coordinate: CLLocationCoordinate2D, onSent: (() -> Void)? = nil) {
+        let lat = String(format: "%.6f", locale: posixLocale, coordinate.latitude)
+        let lon = String(format: "%.6f", locale: posixLocale, coordinate.longitude)
+        sendRawCommand("SET|\(lat)|\(lon)\n", onSent: onSent)
+    }
+
+    private func sendBridgeClear() {
+        sendRawCommand("CLEAR|0|0\n", onSent: nil)
+    }
+
+    private func sendRawCommand(_ command: String, onSent: (() -> Void)?) {
+        guard let activeConn = connection, isConnected else {
+            pendingCommand = command
+            if connection == nil && !isScanningSubnet {
+                startAutoDiscoveryAndConnect()
             }
             return
         }
 
         let data = Data(command.utf8)
         activeConn.send(content: data, completion: .contentProcessed { [weak self] error in
-            guard let self = self, let error = error else { return }
+            guard let self = self else { return }
             DispatchQueue.main.async {
-                self.wifiLastError = error.localizedDescription
-                self.isWifiConnected = false
-                self.pendingWifiCommand = command
-                self.wifiConnectionStatusText = "Wi-Fi • إعادة الاتصال..."
-                self.scheduleWifiReconnect()
+                if error != nil {
+                    self.isConnected = false
+                    self.pendingCommand = command
+                    self.connectionStatusText = "جاري البحث تلقائياً..."
+                    self.scheduleAutoRetry()
+                } else {
+                    onSent?()
+                }
             }
         })
     }
 
-    private func flushPendingWifiCommand() {
-        guard let cmd = pendingWifiCommand else { return }
-        pendingWifiCommand = nil
-        sendWifiRawCommand(cmd)
+    private func flushPendingCommand() {
+        guard let cmd = pendingCommand else { return }
+        pendingCommand = nil
+        sendRawCommand(cmd, onSent: nil)
     }
 
-    // MARK: - Unified Dispatch (Wi-Fi Bridge vs Cellular 5G)
+    // MARK: - Button 1: Change Location via Wi-Fi Bridge
 
-    private func dispatchSimulatedCoordinate(_ coordinate: CLLocationCoordinate2D, triggerVPNReminder: Bool) {
-        switch transportMode {
-        case .wifiBridge:
-            let lat = String(format: "%.6f", locale: posixLocale, coordinate.latitude)
-            let lon = String(format: "%.6f", locale: posixLocale, coordinate.longitude)
-            sendWifiRawCommand("SET|\(lat)|\(lon)\n")
+    func applyLocationViaWiFi() {
+        movementTimer?.invalidate()
+        movementTimer = nil
+        routeCompleted = false
+        isSpoofing = true
 
-        case .cellular5G:
-            onDeviceEngine.applySimulatedLocation(coordinate) { [weak self] in
-                guard let self = self, triggerVPNReminder, self.isSpoofing else { return }
-                self.showVPNDisconnectBanner = true
+        switch mode {
+        case .pin:
+            routeStartCoordinate = nil
+            routeProgress = 0.0
+            spoofedCoordinate = targetCoordinate
+            sendBridgeCoordinate(targetCoordinate) { [weak self] in
+                self?.showToast("تم تغيير الموقع عبر Wi-Fi بنجاح")
+            }
+            if !isConnected {
+                showToast("جاري الاتصال التلقائي بالجسر لتطبيق الموقع...")
+            }
+
+        case .route:
+            let start = spoofedCoordinate ?? realCoordinate ?? targetCoordinate
+            beginRouteSimulation(from: start, to: targetCoordinate)
+            showToast("تم بدء حركة المسار عبر Wi-Fi")
+
+        case .joystick:
+            routeStartCoordinate = nil
+            routeProgress = 0.0
+            let anchor = spoofedCoordinate ?? targetCoordinate
+            spoofedCoordinate = anchor
+            targetCoordinate = anchor
+            sendBridgeCoordinate(anchor) { [weak self] in
+                self?.showToast("تم تفعيل التحكم عبر Wi-Fi")
+            }
+            startJoystickTimer()
+        }
+    }
+
+    // MARK: - Button 2: Lock Location (Turn Off & On Guided 10s Overlay)
+
+    func beginLocationLockFlow() {
+        movementTimer?.invalidate()
+        movementTimer = nil
+        routeCompleted = false
+        isSpoofing = true
+        spoofedCoordinate = targetCoordinate
+
+        // Commit via direct CLSimulationManager if available (TrollStore/JB), otherwise via active Wi-Fi bridge
+        if !directEngine.applySimulatedLocation(targetCoordinate) {
+            sendBridgeCoordinate(targetCoordinate)
+        }
+
+        lockCountdownTimer?.invalidate()
+        lockCountdownTimer = nil
+        lockCountdownSeconds = 10
+        lockStep = .awaitingTurnOff
+        showLockOverlay = true
+        startLocationServicesPolling()
+    }
+
+    func confirmLocationServicesTurnedOffManually() {
+        guard showLockOverlay, lockStep == .awaitingTurnOff else { return }
+        startTenSecondLockCountdown()
+    }
+
+    func confirmLocationServicesTurnedOnManually() {
+        guard showLockOverlay, lockStep == .awaitingTurnOn else { return }
+        completeLocationLockFlow()
+    }
+
+    func cancelLocationLockFlow() {
+        lockCountdownTimer?.invalidate()
+        lockCountdownTimer = nil
+        locationPollTimer?.invalidate()
+        locationPollTimer = nil
+        showLockOverlay = false
+    }
+
+    func handleAppBecameActive() {
+        if showLockOverlay {
+            checkLocationServicesStateForLockFlow()
+        }
+    }
+
+    private func startLocationServicesPolling() {
+        locationPollTimer?.invalidate()
+        locationPollTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.checkLocationServicesStateForLockFlow()
+        }
+        checkLocationServicesStateForLockFlow()
+    }
+
+    private func checkLocationServicesStateForLockFlow() {
+        guard showLockOverlay else { return }
+        let currentStatus = locationManager.authorizationStatus
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let servicesEnabled = CLLocationManager.locationServicesEnabled()
+            DispatchQueue.main.async {
+                guard let self = self, self.showLockOverlay else { return }
+                let isEffectivelyOff = !servicesEnabled || currentStatus == .denied || currentStatus == .restricted
+                let isEffectivelyOn = servicesEnabled && (currentStatus == .authorizedWhenInUse || currentStatus == .authorizedAlways)
+
+                switch self.lockStep {
+                case .awaitingTurnOff:
+                    if isEffectivelyOff {
+                        self.startTenSecondLockCountdown()
+                    }
+                case .awaitingTurnOn:
+                    if isEffectivelyOn {
+                        self.completeLocationLockFlow()
+                    }
+                default:
+                    break
+                }
             }
         }
     }
 
-    private func dispatchClearSimulation() {
-        switch transportMode {
-        case .wifiBridge:
-            sendWifiRawCommand("CLEAR|0|0\n")
-        case .cellular5G:
-            onDeviceEngine.clearSimulatedLocation()
+    private func startTenSecondLockCountdown() {
+        lockCountdownTimer?.invalidate()
+        lockCountdownSeconds = 10
+        lockStep = .countingDown(10)
+
+        lockCountdownTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] timer in
+            guard let self = self else {
+                timer.invalidate()
+                return
+            }
+            if self.lockCountdownSeconds > 1 {
+                self.lockCountdownSeconds -= 1
+                self.lockStep = .countingDown(self.lockCountdownSeconds)
+            } else {
+                timer.invalidate()
+                self.lockCountdownTimer = nil
+                self.lockCountdownSeconds = 0
+                self.lockStep = .awaitingTurnOn
+                self.checkLocationServicesStateForLockFlow()
+            }
         }
     }
 
-    // MARK: - Location Setup
+    private func completeLocationLockFlow() {
+        lockCountdownTimer?.invalidate()
+        lockCountdownTimer = nil
+        locationPollTimer?.invalidate()
+        locationPollTimer = nil
+        lockStep = .completed
+
+        // Re-commit once services are back on to guarantee lock persistence
+        if !directEngine.applySimulatedLocation(targetCoordinate) {
+            sendBridgeCoordinate(targetCoordinate)
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { [weak self] in
+            guard let self = self, self.lockStep == .completed else { return }
+            self.showLockOverlay = false
+        }
+    }
+
+    func stopSpoofing() {
+        movementTimer?.invalidate()
+        movementTimer = nil
+        cancelLocationLockFlow()
+        isSpoofing = false
+        routeCompleted = false
+        routeProgress = 0.0
+        routeStartCoordinate = nil
+        joystickVector = .zero
+        spoofedCoordinate = nil
+        directEngine.clearSimulatedLocation()
+        sendBridgeClear()
+        showToast("تم إيقاف التزييف والعودة للموقع الحقيقي")
+    }
+
+    func showToast(_ message: String) {
+        statusToastMessage = message
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+            if self?.statusToastMessage == message {
+                self?.statusToastMessage = nil
+            }
+        }
+    }
+
+    // MARK: - Location Setup & Delegate
 
     private func configureLocationManager() {
         locationManager.delegate = self
@@ -639,6 +776,10 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
             manager.requestWhenInUseAuthorization()
         default:
             break
+        }
+
+        if showLockOverlay {
+            checkLocationServicesStateForLockFlow()
         }
     }
 
@@ -678,12 +819,12 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
             switch mode {
             case .pin:
                 spoofedCoordinate = coordinate
-                dispatchSimulatedCoordinate(coordinate, triggerVPNReminder: true)
+                sendBridgeCoordinate(coordinate)
             case .route:
                 beginRouteSimulation(from: spoofedCoordinate ?? realCoordinate ?? coordinate, to: coordinate)
             case .joystick:
                 spoofedCoordinate = coordinate
-                dispatchSimulatedCoordinate(coordinate, triggerVPNReminder: false)
+                sendBridgeCoordinate(coordinate)
             }
         }
     }
@@ -714,7 +855,7 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
             let current = spoofedCoordinate ?? targetCoordinate
             targetCoordinate = current
             spoofedCoordinate = current
-            dispatchSimulatedCoordinate(current, triggerVPNReminder: true)
+            sendBridgeCoordinate(current)
 
         case .route:
             joystickVector = .zero
@@ -727,99 +868,9 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
             let current = spoofedCoordinate ?? targetCoordinate
             spoofedCoordinate = current
             targetCoordinate = current
-            dispatchSimulatedCoordinate(current, triggerVPNReminder: false)
+            sendBridgeCoordinate(current)
             startJoystickTimer()
         }
-    }
-
-    func toggleSpoofing() {
-        if isSpoofing {
-            stopSpoofing()
-        } else {
-            startSpoofing()
-        }
-    }
-
-    func startSpoofing() {
-        checkDistanceAndTriggerResetAlert()
-        movementTimer?.invalidate()
-        movementTimer = nil
-        routeCompleted = false
-        isSpoofing = true
-
-        switch mode {
-        case .pin:
-            routeStartCoordinate = nil
-            routeProgress = 0.0
-            spoofedCoordinate = targetCoordinate
-            dispatchSimulatedCoordinate(targetCoordinate, triggerVPNReminder: true)
-
-        case .route:
-            let start = spoofedCoordinate ?? realCoordinate ?? targetCoordinate
-            beginRouteSimulation(from: start, to: targetCoordinate)
-
-        case .joystick:
-            routeStartCoordinate = nil
-            routeProgress = 0.0
-            let anchor = spoofedCoordinate ?? targetCoordinate
-            spoofedCoordinate = anchor
-            targetCoordinate = anchor
-            dispatchSimulatedCoordinate(anchor, triggerVPNReminder: true)
-            startJoystickTimer()
-        }
-    }
-
-    func stopSpoofing() {
-        movementTimer?.invalidate()
-        movementTimer = nil
-        isSpoofing = false
-        showVPNDisconnectBanner = false
-        routeCompleted = false
-        routeProgress = 0.0
-        routeStartCoordinate = nil
-        joystickVector = .zero
-        spoofedCoordinate = nil
-        dispatchClearSimulation()
-    }
-
-    // MARK: - Distance Alert (> 15 km)
-
-    private func checkDistanceAndTriggerResetAlert() {
-        guard let real = realCoordinate else { return }
-        let realLoc = CLLocation(latitude: real.latitude, longitude: real.longitude)
-        let destLoc = CLLocation(latitude: targetCoordinate.latitude, longitude: targetCoordinate.longitude)
-        let distKm = realLoc.distance(from: destLoc) / 1000.0
-
-        if distKm > resetDistanceThresholdKm {
-            startResetCountdownAlert()
-        }
-    }
-
-    private func startResetCountdownAlert() {
-        resetTimer?.invalidate()
-        resetCountdown = 5
-        showResetAlert = true
-
-        resetTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] timer in
-            guard let self = self else {
-                timer.invalidate()
-                return
-            }
-            if self.resetCountdown > 1 {
-                self.resetCountdown -= 1
-            } else {
-                timer.invalidate()
-                self.resetTimer = nil
-                self.resetCountdown = 0
-                self.showResetAlert = false
-            }
-        }
-    }
-
-    func dismissResetAlert() {
-        resetTimer?.invalidate()
-        resetTimer = nil
-        showResetAlert = false
     }
 
     // MARK: - Route Interpolation
@@ -837,13 +888,13 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
         let destLoc = CLLocation(latitude: destination.latitude, longitude: destination.longitude)
         totalRouteDistanceMeters = startLoc.distance(from: destLoc)
 
-        dispatchSimulatedCoordinate(start, triggerVPNReminder: true)
+        sendBridgeCoordinate(start)
 
         if totalRouteDistanceMeters < 1.0 {
             spoofedCoordinate = destination
             routeProgress = 1.0
             routeCompleted = true
-            dispatchSimulatedCoordinate(destination, triggerVPNReminder: true)
+            sendBridgeCoordinate(destination)
             return
         }
 
@@ -874,7 +925,7 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
             spoofedCoordinate = destination
             routeProgress = 1.0
             routeCompleted = true
-            dispatchSimulatedCoordinate(destination, triggerVPNReminder: true)
+            sendBridgeCoordinate(destination)
             movementTimer?.invalidate()
             movementTimer = nil
             return
@@ -890,7 +941,7 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
             let covered = max(0.0, totalRouteDistanceMeters - (remainingMeters - stepMeters))
             routeProgress = min(1.0, covered / totalRouteDistanceMeters)
         }
-        dispatchSimulatedCoordinate(nextCoord, triggerVPNReminder: false)
+        sendBridgeCoordinate(nextCoord)
     }
 
     // MARK: - Joystick Movement
@@ -937,19 +988,13 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
         let nextCoord = CLLocationCoordinate2D(latitude: clampedLat, longitude: wrappedLon)
         spoofedCoordinate = nextCoord
         targetCoordinate = nextCoord
-        dispatchSimulatedCoordinate(nextCoord, triggerVPNReminder: false)
+        sendBridgeCoordinate(nextCoord)
     }
 
-    // MARK: - Persistence (Transport, Manual LAN IP, Favorites, Recents)
+    // MARK: - Favorites & Recent Searches Persistence
 
     private func loadPersistedState() {
-        if let rawMode = UserDefaults.standard.string(forKey: transportModeKey),
-           let savedMode = ConnectionTransportMode(rawValue: rawMode) {
-            transportMode = savedMode
-        }
-
-        wifiManualIP = UserDefaults.standard.string(forKey: wifiManualIPKey) ?? ""
-        wifiUseManualIP = UserDefaults.standard.bool(forKey: wifiUseManualIPKey)
+        connectedBridgeIP = UserDefaults.standard.string(forKey: Self.lastBridgeIPKey) ?? ""
 
         if let favData = UserDefaults.standard.data(forKey: favoritesKey),
            let decodedFavs = try? JSONDecoder().decode([SavedLocation].self, from: favData) {
