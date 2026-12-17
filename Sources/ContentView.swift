@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import MapKit
 import CoreLocation
 
@@ -10,11 +11,11 @@ private extension Color {
     static let brandPurpleAccent = Color.purple
 }
 
-// MARK: - Step 1: License Key Login View
+// MARK: - Launch Prompt: Direct Server Connection View
 
-struct LicenseLoginView: View {
+struct ServerSetupView: View {
     @ObservedObject var manager: LocationBridgeManager
-    @State private var copiedDeviceFeedback: Bool = false
+    @State private var serverInput: String = ""
 
     var body: some View {
         ZStack {
@@ -28,62 +29,79 @@ struct LicenseLoginView: View {
             )
             .ignoresSafeArea()
 
-            if manager.isCheckingLicense {
-                checkingSplash
-            } else {
-                loginScrollContent
-            }
-        }
-    }
+            ScrollView {
+                VStack(spacing: 24) {
+                    Spacer(minLength: 44)
+                    brandEmblem
 
-    private var checkingSplash: some View {
-        VStack(spacing: 16) {
-            brandBadgeEmblem
-            ProgressView()
-                .tint(.brandPurpleAccent)
-                .scaleEffect(1.2)
-            Text("جاري التحقق من مفتاح التفعيل...")
-                .font(.subheadline.weight(.semibold))
-                .foregroundColor(.white.opacity(0.85))
-        }
-    }
+                    VStack(spacing: 6) {
+                        Text("الاتصال بالسيرفر • \(manager.appDisplayName)")
+                            .font(.title2.weight(.black))
+                            .foregroundColor(.white)
 
-    private var loginScrollContent: some View {
-        ScrollView {
-            VStack(spacing: 24) {
-                Spacer(minLength: 40)
-                brandBadgeEmblem
+                        Text("أدخل رابط أو عنوان IP السيرفر للدخول مباشرة إلى الخريطة")
+                            .font(.footnote)
+                            .foregroundColor(.gray)
+                            .multilineTextAlignment(.center)
+                    }
 
-                VStack(spacing: 6) {
-                    Text("تسجيل الدخول • \(manager.appDisplayName)")
-                        .font(.title2.weight(.black))
-                        .foregroundColor(.white)
+                    serverPromptCard
 
-                    Text("أدخل مفتاح التفعيل الخاص بك للمتابعة إلى إعداد السيرفر")
-                        .font(.footnote)
-                        .foregroundColor(.gray)
-                        .multilineTextAlignment(.center)
+                    Spacer(minLength: 24)
+
+                    Text(manager.appDisplayName)
+                        .font(.system(.caption2, design: .monospaced).weight(.bold))
+                        .foregroundColor(.white.opacity(0.35))
+                        .padding(.bottom, 12)
                 }
-
-                loginCard
-
-                Spacer(minLength: 24)
-
-                Text(manager.appDisplayName)
-                    .font(.system(.caption2, design: .monospaced).weight(.bold))
-                    .foregroundColor(.white.opacity(0.35))
-                    .padding(.bottom, 12)
+                .padding(.horizontal, 20)
             }
-            .padding(.horizontal, 20)
+        }
+        .onAppear {
+            serverInput = manager.serverAddress
         }
     }
 
-    private var loginCard: some View {
+    private var brandEmblem: some View {
+        ZStack {
+            Circle()
+                .fill(Color.brandPurpleAccent.opacity(0.18))
+                .frame(width: 96, height: 96)
+
+            Circle()
+                .fill(Color.black)
+                .frame(width: 78, height: 78)
+                .overlay(
+                    Circle()
+                        .stroke(
+                            LinearGradient(
+                                colors: [Color.brandPurple, Color.brandPurpleAccent],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 2.5
+                        )
+                )
+
+            VStack(spacing: 2) {
+                Image(systemName: "wifi")
+                    .font(.title3.weight(.bold))
+                    .foregroundColor(.brandPurpleAccent)
+                Text(manager.appDisplayName)
+                    .font(.system(size: 16, weight: .black, design: .rounded))
+                    .tracking(1.4)
+                    .foregroundColor(.white)
+            }
+        }
+        .shadow(color: Color.brandPurpleAccent.opacity(0.4), radius: 12)
+    }
+
+    private var serverPromptCard: some View {
         VStack(spacing: 16) {
-            licenseInputSection
-            licenseErrorBanner
-            activateButton
-            deviceIDButton
+            serverInputBox
+            discoveredBridgeHint
+            connectButton
+            autoDiscoveryButton
         }
         .padding(18)
         .background(Color.black.opacity(0.6))
@@ -95,23 +113,30 @@ struct LicenseLoginView: View {
         .shadow(color: .black.opacity(0.6), radius: 14, y: 6)
     }
 
-    private var licenseInputSection: some View {
+    private var serverInputBox: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("مفتاح التفعيل (License Key)")
+            Text("رابط الاتصال / عنوان السيرفر")
                 .font(.caption.weight(.bold))
                 .foregroundColor(.gray)
 
             HStack(spacing: 8) {
-                TextField("R6X9-XXXX-XXXX-XXXX", text: $manager.licenseKeyInput)
+                TextField("http://192.168.1.100:8765", text: $serverInput)
                     .font(.system(.subheadline, design: .monospaced).weight(.semibold))
                     .foregroundColor(.white)
+                    .keyboardType(.URL)
                     .autocorrectionDisabled()
-                    .textInputAutocapitalization(.characters)
+                    .textInputAutocapitalization(.never)
                     .environment(\.layoutDirection, .leftToRight)
                     .tint(.brandPurpleAccent)
+                    .submitLabel(.go)
+                    .onSubmit {
+                        manager.connectAndEnterMap(address: serverInput)
+                    }
 
                 Button {
-                    manager.pasteLicenseFromClipboard()
+                    if let clip = UIPasteboard.general.string {
+                        serverInput = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "doc.on.clipboard.fill")
@@ -138,39 +163,35 @@ struct LicenseLoginView: View {
     }
 
     @ViewBuilder
-    private var licenseErrorBanner: some View {
-        if let err = manager.licenseErrorMessage, !err.isEmpty {
+    private var discoveredBridgeHint: some View {
+        if let discovered = manager.discoveredServiceName {
             HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundColor(.orange)
-                Text(err)
+                Circle()
+                    .fill(Color.green)
+                    .frame(width: 8, height: 8)
+                Text("تم اكتشاف جسر Wi-Fi تلقائياً: \(discovered)")
                     .font(.caption.weight(.semibold))
-                    .foregroundColor(.orange)
-                    .multilineTextAlignment(.leading)
+                    .foregroundColor(.green)
                 Spacer()
             }
             .padding(10)
-            .background(Color.orange.opacity(0.12))
+            .background(Color.green.opacity(0.1))
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(Color.orange.opacity(0.45), lineWidth: 1)
+                    .stroke(Color.green.opacity(0.45), lineWidth: 1)
             )
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
     }
 
-    private var activateButton: some View {
+    private var connectButton: some View {
         Button {
-            manager.activateLicenseKey()
+            manager.connectAndEnterMap(address: serverInput)
         } label: {
             HStack(spacing: 8) {
-                if manager.isActivatingLicense {
-                    ProgressView()
-                        .tint(.white)
-                } else {
-                    Image(systemName: "checkmark.shield.fill")
-                }
-                Text(manager.isActivatingLicense ? "جاري التحقق..." : "تسجيل الدخول والتفعيل")
+                Image(systemName: "bolt.horizontal.circle.fill")
+                    .font(.headline)
+                Text("اتصال ودخول")
                     .font(.headline.weight(.bold))
             }
             .foregroundColor(.white)
@@ -186,248 +207,15 @@ struct LicenseLoginView: View {
             .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
             .shadow(color: Color.brandPurpleAccent.opacity(0.45), radius: 10, y: 4)
         }
-        .disabled(manager.isActivatingLicense)
     }
 
-    private var deviceIDButton: some View {
+    private var autoDiscoveryButton: some View {
         Button {
-            manager.copyDeviceID()
-            copiedDeviceFeedback = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
-                copiedDeviceFeedback = false
-            }
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: copiedDeviceFeedback ? "checkmark.circle.fill" : "iphone.gen3")
-                    .font(.caption)
-                    .foregroundColor(copiedDeviceFeedback ? .green : .gray)
-                Text(copiedDeviceFeedback ? "تم نسخ معرّف الجهاز" : "HWID: \(manager.deviceID)")
-                    .font(.system(.caption2, design: .monospaced))
-                    .foregroundColor(.gray)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .environment(\.layoutDirection, .leftToRight)
-            }
-            .padding(.top, 4)
-        }
-    }
-
-    private var brandBadgeEmblem: some View {
-        ZStack {
-            Circle()
-                .fill(Color.brandPurpleAccent.opacity(0.18))
-                .frame(width: 96, height: 96)
-
-            Circle()
-                .fill(Color.black)
-                .frame(width: 78, height: 78)
-                .overlay(
-                    Circle()
-                        .stroke(
-                            LinearGradient(
-                                colors: [Color.brandPurple, Color.brandPurpleAccent],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: 2.5
-                        )
-                )
-
-            VStack(spacing: 2) {
-                Image(systemName: "key.fill")
-                    .font(.title3)
-                    .foregroundColor(.brandPurpleAccent)
-                Text(manager.appDisplayName)
-                    .font(.system(size: 16, weight: .black, design: .rounded))
-                    .tracking(1.4)
-                    .foregroundColor(.white)
-            }
-        }
-        .shadow(color: Color.brandPurpleAccent.opacity(0.4), radius: 12)
-    }
-}
-
-// MARK: - Step 2: Post-Login Wi-Fi Server Setup View
-
-struct ServerSetupView: View {
-    @ObservedObject var manager: LocationBridgeManager
-    @State private var serverInput: String = ""
-
-    var body: some View {
-        ZStack {
-            Color.midnightBlue.ignoresSafeArea()
-
-            RadialGradient(
-                colors: [Color.brandPurpleAccent.opacity(0.2), Color.clear],
-                center: .top,
-                startRadius: 20,
-                endRadius: 340
-            )
-            .ignoresSafeArea()
-
-            ScrollView {
-                VStack(spacing: 22) {
-                    Spacer(minLength: 32)
-                    serverEmblem
-
-                    VStack(spacing: 6) {
-                        Text("الاتصال بسيرفر Wi-Fi")
-                            .font(.title2.weight(.black))
-                            .foregroundColor(.white)
-
-                        Text("أدخل عنوان IP أو رابط السيرفر على جهاز ويندوز (المنفذ 8765) أو استخدم الاكتشاف التلقائي عبر Wi-Fi")
-                            .font(.footnote)
-                            .foregroundColor(.gray)
-                            .multilineTextAlignment(.center)
-                    }
-
-                    serverCard
-
-                    Button {
-                        manager.logoutLicense()
-                    } label: {
-                        Label("تغيير مفتاح التفعيل", systemImage: "arrow.uturn.backward")
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(.gray)
-                    }
-
-                    Spacer(minLength: 20)
-                }
-                .padding(.horizontal, 20)
-            }
-        }
-        .onAppear {
-            serverInput = manager.serverHost
-            manager.startBonjourDiscovery()
-        }
-    }
-
-    private var serverEmblem: some View {
-        ZStack {
-            Circle()
-                .fill(Color.brandPurpleAccent.opacity(0.18))
-                .frame(width: 90, height: 90)
-            Circle()
-                .fill(Color.black)
-                .frame(width: 72, height: 72)
-                .overlay(
-                    Circle()
-                        .stroke(Color.brandPurpleAccent, lineWidth: 2)
-                )
-            Image(systemName: "wifi")
-                .font(.title.weight(.bold))
-                .foregroundColor(.brandPurpleAccent)
-        }
-    }
-
-    private var serverCard: some View {
-        VStack(spacing: 14) {
-            statusPillBox
-            serverTextFieldBox
-            connectPrimaryButton
-            bonjourAutoButton
-            skipToMapButton
-        }
-        .padding(18)
-        .background(Color.black.opacity(0.6))
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(Color.brandPurpleAccent.opacity(0.5), lineWidth: 1.5)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .shadow(color: .black.opacity(0.6), radius: 14, y: 6)
-    }
-
-    private var statusPillBox: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(manager.isConnected ? Color.green : Color.orange)
-                    .frame(width: 9, height: 9)
-                Text(manager.connectionStatusText)
-                    .font(.caption.weight(.bold))
-                    .foregroundColor(.white)
-                Spacer()
-                if manager.isConnecting {
-                    ProgressView()
-                        .tint(.brandPurpleAccent)
-                        .scaleEffect(0.75)
-                }
-            }
-
-            if let discovered = manager.discoveredServiceName {
-                Text("تم اكتشاف جسر Wi-Fi تلقائياً: \(discovered)")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundColor(.green)
-            }
-
-            if let err = manager.lastNetworkError, !err.isEmpty {
-                Text(err)
-                    .font(.caption2)
-                    .foregroundColor(.orange)
-                    .lineLimit(2)
-            }
-        }
-        .padding(12)
-        .background(Color.black.opacity(0.75))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    private var serverTextFieldBox: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("عنوان السيرفر (IP أو Host)")
-                .font(.caption.weight(.bold))
-                .foregroundColor(.gray)
-
-            TextField("192.168.1.100", text: $serverInput)
-                .keyboardType(.URL)
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.never)
-                .environment(\.layoutDirection, .leftToRight)
-                .font(.system(.body, design: .monospaced))
-                .foregroundColor(.white)
-                .padding(12)
-                .background(Color.black.opacity(0.8))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(Color.brandPurpleAccent.opacity(0.6), lineWidth: 1.2)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        }
-    }
-
-    private var connectPrimaryButton: some View {
-        Button {
-            manager.saveServerAndConnect(serverInput)
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "bolt.horizontal.circle.fill")
-                    .font(.headline)
-                Text("حفظ والاتصال عبر Wi-Fi")
-                    .font(.headline.weight(.bold))
-            }
-            .foregroundColor(.white)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 14)
-            .background(
-                LinearGradient(
-                    colors: [Color.brandPurple, Color.brandPurpleAccent],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                )
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-            .shadow(color: Color.brandPurpleAccent.opacity(0.4), radius: 8, y: 3)
-        }
-    }
-
-    private var bonjourAutoButton: some View {
-        Button {
-            manager.enableAutoDiscovery()
+            manager.useAutoDiscoveryAndEnterMap()
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: "dot.radiowaves.left.and.right")
-                Text("بحث تلقائي عبر Wi-Fi (_sogps._tcp)")
+                Text("اتصال تلقائي عبر Wi-Fi (Bonjour)")
             }
             .font(.subheadline.weight(.bold))
             .foregroundColor(.brandPurpleAccent)
@@ -439,20 +227,6 @@ struct ServerSetupView: View {
                     .stroke(Color.brandPurpleAccent.opacity(0.65), lineWidth: 1)
             )
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        }
-    }
-
-    private var skipToMapButton: some View {
-        Button {
-            if !serverInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                manager.saveServerAndConnect(serverInput)
-            }
-            manager.proceedToMapAfterServerSave()
-        } label: {
-            Text("الدخول إلى الخريطة والمتابعة في الخلفية")
-                .font(.caption.weight(.semibold))
-                .foregroundColor(.white.opacity(0.7))
-                .padding(.top, 4)
         }
     }
 }
@@ -513,7 +287,7 @@ private enum ActiveMapSheet: Identifiable {
     }
 }
 
-// MARK: - Step 3: Main Map Interface (ContentView)
+// MARK: - Main Map Interface (ContentView)
 
 struct ContentView: View {
     @ObservedObject var manager: LocationBridgeManager
@@ -1485,12 +1259,6 @@ private struct ServerSettingsSheet: View {
                                     .foregroundColor(.brandPurpleAccent)
                             }
 
-                            if !manager.licenseRemainingDisplay.isEmpty {
-                                Text("الاشتراك نشط • المتبقي: \(manager.licenseRemainingDisplay)")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundColor(.green)
-                            }
-
                             if let err = manager.lastNetworkError, !err.isEmpty {
                                 Text(err)
                                     .font(.caption2)
@@ -1507,24 +1275,40 @@ private struct ServerSettingsSheet: View {
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
                         VStack(alignment: .leading, spacing: 8) {
-                            Text("عنوان السيرفر (IP أو Host)")
+                            Text("رابط الاتصال / عنوان السيرفر")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundColor(.white)
 
-                            TextField("192.168.1.100", text: $ipDraft)
-                                .keyboardType(.URL)
-                                .autocorrectionDisabled()
-                                .textInputAutocapitalization(.never)
-                                .environment(\.layoutDirection, .leftToRight)
-                                .font(.system(.body, design: .monospaced))
-                                .foregroundColor(.white)
-                                .padding(12)
-                                .background(Color.black.opacity(0.75))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .stroke(Color.brandPurpleAccent.opacity(0.6), lineWidth: 1)
-                                )
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            HStack(spacing: 8) {
+                                TextField("http://192.168.1.100:8765", text: $ipDraft)
+                                    .keyboardType(.URL)
+                                    .autocorrectionDisabled()
+                                    .textInputAutocapitalization(.never)
+                                    .environment(\.layoutDirection, .leftToRight)
+                                    .font(.system(.body, design: .monospaced))
+                                    .foregroundColor(.white)
+
+                                Button {
+                                    if let clip = UIPasteboard.general.string {
+                                        ipDraft = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    }
+                                } label: {
+                                    Text("لصق")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(Color.brandPurple.opacity(0.65))
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                }
+                            }
+                            .padding(12)
+                            .background(Color.black.opacity(0.75))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(Color.brandPurpleAccent.opacity(0.6), lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
 
                         Button {
@@ -1566,25 +1350,12 @@ private struct ServerSettingsSheet: View {
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         }
 
-                        HStack {
-                            Button {
-                                manager.reconnect()
-                            } label: {
-                                Label("إعادة الاتصال", systemImage: "arrow.clockwise")
-                                    .font(.footnote.weight(.semibold))
-                                    .foregroundColor(.gray)
-                            }
-
-                            Spacer()
-
-                            Button {
-                                dismiss()
-                                manager.logoutLicense()
-                            } label: {
-                                Label("تسجيل الخروج", systemImage: "lock.fill")
-                                    .font(.footnote.weight(.semibold))
-                                    .foregroundColor(.red)
-                            }
+                        Button {
+                            manager.reconnect()
+                        } label: {
+                            Label("إعادة الاتصال الآن", systemImage: "arrow.clockwise")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundColor(.gray)
                         }
                         .padding(.top, 4)
                     }
@@ -1602,7 +1373,7 @@ private struct ServerSettingsSheet: View {
                 }
             }
             .onAppear {
-                ipDraft = manager.serverHost
+                ipDraft = manager.serverAddress
             }
         }
         .presentationDetents([.medium, .large])

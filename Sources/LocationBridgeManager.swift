@@ -3,8 +3,6 @@ import CoreLocation
 import Network
 import Combine
 import CoreGraphics
-import CryptoKit
-import UIKit
 
 // MARK: - Models
 
@@ -56,76 +54,32 @@ struct SavedLocation: Codable, Identifiable, Equatable {
     }
 }
 
-private struct LicenseAPIRequest: Encodable {
-    let key: String
-    let device_id: String
-}
-
-private struct LicenseAPIResponse: Decodable {
-    let valid: Bool
-    let status: String
-    let key: String?
-    let device_id: String?
-    let duration_days: Int?
-    let expires_at: String?
-    let expires_at_ts: Int?
-    let remaining_seconds: Int?
-    let message: String?
-}
-
 // MARK: - LocationBridgeManager
 
 final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManagerDelegate {
     // MARK: - Constants
 
-    private let licenseServerURL = "http://185.227.69.163:5050"
-    private let licenseBundleHeader = "com.r6x9.gps"
-    private let hmacReplayWindowSeconds: TimeInterval = 300.0
-
-    // Shared HMAC-SHA256 secret (XOR 0x5A) matching license_server/server.py
-    private let hmacMask: UInt8 = 0x5A
-    private let obfuscatedHMACSecret: [UInt8] = [
-        0x08, 0x6C, 0x02, 0x63, 0x05, 0x09, 0x69, 0x39,
-        0x2F, 0x28, 0x69, 0x05, 0x12, 0x37, 0x3B, 0x39,
-        0x05, 0x11, 0x69, 0x23, 0x05, 0x68, 0x6A, 0x68,
-        0x6C, 0x05, 0x7B, 0x63, 0x22, 0x79, 0x6D, 0x2A,
-        0x0B, 0x68, 0x37, 0x0C, 0x62, 0x20, 0x16, 0x6E,
-        0x2D, 0x11
-    ]
-
     private let bonjourType = "_sogps._tcp"
     private let bonjourDomain = "local."
-    private let bridgePort: UInt16 = 8765
+    private let defaultBridgePort: UInt16 = 8765
     private let resetDistanceThresholdKm: Double = 15.0
 
-    private let licenseKeyDefaultsKey = "saved_license_key"
-    private let deviceIDDefaultsKey = "saved_device_id"
-    private let serverHostDefaultsKey = "saved_server_host"
+    private let serverAddressDefaultsKey = "saved_server_address"
     private let useManualIPDefaultsKey = "use_manual_ip"
-    private let serverSetupCompletedKey = "server_setup_completed"
     private let favoritesKey = "saved_favorites"
     private let recentSearchesKey = "recent_searches"
 
-    // MARK: - Published Auth & License State
+    // MARK: - Published Navigation & Connection State
 
-    @Published var isLicenseAuthenticated: Bool = false
-    @Published var isCheckingLicense: Bool = true
-    @Published var isActivatingLicense: Bool = false
-    @Published var licenseKeyInput: String = ""
-    @Published var licenseErrorMessage: String?
-    @Published var licenseRemainingDisplay: String = ""
-
-    // MARK: - Published Server Setup & Wi-Fi Connection State
-
-    @Published var hasCompletedServerSetup: Bool = false
+    @Published var hasEnteredMap: Bool = false
+    @Published var serverAddress: String = ""
+    @Published var useManualIP: Bool = false
     @Published var isConnected: Bool = false
     @Published var isConnecting: Bool = false
     @Published var isAutoDiscovered: Bool = false
     @Published var discoveredServiceName: String?
     @Published var connectionStatusText: String = "جاري البحث عن السيرفر عبر Wi-Fi..."
     @Published var lastNetworkError: String?
-    @Published var serverHost: String = ""
-    @Published var useManualIP: Bool = false
 
     // MARK: - Published Location & Spoofing State
 
@@ -154,21 +108,15 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
 
     // MARK: - Private Properties
 
-    let deviceID: String
     private let locationManager = CLLocationManager()
     private let networkQueue = DispatchQueue(label: "com.mjro7.sogps.network", qos: .userInitiated)
     private let posixLocale = Locale(identifier: "en_US_POSIX")
-
-    private lazy var hmacKey: SymmetricKey = {
-        SymmetricKey(data: Data(obfuscatedHMACSecret.map { $0 ^ hmacMask }))
-    }()
 
     private var browser: NWBrowser?
     private var connection: NWConnection?
     private var discoveredEndpoint: NWEndpoint?
     private var pendingCommand: String?
     private var reconnectWorkItem: DispatchWorkItem?
-    private var heartbeatTimer: Timer?
 
     private var movementTimer: Timer?
     private var resetTimer: Timer?
@@ -208,25 +156,13 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
     // MARK: - Lifecycle
 
     override init() {
-        if let vendorID = UIDevice.current.identifierForVendor?.uuidString, !vendorID.isEmpty {
-            self.deviceID = vendorID
-            UserDefaults.standard.set(vendorID, forKey: deviceIDDefaultsKey)
-        } else if let stored = UserDefaults.standard.string(forKey: deviceIDDefaultsKey), !stored.isEmpty {
-            self.deviceID = stored
-        } else {
-            let created = UUID().uuidString
-            self.deviceID = created
-            UserDefaults.standard.set(created, forKey: deviceIDDefaultsKey)
-        }
-
         super.init()
         loadPersistedState()
         configureLocationManager()
-        verifyStoredLicenseOnLaunch()
+        startBonjourDiscovery()
     }
 
     deinit {
-        heartbeatTimer?.invalidate()
         movementTimer?.invalidate()
         resetTimer?.invalidate()
         reconnectWorkItem?.cancel()
@@ -234,255 +170,47 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
         connection?.cancel()
     }
 
-    // MARK: - Step 1: License Key Authentication
+    // MARK: - Server Connection & Bonjour Auto-Discovery
 
-    func pasteLicenseFromClipboard() {
-        if let clip = UIPasteboard.general.string {
-            licenseKeyInput = clip.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        }
-    }
-
-    func copyDeviceID() {
-        UIPasteboard.general.string = deviceID
-    }
-
-    func verifyStoredLicenseOnLaunch() {
-        let savedKey = (UserDefaults.standard.string(forKey: licenseKeyDefaultsKey) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .uppercased()
-
-        guard !savedKey.isEmpty else {
-            DispatchQueue.main.async {
-                self.isCheckingLicense = false
-                self.isLicenseAuthenticated = false
-            }
-            return
-        }
-
-        licenseKeyInput = savedKey
-        isCheckingLicense = true
-        licenseErrorMessage = nil
-
-        sendSignedLicenseRequest(endpoint: "/api/verify", key: savedKey) { [weak self] result in
-            guard let self = self else { return }
-            DispatchQueue.main.async {
-                self.isCheckingLicense = false
-                switch result {
-                case .success(let resp):
-                    if resp.valid {
-                        self.completeLicenseLogin(key: savedKey, response: resp)
-                    } else {
-                        UserDefaults.standard.removeObject(forKey: self.licenseKeyDefaultsKey)
-                        self.isLicenseAuthenticated = false
-                        self.licenseErrorMessage = resp.message ?? "انتهت صلاحية مفتاح التفعيل أو تم إلغاؤه."
-                    }
-                case .failure(let err):
-                    self.isLicenseAuthenticated = false
-                    self.licenseErrorMessage = err.localizedDescription
-                }
-            }
-        }
-    }
-
-    func activateLicenseKey() {
-        let cleaned = licenseKeyInput
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .uppercased()
-
-        guard !cleaned.isEmpty else {
-            licenseErrorMessage = "يرجى إدخال مفتاح التفعيل أولاً."
-            return
-        }
-
-        isActivatingLicense = true
-        licenseErrorMessage = nil
-
-        sendSignedLicenseRequest(endpoint: "/api/activate", key: cleaned) { [weak self] result in
-            guard let self = self else { return }
-            DispatchQueue.main.async {
-                self.isActivatingLicense = false
-                switch result {
-                case .success(let resp):
-                    if resp.valid {
-                        UserDefaults.standard.set(cleaned, forKey: self.licenseKeyDefaultsKey)
-                        self.completeLicenseLogin(key: cleaned, response: resp)
-                    } else {
-                        self.isLicenseAuthenticated = false
-                        self.licenseErrorMessage = resp.message ?? "مفتاح التفعيل غير صالح."
-                    }
-                case .failure(let err):
-                    self.isLicenseAuthenticated = false
-                    self.licenseErrorMessage = err.localizedDescription
-                }
-            }
-        }
-    }
-
-    func logoutLicense() {
-        stopSpoofing()
-        heartbeatTimer?.invalidate()
-        heartbeatTimer = nil
-        connection?.cancel()
-        connection = nil
-        browser?.cancel()
-        browser = nil
-        isConnected = false
-        isLicenseAuthenticated = false
-        hasCompletedServerSetup = false
-        UserDefaults.standard.removeObject(forKey: licenseKeyDefaultsKey)
-        UserDefaults.standard.set(false, forKey: serverSetupCompletedKey)
-        licenseErrorMessage = nil
-    }
-
-    private func completeLicenseLogin(key: String, response: LicenseAPIResponse) {
-        licenseKeyInput = key
-        licenseErrorMessage = nil
-        licenseRemainingDisplay = formatRemaining(seconds: response.remaining_seconds ?? 0)
-        isLicenseAuthenticated = true
-        startLicenseHeartbeat(key: key)
-
-        // Immediately start Bonjour discovery over Wi-Fi for Step 2 (Server Setup) or Map
-        startBonjourDiscovery()
-        if hasCompletedServerSetup && (!serverHost.isEmpty || discoveredEndpoint != nil) {
-            connectToActiveEndpoint()
-        }
-    }
-
-    private func startLicenseHeartbeat(key: String) {
-        heartbeatTimer?.invalidate()
-        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 300.0, repeats: true) { [weak self] _ in
-            guard let self = self, self.isLicenseAuthenticated else { return }
-            self.sendSignedLicenseRequest(endpoint: "/api/verify", key: key) { result in
-                DispatchQueue.main.async {
-                    if case .success(let resp) = result {
-                        if resp.valid {
-                            self.licenseRemainingDisplay = self.formatRemaining(seconds: resp.remaining_seconds ?? 0)
-                        } else {
-                            self.logoutLicense()
-                            self.licenseErrorMessage = resp.message ?? "تم إيقاف الاشتراك أو انتهت صلاحيته."
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func sendSignedLicenseRequest(
-        endpoint: String,
-        key: String,
-        completion: @escaping (Result<LicenseAPIResponse, Error>) -> Void
-    ) {
-        guard let url = URL(string: "\(licenseServerURL)\(endpoint)") else {
-            completion(.failure(SimpleError("رابط خادم التفعيل غير صالح.")))
-            return
-        }
-
-        let payload = LicenseAPIRequest(key: key, device_id: deviceID)
-        guard let bodyData = try? JSONEncoder().encode(payload) else {
-            completion(.failure(SimpleError("تعذر تجهيز بيانات التحقق.")))
-            return
-        }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.httpBody = bodyData
-        request.timeoutInterval = 15.0
-
-        let timestamp = String(Int(Date().timeIntervalSince1970))
-        let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        let signature = computeHMAC(timestamp: timestamp, nonce: nonce, body: bodyData)
-
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(timestamp, forHTTPHeaderField: "X-R6X9-Timestamp")
-        request.setValue(nonce, forHTTPHeaderField: "X-R6X9-Nonce")
-        request.setValue(signature, forHTTPHeaderField: "X-R6X9-Signature")
-        request.setValue(licenseBundleHeader, forHTTPHeaderField: "X-R6X9-Bundle")
-
-        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
-            guard let self = self else { return }
-            if let error = error {
-                completion(.failure(SimpleError("تعذر الاتصال بخادم التفعيل: \(error.localizedDescription)")))
-                return
-            }
-
-            guard let httpResp = response as? HTTPURLResponse, let data = data else {
-                completion(.failure(SimpleError("استجابة غير صالحة من خادم التفعيل.")))
-                return
-            }
-
-            guard self.verifyResponseHMAC(data: data, response: httpResp) else {
-                completion(.failure(SimpleError("فشل التحقق من توقيع خادم التفعيل.")))
-                return
-            }
-
-            do {
-                let decoded = try JSONDecoder().decode(LicenseAPIResponse.self, from: data)
-                completion(.success(decoded))
-            } catch {
-                completion(.failure(SimpleError("تعذر قراءة استجابة خادم التفعيل.")))
-            }
-        }.resume()
-    }
-
-    private func computeHMAC(timestamp: String, nonce: String, body: Data) -> String {
-        var canonical = Data("\(timestamp).\(nonce).".utf8)
-        canonical.append(body)
-        let mac = HMAC<SHA256>.authenticationCode(for: canonical, using: hmacKey)
-        return mac.map { String(format: "%02x", $0) }.joined()
-    }
-
-    private func verifyResponseHMAC(data: Data, response: HTTPURLResponse) -> Bool {
-        guard let ts = response.value(forHTTPHeaderField: "X-R6X9-Timestamp"),
-              let nonce = response.value(forHTTPHeaderField: "X-R6X9-Nonce"),
-              let sig = response.value(forHTTPHeaderField: "X-R6X9-Signature")?.lowercased(),
-              let tsVal = TimeInterval(ts),
-              abs(Date().timeIntervalSince1970 - tsVal) <= hmacReplayWindowSeconds else {
-            return false
-        }
-        let expected = computeHMAC(timestamp: ts, nonce: nonce, body: data)
-        let lhs = Array(expected.utf8)
-        let rhs = Array(sig.utf8)
-        guard lhs.count == rhs.count else { return false }
-        var diff: UInt8 = 0
-        for i in 0..<lhs.count { diff |= lhs[i] ^ rhs[i] }
-        return diff == 0
-    }
-
-    private func formatRemaining(seconds: Int) -> String {
-        guard seconds > 0 else { return "" }
-        let days = seconds / 86400
-        let hours = (seconds % 86400) / 3600
-        if days > 0 {
-            return "\(days) يوم و \(hours) ساعة"
-        }
-        let minutes = (seconds % 3600) / 60
-        return "\(hours) ساعة و \(minutes) دقيقة"
-    }
-
-    // MARK: - Step 2: Server Setup & Wi-Fi Bridge Connection
-
-    func sanitizeServerHost(_ rawInput: String) -> String {
+    func parseHostAndPort(from rawInput: String) -> (host: String, port: UInt16)? {
         var cleaned = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+
         if cleaned.lowercased().hasPrefix("http://") {
             cleaned = String(cleaned.dropFirst(7))
         } else if cleaned.lowercased().hasPrefix("https://") {
             cleaned = String(cleaned.dropFirst(8))
         }
-        if let slashIdx = cleaned.firstIndex(of: "/") {
-            cleaned = String(cleaned[..<slashIdx])
+        if let slashIndex = cleaned.firstIndex(of: "/") {
+            cleaned = String(cleaned[..<slashIndex])
         }
-        if let colonIdx = cleaned.firstIndex(of: ":") {
-            cleaned = String(cleaned[..<colonIdx])
+
+        let parts = cleaned.split(separator: ":", maxSplits: 1)
+        let host = String(parts[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty else { return nil }
+
+        if parts.count == 2, let parsedPort = UInt16(parts[1]), parsedPort > 0 {
+            return (host, parsedPort)
         }
-        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (host, defaultBridgePort)
+    }
+
+    func connectAndEnterMap(address: String) {
+        saveServerAndConnect(address)
+        hasEnteredMap = true
+    }
+
+    func useAutoDiscoveryAndEnterMap() {
+        enableAutoDiscovery()
+        hasEnteredMap = true
     }
 
     func saveServerAndConnect(_ rawInput: String) {
-        let host = sanitizeServerHost(rawInput)
-        serverHost = host
-        UserDefaults.standard.set(host, forKey: serverHostDefaultsKey)
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        serverAddress = trimmed
+        UserDefaults.standard.set(trimmed, forKey: serverAddressDefaultsKey)
 
-        if !host.isEmpty {
+        if !trimmed.isEmpty {
             useManualIP = true
             UserDefaults.standard.set(true, forKey: useManualIPDefaultsKey)
             connectToActiveEndpoint()
@@ -504,16 +232,6 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
             connectionStatusText = "جاري البحث عن السيرفر عبر Wi-Fi..."
             startBonjourDiscovery()
         }
-    }
-
-    func proceedToMapAfterServerSave() {
-        hasCompletedServerSetup = true
-        UserDefaults.standard.set(true, forKey: serverSetupCompletedKey)
-    }
-
-    func reopenServerSetup() {
-        hasCompletedServerSetup = false
-        UserDefaults.standard.set(false, forKey: serverSetupCompletedKey)
     }
 
     func reconnect() {
@@ -578,7 +296,7 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
                     self.discoveredServiceName = nil
                     self.isAutoDiscovered = false
                     if !self.useManualIP && !self.isConnected {
-                        if !self.serverHost.isEmpty {
+                        if !self.serverAddress.isEmpty {
                             self.connectToActiveEndpoint()
                         } else {
                             self.connectionStatusText = "جاري البحث عن السيرفر عبر Wi-Fi..."
@@ -593,15 +311,21 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
     }
 
     private func resolveActiveEndpoint() -> (endpoint: NWEndpoint, label: String)? {
-        if useManualIP, !serverHost.isEmpty, let port = NWEndpoint.Port(rawValue: bridgePort) {
-            return (.hostPort(host: NWEndpoint.Host(serverHost), port: port), serverHost)
+        if useManualIP,
+           let parsed = parseHostAndPort(from: serverAddress),
+           let port = NWEndpoint.Port(rawValue: parsed.port) {
+            return (.hostPort(host: NWEndpoint.Host(parsed.host), port: port), parsed.host)
         }
+
         if let discovered = discoveredEndpoint {
             return (discovered, discoveredServiceName ?? "تلقائي")
         }
-        if !serverHost.isEmpty, let port = NWEndpoint.Port(rawValue: bridgePort) {
-            return (.hostPort(host: NWEndpoint.Host(serverHost), port: port), serverHost)
+
+        if let parsed = parseHostAndPort(from: serverAddress),
+           let port = NWEndpoint.Port(rawValue: parsed.port) {
+            return (.hostPort(host: NWEndpoint.Host(parsed.host), port: port), parsed.host)
         }
+
         return nil
     }
 
@@ -648,10 +372,6 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
                     self.isConnected = true
                     self.lastNetworkError = nil
                     self.connectionStatusText = usingManual ? "متصل: \(targetLabel)" : "متصل تلقائياً عبر Wi-Fi"
-                    if !self.hasCompletedServerSetup {
-                        self.hasCompletedServerSetup = true
-                        UserDefaults.standard.set(true, forKey: self.serverSetupCompletedKey)
-                    }
                     self.flushPendingCommand()
                     self.startReceiveLoop(on: activeConn)
 
@@ -700,10 +420,8 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
     private func scheduleReconnect() {
         reconnectWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
-            if self.isLicenseAuthenticated && !self.isConnected {
-                self.connectToActiveEndpoint()
-            }
+            guard let self = self, !self.isConnected else { return }
+            self.connectToActiveEndpoint()
         }
         reconnectWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: item)
@@ -1068,9 +786,8 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
     // MARK: - Persistence (Server, Favorites, Recent Searches)
 
     private func loadPersistedState() {
-        serverHost = UserDefaults.standard.string(forKey: serverHostDefaultsKey) ?? ""
+        serverAddress = UserDefaults.standard.string(forKey: serverAddressDefaultsKey) ?? ""
         useManualIP = UserDefaults.standard.bool(forKey: useManualIPDefaultsKey)
-        hasCompletedServerSetup = UserDefaults.standard.bool(forKey: serverSetupCompletedKey)
 
         if let favData = UserDefaults.standard.data(forKey: favoritesKey),
            let decodedFavs = try? JSONDecoder().decode([SavedLocation].self, from: favData) {
@@ -1199,10 +916,4 @@ final class LocationBridgeManager: NSObject, ObservableObject, CLLocationManager
 
         return CLLocationCoordinate2D(latitude: lat, longitude: lon)
     }
-}
-
-private struct SimpleError: LocalizedError {
-    let message: String
-    init(_ message: String) { self.message = message }
-    var errorDescription: String? { message }
 }
