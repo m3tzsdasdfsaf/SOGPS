@@ -10,17 +10,17 @@ on:
       runner:
         description: "macOS Runner"
         required: false
-        default: "macos-latest"
+        default: "macos-15-intel"
         type: choice
         options:
-          - macos-latest
           - macos-15-intel
+          - macos-latest
           - macos-14
 
 jobs:
   build-ipa:
     name: Build Unsigned IPA (with NetworkExtension)
-    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
 
     steps:
       - name: Checkout repository
