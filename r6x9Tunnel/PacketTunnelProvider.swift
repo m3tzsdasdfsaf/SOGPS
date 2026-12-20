@@ -224,9 +224,19 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard let self, !self.isStopping else { return }
 
             self.packetQueue.async {
+                var reflectedPackets: [Data] = []
+                var reflectedProtocols: [NSNumber] = []
+
                 for idx in 0..<packets.count {
                     let proto = idx < protocols.count ? protocols[idx] : NSNumber(value: AF_INET)
-                    self.handlePacket(packets[idx], protocolFamily: proto)
+                    if let reflected = self.handlePacket(packets[idx], protocolFamily: proto) {
+                        reflectedPackets.append(reflected)
+                        reflectedProtocols.append(NSNumber(value: AF_INET))
+                    }
+                }
+
+                if !reflectedPackets.isEmpty {
+                    self.packetFlow.writePackets(reflectedPackets, withProtocols: reflectedProtocols)
                 }
             }
 
@@ -234,10 +244,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    private func handlePacket(_ packet: Data, protocolFamily: NSNumber) {
+    private func handlePacket(_ packet: Data, protocolFamily: NSNumber) -> Data? {
         guard protocolFamily.int32Value == AF_INET,
               let parsed = R6X9DNSPacketCodec.parseIPv4(packet) else {
-            return
+            return nil
         }
 
         // 0. On-Device Loopback Reflection (10.7.0.1 <-> 10.7.0.3)
@@ -245,7 +255,6 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         let isLoopbackReturn = (parsed.sourceIP == loopbackPeerIP && parsed.destinationIP == localTunnelIP)
         if isLoopbackForward || isLoopbackReturn {
             if let reflected = R6X9DNSPacketCodec.swapLoopbackIPs(packet) {
-                packetFlow.writePackets([reflected], withProtocols: [NSNumber(value: AF_INET)])
                 if isLoopbackForward && !loggedLoopbackHandshake {
                     loggedLoopbackHandshake = true
                     appendLog(
@@ -257,15 +266,16 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                         "Loopback packet reflected: \(R6X9Constants.tunnelLocalIP) <-> \(R6X9Constants.tunnelLoopbackPeerIP) proto=\(parsed.protocolNumber)"
                     )
                 }
+                return reflected
             }
-            return
+            return nil
         }
 
         // 1. IP-Level Blocking
         if matcher.isIPBlocked(parsed.destinationIP) {
             let ipStr = R6X9DomainMatcher.ipv4String(from: parsed.destinationIP)
             recordIPBlocked(ipStr)
-            return
+            return nil
         }
 
         // 2. DNS-Level Inspection (UDP port 53)
@@ -281,14 +291,15 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                        originalPacket: packet,
                        dnsResponsePayload: blockedDNS
                    ) {
-                    packetFlow.writePackets([responsePacket], withProtocols: [NSNumber(value: AF_INET)])
                     recordDNSBlocked(domain)
+                    return responsePacket
                 }
-                return
+                return nil
             }
 
             forwardDNSUpstream(originalPacket: packet, dnsPayload: dnsPayload)
         }
+        return nil
     }
 
     private func setupUpstreamDNSSession() {

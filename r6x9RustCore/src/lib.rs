@@ -7,8 +7,10 @@ use std::time::Duration;
 use idevice::core_device_proxy::CoreDeviceProxy;
 use idevice::dvt::location_simulation::LocationSimulationClient;
 use idevice::dvt::remote_server::RemoteServerClient;
+use idevice::heartbeat::HeartbeatClient;
+use idevice::lockdown::LockdownClient;
 use idevice::pairing_file::PairingFile;
-use idevice::provider::TcpProvider;
+use idevice::provider::{IdeviceProvider, TcpProvider};
 use idevice::remote_pairing::{
     connect_tls_psk_tunnel_native, PairableHost, PairableHostInfo, RemotePairingClient,
     RpPairingFile, RpPairingSocket,
@@ -829,6 +831,8 @@ async fn run_session_actor(
     rx: mpsc::Receiver<SimCommand>,
     ready_tx: oneshot::Sender<Result<(), String>>,
 ) {
+    let mut _heartbeat_task: Option<tokio::task::JoinHandle<()>> = None;
+
     let mut adapter_handle = match loaded_pairing {
         LoadedPairingKind::RemotePairing(mut rpf) => {
             if remote_pairing_port == 0 {
@@ -938,25 +942,21 @@ async fn run_session_actor(
             (adapter.to_async_handle(), rsd_port)
         }
         LoadedPairingKind::Lockdown(pairing_bytes) => {
-            // Try candidate lockdownd endpoints in priority order:
-            // 1. Requested host_ip (10.7.0.1 from DeviceLocationEngine, matching K7Location / LocalDevVPN / StosVPN)
-            // 2. 10.7.0.1 (if host_ip differed)
-            // 3. 10.7.0.3 (r6x9Tunnel loopback reflection peer)
-            // 4. 127.0.0.1 (local fallback)
-            let mut candidates: Vec<IpAddr> = vec![ip_addr];
-            for fallback_str in ["10.7.0.1", "10.7.0.3", "127.0.0.1"] {
-                if let Ok(fb) = fallback_str.parse::<IpAddr>() {
-                    if !candidates.contains(&fb) {
-                        candidates.push(fb);
-                    }
-                }
+            // Prioritize 10.7.0.3 (r6x9Tunnel loopback reflection peer, which bypasses iOS EPERM on
+            // local 10.7.0.1 / 127.0.0.1), falling back to the passed host_ip if different.
+            let mut candidates: Vec<IpAddr> = Vec::new();
+            if let Ok(loopback_peer) = "10.7.0.3".parse::<IpAddr>() {
+                candidates.push(loopback_peer);
+            }
+            if !candidates.contains(&ip_addr) {
+                candidates.push(ip_addr);
             }
 
             let mut connected_proxy = None;
             let mut diagnostics: Vec<String> = Vec::new();
 
             for cand_ip in candidates {
-                // Step 1: Fast raw TCP pre-probe so we capture exact OS errno / ErrorKind on IP:62078
+                // Step 0: Raw TCP pre-probe so we capture exact OS errno / ErrorKind
                 match tokio::time::timeout(
                     Duration::from_secs(3),
                     TcpStream::connect((cand_ip, 62078)),
@@ -968,18 +968,17 @@ async fn run_session_actor(
                     }
                     Ok(Err(io_err)) => {
                         diagnostics.push(format!(
-                            "{cand_ip}:62078 tcp [{}]",
+                            "{cand_ip}:62078 [0/5 tcp: {}]",
                             format_io_error(&io_err)
                         ));
                         continue;
                     }
                     Err(_) => {
-                        diagnostics.push(format!("{cand_ip}:62078 tcp [timeout 3s]"));
+                        diagnostics.push(format!("{cand_ip}:62078 [0/5 tcp: timeout 3s]"));
                         continue;
                     }
                 }
 
-                // Step 2: Open CoreDeviceProxy over lockdownd on the reachable IP
                 let pf = match PairingFile::from_bytes(&pairing_bytes) {
                     Ok(pf) => pf,
                     Err(e) => {
@@ -991,13 +990,164 @@ async fn run_session_actor(
                 let provider = TcpProvider {
                     addr: cand_ip,
                     scope_id: None,
-                    pairing_file: pf,
+                    pairing_file: pf.clone(),
                     label: "r6x9".to_string(),
                 };
 
+                // Step 1: Connect to lockdownd (plaintext)
+                let mut lockdown = match tokio::time::timeout(
+                    Duration::from_secs(6),
+                    LockdownClient::connect(&provider),
+                )
+                .await
+                {
+                    Ok(Ok(lc)) => lc,
+                    Ok(Err(e)) => {
+                        diagnostics.push(format!(
+                            "{cand_ip}:62078 [1/5 lockdown.connect: {}]",
+                            format_idevice_error(&e)
+                        ));
+                        continue;
+                    }
+                    Err(_) => {
+                        diagnostics.push(format!("{cand_ip}:62078 [1/5 lockdown.connect: timeout]"));
+                        continue;
+                    }
+                };
+
+                let ios_ver = lockdown
+                    .get_value(Some("ProductVersion"), None)
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_string().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "unknown".to_string());
+
+                // Step 2: Start TLS session with lockdownd using the pairing record
+                let legacy = match tokio::time::timeout(
+                    Duration::from_secs(8),
+                    lockdown.start_session(&pf),
+                )
+                .await
+                {
+                    Ok(Ok(l)) => l,
+                    Ok(Err(e)) => {
+                        diagnostics.push(format!(
+                            "{cand_ip}:62078 (iOS {ios_ver}) [2/5 lockdown.start_session: {}]",
+                            format_idevice_error(&e)
+                        ));
+                        continue;
+                    }
+                    Err(_) => {
+                        diagnostics.push(format!(
+                            "{cand_ip}:62078 (iOS {ios_ver}) [2/5 lockdown.start_session: timeout]"
+                        ));
+                        continue;
+                    }
+                };
+
+                // Step 3: Start com.apple.mobile.heartbeat (Marco-Polo keepalive).
+                // iOS closes network lockdown/CoreDeviceProxy services abruptly with TLS UnexpectedEof
+                // if no heartbeat client is actively connected and replying Polo.
+                match tokio::time::timeout(
+                    Duration::from_secs(8),
+                    HeartbeatClient::connect(&provider),
+                )
+                .await
+                {
+                    Ok(Ok(mut hb)) => {
+                        _heartbeat_task = Some(tokio::spawn(async move {
+                            let mut interval = 15u64;
+                            loop {
+                                match hb.get_marco(interval + 10).await {
+                                    Ok(next_interval) => {
+                                        interval = next_interval.max(5);
+                                        if hb.send_polo().await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }));
+                    }
+                    Ok(Err(e)) => {
+                        diagnostics.push(format!(
+                            "{cand_ip} (iOS {ios_ver}) [3/5 heartbeat.connect warning: {}]",
+                            format_idevice_error(&e)
+                        ));
+                    }
+                    Err(_) => {
+                        diagnostics.push(format!(
+                            "{cand_ip} (iOS {ios_ver}) [3/5 heartbeat.connect warning: timeout]"
+                        ));
+                    }
+                }
+
+                // Step 4: Start com.apple.internal.devicecompute.CoreDeviceProxy via lockdownd
+                let (cdp_port, cdp_ssl) = match tokio::time::timeout(
+                    Duration::from_secs(8),
+                    lockdown.start_service(CoreDeviceProxy::service_name()),
+                )
+                .await
+                {
+                    Ok(Ok(res)) => res,
+                    Ok(Err(e)) => {
+                        diagnostics.push(format!(
+                            "{cand_ip}:62078 (iOS {ios_ver}) [4/5 start_service(CoreDeviceProxy): {}]",
+                            format_idevice_error(&e)
+                        ));
+                        continue;
+                    }
+                    Err(_) => {
+                        diagnostics.push(format!(
+                            "{cand_ip}:62078 (iOS {ios_ver}) [4/5 start_service(CoreDeviceProxy): timeout]"
+                        ));
+                        continue;
+                    }
+                };
+
+                // Step 5: Connect to CoreDeviceProxy port, upgrade TLS if requested, and run CDTunnel handshake
+                let mut cdp_idevice = match tokio::time::timeout(
+                    Duration::from_secs(8),
+                    provider.connect(cdp_port),
+                )
+                .await
+                {
+                    Ok(Ok(dev)) => dev,
+                    Ok(Err(e)) => {
+                        diagnostics.push(format!(
+                            "{cand_ip}:{cdp_port} (ssl={cdp_ssl}, iOS {ios_ver}) [5a/5 cdp tcp connect: {}]",
+                            format_idevice_error(&e)
+                        ));
+                        continue;
+                    }
+                    Err(_) => {
+                        diagnostics.push(format!(
+                            "{cand_ip}:{cdp_port} (ssl={cdp_ssl}, iOS {ios_ver}) [5a/5 cdp tcp connect: timeout]"
+                        ));
+                        continue;
+                    }
+                };
+
+                if cdp_ssl {
+                    if let Err(e) = tokio::time::timeout(
+                        Duration::from_secs(8),
+                        cdp_idevice.start_session(&pf, legacy),
+                    )
+                    .await
+                    .map_err(|_| "timeout 8s".to_string())
+                    .and_then(|r| r.map_err(|err| format_idevice_error(&err)))
+                    {
+                        diagnostics.push(format!(
+                            "{cand_ip}:{cdp_port} (ssl=true, iOS {ios_ver}) [5b/5 cdp TLS start_session: {e}]"
+                        ));
+                        continue;
+                    }
+                }
+
                 match tokio::time::timeout(
                     Duration::from_secs(10),
-                    CoreDeviceProxy::connect(&provider),
+                    CoreDeviceProxy::from_stream(cdp_idevice),
                 )
                 .await
                 {
@@ -1007,12 +1157,14 @@ async fn run_session_actor(
                     }
                     Ok(Err(e)) => {
                         diagnostics.push(format!(
-                            "{cand_ip}:62078 CoreDeviceProxy [{}]",
+                            "{cand_ip}:{cdp_port} (ssl={cdp_ssl}, iOS {ios_ver}) [5c/5 CDTunnel handshake: {}]",
                             format_idevice_error(&e)
                         ));
                     }
                     Err(_) => {
-                        diagnostics.push(format!("{cand_ip}:62078 CoreDeviceProxy [timeout 10s]"));
+                        diagnostics.push(format!(
+                            "{cand_ip}:{cdp_port} (ssl={cdp_ssl}, iOS {ios_ver}) [5c/5 CDTunnel handshake: timeout]"
+                        ));
                     }
                 }
             }
@@ -1020,9 +1172,12 @@ async fn run_session_actor(
             let proxy = match connected_proxy {
                 Some(p) => p,
                 None => {
+                    if let Some(hb_task) = _heartbeat_task.take() {
+                        hb_task.abort();
+                    }
                     let detail = diagnostics.join(" | ");
                     let _ = ready_tx.send(Err(format!(
-                        "CoreDeviceProxy connect failed: {detail}. Ensure r6x9Tunnel VPN is ON and Developer Mode is enabled."
+                        "CoreDeviceProxy connect failed: {detail}"
                     )));
                     return;
                 }
@@ -1032,6 +1187,9 @@ async fn run_session_actor(
             let adapter = match proxy.create_software_tunnel() {
                 Ok(a) => a,
                 Err(e) => {
+                    if let Some(hb_task) = _heartbeat_task.take() {
+                        hb_task.abort();
+                    }
                     let _ = ready_tx.send(Err(format!(
                         "Failed to create software tunnel ({})",
                         format_idevice_error(&e)
@@ -1116,6 +1274,9 @@ async fn run_session_actor(
 
     let _ = ready_tx.send(Ok(()));
     drive_location_loop(&mut loc_client, rx).await;
+    if let Some(hb_task) = _heartbeat_task.take() {
+        hb_task.abort();
+    }
 }
 
 async fn drive_location_loop<R: idevice::ReadWrite>(

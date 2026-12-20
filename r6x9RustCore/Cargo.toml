@@ -12,6 +12,7 @@ crate-type = ["staticlib"]
 idevice = { version = "=0.1.68", default-features = false, features = [
   "ring",
   "tcp",
+  "heartbeat",
   "core_device_proxy",
   "remote_pairing",
   "rsd",
