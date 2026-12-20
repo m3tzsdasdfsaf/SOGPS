@@ -111,14 +111,14 @@ public struct MainMapView: View {
                     MapScaleView()
                 }
                 .ignoresSafeArea()
-                .onTapGesture(coordinateSpace: .local) { screenPoint in
+                .onTapGesture { (screenPoint: CGPoint) in
                     if let coordinate = proxy.convert(screenPoint, from: .local) {
                         appState.selectCoordinate(coordinate, triggerBurst: true)
                     }
                 }
                 .simultaneousGesture(
                     LongPressGesture(minimumDuration: 0.45)
-                        .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .local))
+                        .sequenced(before: DragGesture(minimumDistance: 0))
                         .onChanged { value in
                             if case .second(true, let drag?) = value,
                                let coordinate = proxy.convert(drag.startLocation, from: .local) {

@@ -95,7 +95,9 @@ public final class K7TunnelManager: ObservableObject {
     }
 
     public func removeBlockedDomains(at offsets: IndexSet) {
-        blockedDomains.remove(atOffsets: offsets)
+        for index in offsets.sorted(by: >) where blockedDomains.indices.contains(index) {
+            blockedDomains.remove(at: index)
+        }
         persistAndNotifyRules()
     }
 

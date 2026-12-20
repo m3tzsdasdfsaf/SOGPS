@@ -40,7 +40,9 @@ public final class K7RouteEngine: ObservableObject, K7CoordinateSource {
     }
 
     public func removeWaypoint(at offsets: IndexSet) {
-        waypoints.remove(atOffsets: offsets)
+        for index in offsets.sorted(by: >) where waypoints.indices.contains(index) {
+            waypoints.remove(at: index)
+        }
         rebuildLinearPath()
     }
 

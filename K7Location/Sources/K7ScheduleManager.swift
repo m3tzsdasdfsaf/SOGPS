@@ -26,7 +26,9 @@ public final class K7ScheduleManager: ObservableObject, K7CoordinateSource {
     }
 
     public func removeRule(at offsets: IndexSet) {
-        rules.remove(atOffsets: offsets)
+        for index in offsets.sorted(by: >) where rules.indices.contains(index) {
+            rules.remove(at: index)
+        }
         saveRules()
     }
 

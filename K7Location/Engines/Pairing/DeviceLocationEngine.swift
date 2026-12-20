@@ -37,10 +37,10 @@ public final class DeviceLocationEngine: ObservableObject, K7LocationEngineProto
     }
 
     public init(
-        pairing: OnDevicePairing = OnDevicePairing(),
+        pairing: OnDevicePairing? = nil,
         bridge: K7DeviceLocationBridge = K7DynamicIDeviceBridge()
     ) {
-        self.pairing = pairing
+        self.pairing = pairing ?? OnDevicePairing()
         self.bridge = bridge
     }
 
