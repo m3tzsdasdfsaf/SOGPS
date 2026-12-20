@@ -56,7 +56,10 @@ public final class R6X9AppState: ObservableObject {
     }
 
     public func pairThisDevice() async {
-        await deviceEngine.pairing.pairThisDevice(tunnelManager: tunnelManager)
+        await deviceEngine.pairing.pairThisDevice(
+            tunnelManager: tunnelManager,
+            backgroundAudio: backgroundAudio
+        )
     }
 
     public func selectCoordinate(_ coordinate: CLLocationCoordinate2D, triggerBurst: Bool = true) {

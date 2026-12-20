@@ -23,19 +23,30 @@ public enum R6X9Constants {
         "gs-loc-cn.apple.com",
         "wifiscan.apple.com",
         "locus.apple.com",
+        "locus-cn.apple.com",
         "crowd-sourced-data.apple.com",
-        "gsp*-ssl.ls.apple.com"
+        "crowd-sourced-data-cn.apple.com",
+        "configuration.ls.apple.com",
+        "gsp-ssl.ls.apple.com",
+        "gsp-ssl.ls-apple.com.akadns.net",
+        "gsp*-ssl.ls.apple.com",
+        "gspe*-ssl.ls.apple.com"
     ]
 
     /// Concrete hostnames pre-resolved on tunnel startup to seed IP-level blocking
-    /// for wildcard rules such as `gsp*-ssl.ls.apple.com`.
+    /// for wildcard rules such as `gsp*-ssl.ls.apple.com` and `gspe*-ssl.ls.apple.com`.
     public static let wildcardResolutionProbes: [String] = [
         "gsp10-ssl.ls.apple.com",
+        "gsp11-ssl.ls.apple.com",
         "gsp13-ssl.ls.apple.com",
         "gsp36-ssl.ls.apple.com",
         "gsp57-ssl.ls.apple.com",
         "gsp64-ssl.ls.apple.com",
-        "gsp85-ssl.ls.apple.com"
+        "gsp85-ssl.ls.apple.com",
+        "gspe1-ssl.ls.apple.com",
+        "gspe19-ssl.ls.apple.com",
+        "gspe21-ssl.ls.apple.com",
+        "gspe35-ssl.ls.apple.com"
     ]
 
     // MARK: - Bonjour Service Types

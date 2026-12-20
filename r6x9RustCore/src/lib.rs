@@ -1,5 +1,5 @@
 use std::ffi::{c_char, c_void, CStr};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -91,6 +91,38 @@ struct R6X9PairHandle {
     cancel_tx: Mutex<Option<oneshot::Sender<()>>>,
 }
 
+fn bind_dual_stack_tcp_listener() -> Result<std::net::TcpListener, String> {
+    // Prefer dual-stack IPv6 ([::]:0 with IPV6_V6ONLY = false) because iOS remoted
+    // connects to `_remotepairing-pairable-host._tcp` over IPv6 link-local / loopback first,
+    // while still accepting IPv4 connections on the exact same port.
+    if let Ok(sock) = socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    ) {
+        let _ = sock.set_only_v6(false);
+        let _ = sock.set_reuse_address(true);
+        let addr: SocketAddr = (Ipv6Addr::UNSPECIFIED, 0).into();
+        let sock_addr = socket2::SockAddr::from(addr);
+        if sock.bind(&sock_addr).is_ok()
+            && sock.listen(16).is_ok()
+            && sock.set_nonblocking(true).is_ok()
+        {
+            return Ok(sock.into());
+        }
+    }
+
+    let listener = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(|e| {
+        format!(
+            "Failed to bind local RemotePairing listener ({e}). Verify Wi-Fi and Local Network permission."
+        )
+    })?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("Failed to configure listener socket: {e}"))?;
+    Ok(listener)
+}
+
 #[no_mangle]
 pub extern "C" fn r6x9_pair_start(
     target_host: *const c_char,
@@ -169,21 +201,15 @@ pub extern "C" fn r6x9_pair_start(
         });
     } else {
         // MODE B: Real `_remotepairing-pairable-host._tcp` responder (`PairableHost`).
-        // Bind synchronously via std::net::TcpListener so we can immediately return the real
-        // TCP port, service identifier, and Apple mDNS TXT records to Swift for Bonjour publishing.
-        let std_listener = match std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+        // Bind a dual-stack IPv6+IPv4 TCP listener so iOS `remoted` can connect over
+        // either IPv6 (preferred by iOS mDNS) or IPv4 on the exact advertised port.
+        let std_listener = match bind_dual_stack_tcp_listener() {
             Ok(l) => l,
             Err(e) => {
-                set_last_error(format!(
-                    "Failed to bind local RemotePairing listener ({e}). Verify Wi-Fi and Local Network permission."
-                ));
+                set_last_error(e);
                 return -2;
             }
         };
-        if let Err(e) = std_listener.set_nonblocking(true) {
-            set_last_error(format!("Failed to configure listener socket: {e}"));
-            return -2;
-        }
         let bound_port = match std_listener.local_addr() {
             Ok(addr) => addr.port(),
             Err(e) => {
@@ -193,8 +219,9 @@ pub extern "C" fn r6x9_pair_start(
         };
 
         let host_name = "r6x9";
-        let pairing_file = RpPairingFile::generate(host_name);
+        let mut pairing_file = RpPairingFile::generate(host_name);
         let host_info = PairableHostInfo::generate(host_name, "Mac17,7");
+        pairing_file.alt_irk = Some(host_info.alt_irk.to_vec());
         let service_id = pairing_file.identifier.clone();
         let txt_lines = host_info
             .mdns_txt_records(&service_id)
@@ -406,6 +433,7 @@ async fn run_pairable_host_actor(
     };
 
     let socket = RpPairingSocket::new_device(stream);
+    let alt_irk_bytes = host_info.alt_irk.to_vec();
     let mut host = PairableHost::new(socket, host_info);
 
     let st_cb = Arc::clone(&state);
@@ -429,6 +457,9 @@ async fn run_pairable_host_actor(
     match accept_result {
         Ok(Ok(_peer_device)) => {
             state.store(PAIR_STATE_COMPLETING_HANDSHAKE, Ordering::SeqCst);
+            if pairing_file.alt_irk.is_none() {
+                pairing_file.alt_irk = Some(alt_irk_bytes);
+            }
             if let Err(e) = std::fs::write(&output_path, pairing_file.to_bytes()) {
                 fail(format!("Failed to persist verified RpPairingFile: {e}"));
                 return;

@@ -3,11 +3,12 @@ import Darwin
 import Foundation
 import Network
 import os
+import UIKit
 import UserNotifications
 
 public enum R6X9PairingStage: String, Sendable {
     case unpaired = "Unpaired"
-    case startingTunnel = "Starting Tunnel"
+    case startingTunnel = "Preparing Network"
     case advertisingBonjour = "Advertising Bonjour"
     case awaitingPIN = "Awaiting 6-Digit PIN"
     case completingHandshake = "Completing Handshake"
@@ -22,34 +23,41 @@ public struct R6X9DiscoveredRemotePairingEndpoint: Sendable {
 
 /// Real on-device iOS RemotePairing orchestrator backed by `r6x9RustCore` (idevice 0.1.68).
 ///
-/// Zero dummy/mock records: every pairing record persisted to `pairingURL` is produced
-/// by a genuine cryptographic SRP-6a + ChaCha20Poly1305 + Ed25519 handshake with iOS
-/// (and verified through `r6x9_validate_pairing`).
+/// Uses Network.framework (`NWBrowser`) to trigger iOS Local Network permission cleanly,
+/// publishes `_remotepairing-pairable-host._tcp` on RunLoop.main with `includesPeerToPeer = true`
+/// pointing at a dual-stack IPv6+IPv4 `PairableHost` TCP listener, keeps the app alive in the
+/// background via `UIBackgroundTaskIdentifier`, and delivers the generated 6-digit SRP PIN
+/// via local notification when iOS connects.
 @MainActor
 public final class OnDevicePairing: NSObject, ObservableObject {
     @Published public private(set) var stage: R6X9PairingStage = .unpaired
     @Published public private(set) var isWiFiConnected: Bool = false
+    @Published public private(set) var localNetworkDenied: Bool = false
     @Published public private(set) var isBonjourAdvertising: Bool = false
     @Published public private(set) var advertisedPort: UInt16 = 0
     @Published public private(set) var discoveredRemotePairing: R6X9DiscoveredRemotePairingEndpoint?
     @Published public private(set) var generatedHostPIN: String = ""
-    @Published public private(set) var statusMessage: String = "Tap \"Pair This iPhone (On-Device)\" to run the real iOS RemotePairing handshake."
+    @Published public private(set) var isClientPINMode: Bool = false
+    @Published public private(set) var statusMessage: String = "Tap \"Pair This iPhone (On-Device)\" to advertise r6x9 and complete real iOS RemotePairing."
     @Published public private(set) var pairingRecordKind: String = "Not Paired"
 
-    /// Persistent path inside the shared App Group (or Application Support) where the genuine iOS pairing record lives.
     public let pairingURL: URL
 
     private let bridge: R6X9DeviceLocationBridge
     private let logger = Logger(subsystem: R6X9Constants.appBundleIdentifier, category: "OnDevicePairing")
 
-    // Wi-Fi path monitor
+    // Wi-Fi & Local Network monitors (Network.framework)
     private let wifiMonitor = NWPathMonitor(requiredInterfaceType: .wifi)
-    private let wifiQueue = DispatchQueue(label: "com.r6x9.pairing.wifi", qos: .utility)
+    private let networkQueue = DispatchQueue(label: "com.r6x9.pairing.network", qos: .userInitiated)
+    private var localNetworkBrowser: NWBrowser?
 
     // Bonjour advertisement (`_remotepairing-pairable-host._tcp`) & discovery (`_remotepairing._tcp`)
     private var publishedNetService: NetService?
     private var serviceBrowser: NetServiceBrowser?
     private var resolvingServices: [NetService] = []
+
+    // Background execution guard so iOS does not suspend the listener while user is in Settings
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
 
     // Active native Rust SRP pairing handle + state poll timer
     private var activePairHandle: UnsafeMutableRawPointer?
@@ -69,7 +77,6 @@ public final class OnDevicePairing: NSObject, ObservableObject {
         UNUserNotificationCenter.current().delegate = self
         registerNotificationCategories()
         startWiFiMonitoring()
-        startBrowsingRemotePairingServices()
         verifyPersistedPairingOnLaunch()
     }
 
@@ -86,45 +93,55 @@ public final class OnDevicePairing: NSObject, ObservableObject {
         }
     }
 
-    /// Launches the full on-device RemotePairing flow:
-    /// 1. Starts `r6x9Tunnel` (Loopback VPN) automatically if not running.
-    /// 2. Verifies Wi-Fi / local network connectivity so Bonjour can resolve locally.
-    /// 3. Starts the real Rust SRP handshake (`r6x9_pair_start`) against discovered `_remotepairing._tcp`
-    ///    or advertises `_remotepairing-pairable-host._tcp` with Apple's genuine TXT records.
-    /// 4. Dispatches an interactive `UNTextInputNotificationAction` notification + enables the in-app PIN field.
-    public func pairThisDevice(tunnelManager: R6X9TunnelManager) async {
+    /// Launches the real on-device RemotePairing flow:
+    /// 1. Requests Notification authorization and triggers iOS Local Network permission via `NWBrowser`.
+    /// 2. Acquires a `UIBackgroundTask` so pairing stays alive when switching to iOS Settings.
+    /// 3. Binds a dual-stack IPv6+IPv4 `PairableHost` socket in `r6x9RustCore` (or connects to discovered `_remotepairing._tcp`).
+    /// 4. Publishes `_remotepairing-pairable-host._tcp` on the exact non-zero bound port with Apple TXT records.
+    /// 5. Posts the real 6-digit SRP PIN notification the instant iOS connects.
+    public func pairThisDevice(
+        tunnelManager: R6X9TunnelManager,
+        backgroundAudio: R6X9BackgroundAudioKeeper
+    ) async {
         cancelActivePairing(resetStage: false)
         generatedHostPIN = ""
+        isClientPINMode = false
         dispatchedPINNotification = false
+        localNetworkDenied = false
 
-        // Step 1: Ensure r6x9Tunnel loopback VPN is connected
         stage = .startingTunnel
-        statusMessage = "Starting r6x9Tunnel loopback interface (10.7.0.1 <-> 10.7.0.3)..."
-        let tunnelUp = await tunnelManager.ensureConnected(timeoutSeconds: 5.0)
-        guard tunnelUp else {
+        statusMessage = "Requesting Local Network & Notification permissions..."
+
+        // 1. Trigger Local Network permission dialog via Network.framework NWBrowser
+        triggerLocalNetworkPermissionProbe()
+        startBrowsingRemotePairingServices()
+        await requestNotificationAuthorization()
+
+        // Allow iOS a brief window to evaluate Wi-Fi & Local Network authorization
+        try? await Task.sleep(nanoseconds: 500_000_000)
+
+        if localNetworkDenied {
             stage = .failed
-            statusMessage = tunnelManager.lastError ?? R6X9DeviceInteropError.tunnelNotRunning.localizedDescription
+            statusMessage = "Local Network permission is denied. Open iOS Settings → r6x9 → Local Network and enable it, then retry."
             return
         }
 
-        // Step 2: Verify Wi-Fi is active for local Bonjour RemotePairing
         guard isWiFiConnected else {
             stage = .failed
             statusMessage = R6X9DeviceInteropError.wifiRequired.localizedDescription
             return
         }
 
-        // Step 3: Refresh `_remotepairing._tcp` discovery briefly if not yet resolved
-        stage = .advertisingBonjour
-        statusMessage = "Scanning local Bonjour (_remotepairing._tcp) & preparing SRP handshake..."
-        startBrowsingRemotePairingServices()
-        if discoveredRemotePairing == nil {
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
-        }
+        // 2. Keep r6x9 alive in background while the user opens iOS Settings / system pairing prompt
+        beginPairingBackgroundTask()
+        backgroundAudio.start()
 
-        // Step 4: Start REAL r6x9RustCore RemotePairing handshake
-        let targetHost = discoveredRemotePairing?.hostIP
-        let targetPort = discoveredRemotePairing?.port ?? 0
+        stage = .advertisingBonjour
+        statusMessage = "Binding dual-stack RemotePairing listener & publishing Bonjour..."
+
+        // 3. Start REAL r6x9RustCore PairableHost (`_remotepairing-pairable-host._tcp`) or client mode
+        let targetHost: String? = nil
+        let targetPort: UInt16 = 0
 
         do {
             let result = try bridge.startRemotePairing(
@@ -134,34 +151,28 @@ public final class OnDevicePairing: NSObject, ObservableObject {
             )
             activePairHandle = result.handle
 
-            if targetPort > 0, let targetHost {
-                // Active RemotePairingClient mode connecting to discovered iOS _remotepairing._tcp
-                statusMessage = "Connected to iOS RemotePairing (\(targetHost):\(targetPort)). Enter the 6-digit PIN when prompted."
-            } else {
-                // Genuine `_remotepairing-pairable-host._tcp` responder mode with real Apple TXT records
-                advertisedPort = result.listenPort
-                publishPairableHostBonjour(
-                    serviceIdentifier: result.serviceIdentifier,
-                    port: result.listenPort,
-                    txtRecords: result.txtRecords
-                )
-                statusMessage = "Advertising _remotepairing-pairable-host._tcp on port \(result.listenPort). Waiting for iOS SRP handshake..."
+            guard result.listenPort > 0 else {
+                throw R6X9DeviceInteropError.pairingFailed("Failed to bind a non-zero TCP listener port.")
             }
 
-            await dispatchInteractivePINNotification(
-                title: "r6x9 On-Device Pairing",
-                body: "Pull down to enter the 6-digit iOS pairing PIN, or enter it directly inside r6x9."
+            isClientPINMode = false
+            publishPairableHostBonjour(
+                serviceIdentifier: result.serviceIdentifier,
+                port: result.listenPort,
+                txtRecords: result.txtRecords
             )
+
+            statusMessage = "Advertising \"r6x9\" on port :\(result.listenPort). Open iOS Settings → General → Pair with Mac / Developer and tap r6x9 — the 6-digit PIN will pop up automatically."
             startPollingRustPairingState()
         } catch {
+            endPairingBackgroundTask()
             stage = .failed
             statusMessage = error.localizedDescription
             logger.error("r6x9_pair_start failed: \(error.localizedDescription)")
         }
     }
 
-    /// Submits the user's 6-digit PIN from either the interactive notification or the in-app PIN input field
-    /// straight into `r6x9_pair_submit_pin` to finish the real SRP-6a handshake.
+    /// Submits a 6-digit PIN into an active `RemotePairingClient` handshake (if in client-PIN mode).
     public func submitPairingPIN(_ rawPIN: String) {
         let cleaned = rawPIN.trimmingCharacters(in: .whitespacesAndNewlines)
         guard cleaned.count == 6, cleaned.allSatisfy(\.isNumber) else {
@@ -187,6 +198,7 @@ public final class OnDevicePairing: NSObject, ObservableObject {
         pollTimer?.invalidate()
         pollTimer = nil
         stopPairableHostBonjour()
+        endPairingBackgroundTask()
 
         if let handle = activePairHandle {
             bridge.cancelPairing(handle: handle)
@@ -208,7 +220,6 @@ public final class OnDevicePairing: NSObject, ObservableObject {
         statusMessage = "Pairing record removed. Tap \"Pair This iPhone (On-Device)\" to pair again."
     }
 
-    /// Secondary fallback: validates and stores an externally supplied real iOS pairing plist via `r6x9RustCore`.
     public func importVerifiedPairingFallback(from sourceURL: URL) throws {
         let accessed = sourceURL.startAccessingSecurityScopedResource()
         defer {
@@ -226,11 +237,17 @@ public final class OnDevicePairing: NSObject, ObservableObject {
         verifyPersistedPairingOnLaunch()
     }
 
+    public func openAppSettings() {
+        if let url = URL(string: UIApplication.openSettingsURLString) {
+            UIApplication.shared.open(url)
+        }
+    }
+
     // MARK: - Live Rust Pairing State Polling
 
     private func startPollingRustPairingState() {
         pollTimer?.invalidate()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.pollRustPairingOnce()
             }
@@ -254,28 +271,40 @@ public final class OnDevicePairing: NSObject, ObservableObject {
                 stage = .advertisingBonjour
             }
         case .awaitingPIN:
-            if stage != .awaitingPIN {
+            let hostPin = bridge.copyGeneratedPIN(handle: handle)
+            if stage != .awaitingPIN || (!hostPin.isEmpty && hostPin != generatedHostPIN) {
                 stage = .awaitingPIN
-                let hostPin = bridge.copyGeneratedPIN(handle: handle)
                 if !hostPin.isEmpty {
                     generatedHostPIN = hostPin
-                    statusMessage = "Enter this 6-digit PIN on the iOS pairing prompt: \(hostPin)"
+                    statusMessage = "iOS connected! Type this 6-digit PIN into the iOS prompt: \(hostPin)"
                     if !dispatchedPINNotification {
                         dispatchedPINNotification = true
                         Task {
-                            await dispatchInteractivePINNotification(
+                            await dispatchPairingNotification(
                                 title: "r6x9 Pairing PIN: \(hostPin)",
-                                body: "Enter \(hostPin) on the iOS pairing prompt to finish pairing."
+                                body: "Enter \(hostPin) in the iOS pairing dialog to complete pairing.",
+                                interactiveInput: false
                             )
                         }
                     }
                 } else {
+                    isClientPINMode = true
                     statusMessage = "iOS requested the 6-digit PIN. Enter it in the notification or below."
+                    if !dispatchedPINNotification {
+                        dispatchedPINNotification = true
+                        Task {
+                            await dispatchPairingNotification(
+                                title: "Enter iOS Pairing PIN",
+                                body: "Pull down this notification to enter the 6-digit code shown by iOS.",
+                                interactiveInput: true
+                            )
+                        }
+                    }
                 }
             }
         case .completingHandshake:
             stage = .completingHandshake
-            statusMessage = "Verifying SRP keys and writing genuine iOS pairing record..."
+            statusMessage = "Completing cryptographic SRP-6a / Ed25519 handshake with iOS..."
         case .verified:
             finishPairingSuccess()
         case .failed:
@@ -283,6 +312,7 @@ public final class OnDevicePairing: NSObject, ObservableObject {
             pollTimer?.invalidate()
             pollTimer = nil
             stopPairableHostBonjour()
+            endPairingBackgroundTask()
             bridge.cancelPairing(handle: handle)
             activePairHandle = nil
             stage = .failed
@@ -294,6 +324,7 @@ public final class OnDevicePairing: NSObject, ObservableObject {
         pollTimer?.invalidate()
         pollTimer = nil
         stopPairableHostBonjour()
+        endPairingBackgroundTask()
 
         if let handle = activePairHandle {
             bridge.cancelPairing(handle: handle)
@@ -304,7 +335,14 @@ public final class OnDevicePairing: NSObject, ObservableObject {
             try bridge.validatePairingFile(at: pairingURL)
             stage = .verified
             pairingRecordKind = detectPairingRecordKind(at: pairingURL)
-            statusMessage = "Verified genuine iOS pairing record saved. Ready for RSD/DVT simulation."
+            statusMessage = "Verified genuine iOS pairing record saved. Tap Start Simulation on the map."
+            Task {
+                await dispatchPairingNotification(
+                    title: "r6x9 Paired Successfully",
+                    body: "Return to r6x9 and tap Start Simulation.",
+                    interactiveInput: false
+                )
+            }
             logger.info("On-device RemotePairing verified and persisted at \(self.pairingURL.path, privacy: .public)")
         } catch {
             stage = .failed
@@ -325,7 +363,6 @@ public final class OnDevicePairing: NSObject, ObservableObject {
             pairingRecordKind = detectPairingRecordKind(at: pairingURL)
             statusMessage = "Verified iOS pairing record loaded (\(pairingRecordKind)). Ready to simulate."
         } catch {
-            // Never accept stale/corrupt/unverified records
             stage = .unpaired
             pairingRecordKind = "Not Paired"
             statusMessage = "Tap \"Pair This iPhone (On-Device)\" to establish a verified iOS pairing."
@@ -346,7 +383,25 @@ public final class OnDevicePairing: NSObject, ObservableObject {
         return "Verified Record"
     }
 
-    // MARK: - Wi-Fi Monitor & Bonjour Services
+    // MARK: - Background Task Guard
+
+    private func beginPairingBackgroundTask() {
+        endPairingBackgroundTask()
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "r6x9.onDevicePairing") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.endPairingBackgroundTask()
+            }
+        }
+    }
+
+    private func endPairingBackgroundTask() {
+        if backgroundTaskID != .invalid {
+            UIApplication.shared.endBackgroundTask(backgroundTaskID)
+            backgroundTaskID = .invalid
+        }
+    }
+
+    // MARK: - Wi-Fi, Local Network Permission Trigger & Bonjour Services
 
     private func startWiFiMonitoring() {
         wifiMonitor.pathUpdateHandler = { [weak self] path in
@@ -355,7 +410,37 @@ public final class OnDevicePairing: NSObject, ObservableObject {
                 self?.isWiFiConnected = satisfied
             }
         }
-        wifiMonitor.start(queue: wifiQueue)
+        wifiMonitor.start(queue: networkQueue)
+    }
+
+    /// Starts an `NWBrowser` via Network.framework for `_remotepairing-pairable-host._tcp`
+    /// which reliably triggers iOS's Local Network privacy dialog and registers `Settings -> r6x9 -> Local Network`.
+    private func triggerLocalNetworkPermissionProbe() {
+        localNetworkBrowser?.cancel()
+        let params = NWParameters.tcp
+        params.includePeerToPeer = true
+        let descriptor = NWBrowser.Descriptor.bonjour(
+            type: R6X9Constants.remotePairingHostBonjourType,
+            domain: "local."
+        )
+        let browser = NWBrowser(for: descriptor, using: params)
+        browser.stateUpdateHandler = { [weak self] state in
+            if case .waiting(let error) = state {
+                // kDNSServiceErr_PolicyDenied == -65570 (Local Network permission denied)
+                if case .dns(let dnsErr) = error, dnsErr == -65570 {
+                    Task { @MainActor [weak self] in
+                        self?.localNetworkDenied = true
+                    }
+                }
+            } else if case .ready = state {
+                Task { @MainActor [weak self] in
+                    self?.localNetworkDenied = false
+                }
+            }
+        }
+        browser.browseResultsChangedHandler = { _, _ in }
+        localNetworkBrowser = browser
+        browser.start(queue: networkQueue)
     }
 
     private func publishPairableHostBonjour(
@@ -364,26 +449,35 @@ public final class OnDevicePairing: NSObject, ObservableObject {
         txtRecords: [String: String]
     ) {
         stopPairableHostBonjour()
+
         let service = NetService(
             domain: "local.",
             type: "\(R6X9Constants.remotePairingHostBonjourType).",
             name: serviceIdentifier,
             port: Int32(port)
         )
+        service.includesPeerToPeer = true
         var txtDataDict: [String: Data] = [:]
         for (k, v) in txtRecords {
             txtDataDict[k] = Data(v.utf8)
         }
         service.setTXTRecord(NetService.data(fromTXTRecord: txtDataDict))
         service.delegate = self
+        service.schedule(in: .main, forMode: .common)
         service.publish()
+
         publishedNetService = service
+        advertisedPort = port
         isBonjourAdvertising = true
+        logger.info("Published Bonjour \(R6X9Constants.remotePairingHostBonjourType, privacy: .public) id=\(serviceIdentifier, privacy: .public) port=\(port)")
     }
 
     private func stopPairableHostBonjour() {
-        publishedNetService?.stop()
-        publishedNetService = nil
+        if let service = publishedNetService {
+            service.stop()
+            service.remove(from: .main, forMode: .common)
+            publishedNetService = nil
+        }
         isBonjourAdvertising = false
         advertisedPort = 0
     }
@@ -392,12 +486,14 @@ public final class OnDevicePairing: NSObject, ObservableObject {
         serviceBrowser?.stop()
         resolvingServices.removeAll()
         let browser = NetServiceBrowser()
+        browser.includesPeerToPeer = true
         browser.delegate = self
+        browser.schedule(in: .main, forMode: .common)
         browser.searchForServices(ofType: "\(R6X9Constants.remotePairingClientBonjourType).", inDomain: "local.")
         serviceBrowser = browser
     }
 
-    // MARK: - Interactive Local UserNotification
+    // MARK: - Local Notifications
 
     private func registerNotificationCategories() {
         let codeInputAction = UNTextInputNotificationAction(
@@ -416,7 +512,11 @@ public final class OnDevicePairing: NSObject, ObservableObject {
         UNUserNotificationCenter.current().setNotificationCategories([category])
     }
 
-    private func dispatchInteractivePINNotification(title: String, body: String) async {
+    private func requestNotificationAuthorization() async {
+        _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])
+    }
+
+    private func dispatchPairingNotification(title: String, body: String, interactiveInput: Bool) async {
         let center = UNUserNotificationCenter.current()
         do {
             let granted = try await center.requestAuthorization(options: [.alert, .sound, .badge])
@@ -426,9 +526,12 @@ public final class OnDevicePairing: NSObject, ObservableObject {
             content.title = title
             content.body = body
             content.sound = .default
-            content.categoryIdentifier = R6X9Constants.pairingNotificationCategory
+            content.interruptionLevel = .timeSensitive
+            if interactiveInput {
+                content.categoryIdentifier = R6X9Constants.pairingNotificationCategory
+            }
 
-            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 0.6, repeats: false)
+            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 0.25, repeats: false)
             let request = UNNotificationRequest(
                 identifier: "r6x9.pairing.\(UUID().uuidString)",
                 content: content,
@@ -469,6 +572,7 @@ extension OnDevicePairing: NetServiceDelegate, NetServiceBrowserDelegate {
         Task { @MainActor [weak self] in
             guard let self else { return }
             service.delegate = self
+            service.schedule(in: .main, forMode: .common)
             self.resolvingServices.append(service)
             service.resolve(withTimeout: 5.0)
         }
@@ -479,7 +583,6 @@ extension OnDevicePairing: NetServiceDelegate, NetServiceBrowserDelegate {
         let addresses = sender.addresses ?? []
         Task { @MainActor [weak self] in
             guard let self, port > 0 else { return }
-            // Prefer IPv4 address if present, otherwise IPv6
             var ipv4Match: String?
             var fallbackMatch: String?
             for addrData in addresses {
@@ -499,16 +602,28 @@ extension OnDevicePairing: NetServiceDelegate, NetServiceBrowserDelegate {
     }
 
     public nonisolated func netServiceDidPublish(_ sender: NetService) {
+        let publishedPort = UInt16(max(0, sender.port))
         Task { @MainActor [weak self] in
-            self?.isBonjourAdvertising = true
+            guard let self else { return }
+            self.isBonjourAdvertising = true
+            if publishedPort > 0 {
+                self.advertisedPort = publishedPort
+            }
         }
     }
 
     public nonisolated func netService(_ sender: NetService, didNotPublish errorDict: [String: NSNumber]) {
+        let code = errorDict[NetService.errorCode]?.intValue ?? 0
         Task { @MainActor [weak self] in
-            self?.isBonjourAdvertising = false
-            self?.stage = .failed
-            self?.statusMessage = "Failed to advertise Bonjour service (_remotepairing-pairable-host._tcp). Check Local Network permission."
+            guard let self else { return }
+            self.isBonjourAdvertising = false
+            self.stage = .failed
+            if code == -72008 || code == -65570 {
+                self.localNetworkDenied = true
+                self.statusMessage = "Local Network permission denied (code \(code)). Open Settings → r6x9 → Local Network and enable it."
+            } else {
+                self.statusMessage = "Bonjour publish failed (code \(code)). Check Wi-Fi and Local Network permission in Settings."
+            }
         }
     }
 }

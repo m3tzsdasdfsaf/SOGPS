@@ -144,6 +144,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         let dns = NEDNSSettings(servers: [R6X9Constants.tunnelVirtualDNSIP])
         dns.matchDomains = [""]
+        dns.matchDomainsNoSearch = true
         settings.dnsSettings = dns
 
         return settings

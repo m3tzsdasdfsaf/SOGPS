@@ -72,19 +72,32 @@ public struct R6X9EngineDetailsSheet: View {
             pairingPipelineBar(current: pairing.stage)
 
             infoRow("Native Core", engine.backendLabel)
-            infoRow("Wi-Fi Local Network", pairing.isWiFiConnected ? "Connected" : "Off (Wi-Fi Required)")
+            infoRow("Wi-Fi Local Network", pairing.localNetworkDenied ? "Permission Denied" : (pairing.isWiFiConnected ? "Connected" : "Off (Wi-Fi Required)"))
             infoRow("r6x9Tunnel Loopback", appState.tunnelManager.connectionState.rawValue)
             infoRow("Pairing Record", pairing.pairingRecordKind)
-            if let endpoint = pairing.discoveredRemotePairing {
-                infoRow("Bonjour Endpoint", "\(endpoint.hostIP):\(endpoint.port)")
-            } else if pairing.isBonjourAdvertising {
+            if pairing.isBonjourAdvertising && pairing.advertisedPort > 0 {
                 infoRow("Bonjour Host Port", ":\(pairing.advertisedPort)")
+            } else if let endpoint = pairing.discoveredRemotePairing {
+                infoRow("Bonjour Endpoint", "\(endpoint.hostIP):\(endpoint.port)")
             }
             infoRow("RSD Coordinate Pushes", "\(engine.pushCount)")
 
             Text(pairing.statusMessage)
                 .font(.caption)
                 .foregroundStyle(pairing.stage == .failed ? R6X9Theme.statusDanger : .white.opacity(0.8))
+
+            if pairing.localNetworkDenied {
+                Button {
+                    pairing.openAppSettings()
+                } label: {
+                    Label("Open iOS Settings → Local Network", systemImage: "gearshape.fill")
+                        .font(.caption.bold())
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(R6X9Theme.statusWarning.opacity(0.9), in: RoundedRectangle(cornerRadius: 10))
+                }
+            }
 
             // Primary CTA: Pair This iPhone (On-Device)
             HStack(spacing: 8) {
@@ -157,8 +170,8 @@ public struct R6X9EngineDetailsSheet: View {
                 .background(R6X9Theme.accent.opacity(0.25), in: RoundedRectangle(cornerRadius: 12))
             }
 
-            // In-app 6-digit PIN entry (always available even if notifications are denied)
-            if pairing.stage == .awaitingPIN || pairing.stage == .advertisingBonjour || pairing.stage == .completingHandshake {
+            // In-app 6-digit PIN entry (shown when acting in RemotePairingClient mode)
+            if pairing.isClientPINMode && (pairing.stage == .awaitingPIN || pairing.stage == .completingHandshake) {
                 HStack(spacing: 8) {
                     TextField("Enter 6-digit iOS PIN", text: $pinInput)
                         .keyboardType(.numberPad)
