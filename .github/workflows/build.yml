@@ -1,0 +1,82 @@
+name: Build Unsigned K7Location IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    name: Build Unsigned iOS IPA
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          xcodebuild -version
+          xcode-select -p
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate K7Location.xcodeproj
+        run: |
+          xcodegen generate --spec project.yml
+
+      - name: Build K7Location (Release, Unsigned)
+        run: |
+          xcodebuild \
+            -project K7Location.xcodeproj \
+            -scheme K7Location \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            clean build
+
+      - name: Package Unsigned K7Location.ipa
+        run: |
+          set -euo pipefail
+          APP_PATH="build/Build/Products/Release-iphoneos/K7Location.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: Built app bundle not found at $APP_PATH"
+            exit 1
+          fi
+
+          # Ensure K7Tunnel.appex is embedded in PlugIns/
+          TUNNEL_PATH="build/Build/Products/Release-iphoneos/K7Tunnel.appex"
+          if [ ! -d "$APP_PATH/PlugIns/K7Tunnel.appex" ] && [ -d "$TUNNEL_PATH" ]; then
+            mkdir -p "$APP_PATH/PlugIns"
+            cp -R "$TUNNEL_PATH" "$APP_PATH/PlugIns/K7Tunnel.appex"
+          fi
+
+          if [ ! -d "$APP_PATH/PlugIns/K7Tunnel.appex" ]; then
+            echo "ERROR: K7Tunnel.appex is missing from $APP_PATH/PlugIns"
+            exit 1
+          fi
+
+          rm -rf Payload K7Location.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/K7Location.app
+          zip -r -y K7Location.ipa Payload
+          ls -lh K7Location.ipa
+          unzip -l K7Location.ipa | grep -E "K7Location\.app/(K7Location|PlugIns/K7Tunnel\.appex/K7Tunnel)$"
+
+      - name: Upload K7Location.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: K7Location-unsigned-ipa
+          path: K7Location.ipa
+          retention-days: 30

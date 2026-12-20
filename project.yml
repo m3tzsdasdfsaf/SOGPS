@@ -1,58 +1,95 @@
-name: SOGPS
-
+name: K7Location
 options:
-  bundleIdPrefix: com.mjro7
+  bundleIdPrefix: com.k7location
   deploymentTarget:
     iOS: "17.0"
+  xcodeVersion: "15.4"
+  createIntermediateGroups: true
+  defaultConfig: Release
 
 settings:
   base:
-    SWIFT_VERSION: "5.0"
+    SWIFT_VERSION: "5.9"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
     MARKETING_VERSION: "1.0.0"
     CURRENT_PROJECT_VERSION: "1"
-    TARGETED_DEVICE_FAMILY: "1,2"
     ENABLE_USER_SCRIPT_SANDBOXING: NO
+    CLANG_ENABLE_MODULES: YES
+    SWIFT_EMIT_LOC_STRINGS: NO
 
 targets:
-  SOGPS:
+  K7Location:
     type: application
     platform: iOS
     deploymentTarget: "17.0"
     sources:
-      - path: Sources
-      - path: Assets.xcassets
+      - path: K7Location
+        excludes:
+          - "Info.plist"
+          - "K7Location.entitlements"
+      - path: Shared
     dependencies:
-      - target: SOGPSTunnel
+      - target: K7Tunnel
         embed: true
+      - sdk: MapKit.framework
+      - sdk: CoreLocation.framework
+      - sdk: Network.framework
+      - sdk: NetworkExtension.framework
+      - sdk: AVFAudio.framework
+      - sdk: CryptoKit.framework
+      - sdk: Security.framework
+      - sdk: UserNotifications.framework
+      - sdk: Combine.framework
     settings:
       base:
-        PRODUCT_NAME: SOGPS
-        PRODUCT_BUNDLE_IDENTIFIER: com.mjro7.sogps
-        INFOPLIST_FILE: Info.plist
+        PRODUCT_NAME: K7Location
+        PRODUCT_BUNDLE_IDENTIFIER: com.k7location.app
+        INFOPLIST_FILE: K7Location/Info.plist
+        CODE_SIGN_ENTITLEMENTS: K7Location/K7Location.entitlements
         GENERATE_INFOPLIST_FILE: NO
-        CODE_SIGN_ENTITLEMENTS: SOGPS.entitlements
-        CODE_SIGN_STYLE: Manual
-        DEVELOPMENT_TEAM: ""
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-    scheme:
-      testTargets: []
-      gatherCoverageData: false
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited)"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
 
-  SOGPSTunnel:
+  K7Tunnel:
     type: app-extension
     platform: iOS
     deploymentTarget: "17.0"
     sources:
-      - path: TunnelExtension/Sources
+      - path: K7Tunnel
+        excludes:
+          - "Info.plist"
+          - "K7Tunnel.entitlements"
+      - path: Shared
+    dependencies:
+      - sdk: NetworkExtension.framework
+      - sdk: Network.framework
+      - sdk: CoreLocation.framework
     settings:
       base:
-        PRODUCT_NAME: SOGPSTunnel
-        PRODUCT_BUNDLE_IDENTIFIER: com.mjro7.sogps.tunnel
-        INFOPLIST_FILE: TunnelExtension/Info.plist
+        PRODUCT_NAME: K7Tunnel
+        PRODUCT_BUNDLE_IDENTIFIER: com.k7location.app.tunnel
+        INFOPLIST_FILE: K7Tunnel/Info.plist
+        CODE_SIGN_ENTITLEMENTS: K7Tunnel/K7Tunnel.entitlements
         GENERATE_INFOPLIST_FILE: NO
-        CODE_SIGN_ENTITLEMENTS: TunnelExtension/SOGPSTunnel.entitlements
-        CODE_SIGN_STYLE: Manual
-        DEVELOPMENT_TEAM: ""
-        SKIP_INSTALL: YES
         APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "@executable_path/../../Frameworks"
+
+schemes:
+  K7Location:
+    build:
+      targets:
+        K7Location: all
+        K7Tunnel: all
+    run:
+      config: Debug
+    archive:
+      config: Release
