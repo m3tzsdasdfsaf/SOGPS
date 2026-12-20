@@ -72,8 +72,10 @@ public struct R6X9EngineDetailsSheet: View {
             pairingPipelineBar(current: pairing.stage)
 
             infoRow("Native Core", engine.backendLabel)
-            infoRow("Wi-Fi Local Network", pairing.localNetworkDenied ? "Permission Denied" : (pairing.isWiFiConnected ? "Connected" : "Off (Wi-Fi Required)"))
-            infoRow("r6x9Tunnel Loopback", appState.tunnelManager.connectionState.rawValue)
+            infoRow("Wi-Fi Local Network", pairing.localNetworkDenied ? "Permission Denied" : (pairing.isWiFiConnected ? "Connected (\(pairing.localWiFiIP))" : "Off (Wi-Fi Required)"))
+            infoRow("r6x9Tunnel Loopback", appState.tunnelManager.statusDisplayText)
+            infoRow("Tunnel NEVPNStatus", appState.tunnelManager.rawNEVPNStatusLabel)
+            infoRow("Tunnel Extension ID", appState.tunnelManager.resolvedExtensionBundleID)
             infoRow("Pairing Record", pairing.pairingRecordKind)
             if pairing.isPairingInProgress || pairing.advertisedPort > 0 {
                 infoRow("Bonjour Status", pairing.bonjourPublishStatus)
@@ -85,6 +87,59 @@ public struct R6X9EngineDetailsSheet: View {
                 infoRow("Bonjour Endpoint", "\(endpoint.hostIP):\(endpoint.port)")
             }
             infoRow("RSD Coordinate Pushes", "\(engine.pushCount)")
+
+            if appState.tunnelManager.hasExternalVPNActive {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(R6X9Theme.statusWarning)
+                    Text("iOS VPN icon is active from another VPN (\(appState.tunnelManager.detectedTunnelInterfaceSummary)). Turn off other VPNs or enable r6x9Tunnel to use 10.7.0.1 loopback.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(R6X9Theme.statusWarning)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(R6X9Theme.statusWarning.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            if !pairing.advertisedTXTRecords.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("PUBLISHED BONJOUR TXT RECORDS (\(pairing.advertisedTXTKeyCount))")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(R6X9Theme.accentBright)
+                    ForEach(pairing.advertisedTXTRecords) { item in
+                        Text("\(item.key)=\(item.value)")
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.black.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            if !pairing.pairingLogs.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("LIVE PAIRING & TUNNEL LOG")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(R6X9Theme.accentBright)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(Array(pairing.pairingLogs.suffix(18).enumerated()), id: \.offset) { _, line in
+                                Text(line)
+                                    .font(.system(size: 9, design: .monospaced))
+                                    .foregroundStyle(.green.opacity(0.9))
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 110)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+            }
 
             Text(pairing.statusMessage)
                 .font(.caption)

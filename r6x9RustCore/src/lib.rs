@@ -87,14 +87,21 @@ struct R6X9PairHandle {
     state: Arc<AtomicI32>,
     error_message: Arc<Mutex<String>>,
     generated_pin: Arc<Mutex<String>>,
+    logs: Arc<Mutex<Vec<String>>>,
     pin_tx: Mutex<Option<oneshot::Sender<String>>>,
     cancel_tx: Mutex<Option<oneshot::Sender<()>>>,
 }
 
-fn bind_dual_stack_tcp_listener() -> Result<std::net::TcpListener, String> {
-    // Prefer dual-stack IPv6 ([::]:0 with IPV6_V6ONLY = false) because iOS remoted
-    // connects to `_remotepairing-pairable-host._tcp` over IPv6 link-local / loopback first,
-    // while still accepting IPv4 connections on the exact same port.
+fn append_pair_log(logs: &Arc<Mutex<Vec<String>>>, line: impl Into<String>) {
+    if let Ok(mut guard) = logs.lock() {
+        if guard.len() >= 48 {
+            guard.remove(0);
+        }
+        guard.push(line.into());
+    }
+}
+
+fn try_bind_dual_stack_on_port(port: u16) -> Option<std::net::TcpListener> {
     if let Ok(sock) = socket2::Socket::new(
         socket2::Domain::IPV6,
         socket2::Type::STREAM,
@@ -102,13 +109,32 @@ fn bind_dual_stack_tcp_listener() -> Result<std::net::TcpListener, String> {
     ) {
         let _ = sock.set_only_v6(false);
         let _ = sock.set_reuse_address(true);
-        let addr: SocketAddr = (Ipv6Addr::UNSPECIFIED, 0).into();
+        let addr: SocketAddr = (Ipv6Addr::UNSPECIFIED, port).into();
         let sock_addr = socket2::SockAddr::from(addr);
         if sock.bind(&sock_addr).is_ok()
             && sock.listen(16).is_ok()
             && sock.set_nonblocking(true).is_ok()
         {
-            return Ok(sock.into());
+            return Some(sock.into());
+        }
+    }
+    None
+}
+
+fn bind_dual_stack_tcp_listener() -> Result<std::net::TcpListener, String> {
+    // Prefer deterministic port 51858 on dual-stack [::] (IPV6_V6ONLY = false) so the
+    // advertised Bonjour port stays stable across retries while accepting both IPv6 and IPv4
+    // (LAN Wi-Fi + 10.7.0.1 loopback). Fall back to ephemeral port 0 if 51858 is busy.
+    if let Some(listener) = try_bind_dual_stack_on_port(51858) {
+        return Ok(listener);
+    }
+    if let Some(listener) = try_bind_dual_stack_on_port(0) {
+        return Ok(listener);
+    }
+
+    if let Ok(listener) = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 51858)) {
+        if listener.set_nonblocking(true).is_ok() {
+            return Ok(listener);
         }
     }
 
@@ -160,6 +186,7 @@ pub extern "C" fn r6x9_pair_start(
     let state = Arc::new(AtomicI32::new(PAIR_STATE_ADVERTISING));
     let error_message = Arc::new(Mutex::new(String::new()));
     let generated_pin = Arc::new(Mutex::new(String::new()));
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
     let (pin_tx, pin_rx) = oneshot::channel::<String>();
     let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
 
@@ -210,19 +237,20 @@ pub extern "C" fn r6x9_pair_start(
                 return -2;
             }
         };
-        let bound_port = match std_listener.local_addr() {
-            Ok(addr) => addr.port(),
+        let local_addr = match std_listener.local_addr() {
+            Ok(addr) => addr,
             Err(e) => {
                 set_last_error(format!("Failed to query listener port: {e}"));
                 return -2;
             }
         };
+        let bound_port = local_addr.port();
 
-        // Generate a fresh per-session host display name (e.g. "r6x9-A1B2") so iOS
-        // Settings -> Developer Mode -> Other Devices never hides a stale cached entry.
-        let mut pairing_file = RpPairingFile::generate("r6x9");
-        let service_id = pairing_file.identifier.clone();
-        let short_tag: String = service_id
+        // Generate a fresh per-session host display name (e.g. "r6x9-A1B2") and keep it
+        // 100% consistent across both RpPairingFile and PairableHostInfo.
+        let seed_pf = RpPairingFile::generate("r6x9");
+        let short_tag: String = seed_pf
+            .identifier
             .chars()
             .filter(|c| c.is_ascii_hexdigit())
             .take(4)
@@ -233,14 +261,25 @@ pub extern "C" fn r6x9_pair_start(
         } else {
             format!("r6x9-{short_tag}")
         };
+        let mut pairing_file = RpPairingFile::generate(&host_name);
+        let service_id = pairing_file.identifier.clone();
         let host_info = PairableHostInfo::generate(&host_name, "Mac17,7");
         pairing_file.alt_irk = Some(host_info.alt_irk.to_vec());
-        let txt_lines = host_info
-            .mdns_txt_records(&service_id)
-            .into_iter()
+        let txt_pairs = host_info.mdns_txt_records(&service_id);
+        let txt_lines = txt_pairs
+            .iter()
             .map(|(k, v)| format!("{k}={v}"))
             .collect::<Vec<_>>()
             .join("\n");
+
+        append_pair_log(&logs, format!("[Rust] Listener bound on {local_addr}"));
+        append_pair_log(
+            &logs,
+            format!(
+                "[Rust] Host={host_name} id={service_id} txt_count={}",
+                txt_pairs.len()
+            ),
+        );
 
         if !out_listen_port.is_null() {
             unsafe { *out_listen_port = bound_port };
@@ -251,12 +290,14 @@ pub extern "C" fn r6x9_pair_start(
         let st = Arc::clone(&state);
         let err_slot = Arc::clone(&error_message);
         let pin_slot = Arc::clone(&generated_pin);
+        let log_slot = Arc::clone(&logs);
 
         std::thread::spawn(move || {
             let local_rt = match Builder::new_current_thread().enable_all().build() {
                 Ok(r) => r,
                 Err(e) => {
                     let msg = format!("Failed to start pairable-host runtime: {e}");
+                    append_pair_log(&log_slot, format!("[Rust] Runtime error: {msg}"));
                     if let Ok(mut g) = err_slot.lock() {
                         *g = msg.clone();
                     }
@@ -275,6 +316,7 @@ pub extern "C" fn r6x9_pair_start(
                 st,
                 err_slot,
                 pin_slot,
+                log_slot,
             ));
         });
     }
@@ -283,6 +325,7 @@ pub extern "C" fn r6x9_pair_start(
         state,
         error_message,
         generated_pin,
+        logs,
         pin_tx: Mutex::new(Some(pin_tx)),
         cancel_tx: Mutex::new(Some(cancel_tx)),
     });
@@ -404,8 +447,10 @@ async fn run_pairable_host_actor(
     state: Arc<AtomicI32>,
     error_slot: Arc<Mutex<String>>,
     generated_pin_slot: Arc<Mutex<String>>,
+    log_slot: Arc<Mutex<Vec<String>>>,
 ) {
     let fail = |msg: String| {
+        append_pair_log(&log_slot, format!("[Rust] ERROR: {msg}"));
         if let Ok(mut g) = error_slot.lock() {
             *g = msg.clone();
         }
@@ -421,6 +466,8 @@ async fn run_pairable_host_actor(
         }
     };
 
+    append_pair_log(&log_slot, "[Rust] Waiting for incoming TCP from iOS remotepairingd...");
+
     let accept_res = tokio::select! {
         _ = cancel_rx => {
             fail("Pairing cancelled.".to_string());
@@ -429,7 +476,7 @@ async fn run_pairable_host_actor(
         res = tokio::time::timeout(Duration::from_secs(180), listener.accept()) => res,
     };
 
-    let (stream, _peer_addr) = match accept_res {
+    let (stream, peer_addr) = match accept_res {
         Ok(Ok(pair)) => pair,
         Ok(Err(e)) => {
             fail(format!("Bonjour listener accept failed: {e}"));
@@ -437,12 +484,14 @@ async fn run_pairable_host_actor(
         }
         Err(_) => {
             fail(
-                "Timed out waiting for iOS to connect to _remotepairing-pairable-host._tcp. Ensure Wi-Fi is connected, Local Network permission is allowed, and r6x9Tunnel is ON."
+                "Timed out waiting for iOS to connect to _remotepairing-pairable-host._tcp. Ensure Wi-Fi is connected, Local Network permission is allowed, and no external VPN is blocking local LAN."
                     .to_string(),
             );
             return;
         }
     };
+
+    append_pair_log(&log_slot, format!("[Rust] Accepted TCP connection from {peer_addr}"));
 
     let socket = RpPairingSocket::new_device(stream);
     let alt_irk_bytes = host_info.alt_irk.to_vec();
@@ -450,13 +499,16 @@ async fn run_pairable_host_actor(
 
     let st_cb = Arc::clone(&state);
     let pin_cb = Arc::clone(&generated_pin_slot);
+    let log_cb = Arc::clone(&log_slot);
 
     let accept_result = tokio::time::timeout(
         Duration::from_secs(120),
         host.accept(&mut pairing_file, move |pin| {
             let st = Arc::clone(&st_cb);
             let pslot = Arc::clone(&pin_cb);
+            let lslot = Arc::clone(&log_cb);
             async move {
+                append_pair_log(&lslot, format!("[Rust] SRP PIN generated: {pin}"));
                 if let Ok(mut g) = pslot.lock() {
                     *g = pin;
                 }
@@ -468,6 +520,7 @@ async fn run_pairable_host_actor(
 
     match accept_result {
         Ok(Ok(_peer_device)) => {
+            append_pair_log(&log_slot, "[Rust] SRP handshake succeeded! Saving RpPairingFile...");
             state.store(PAIR_STATE_COMPLETING_HANDSHAKE, Ordering::SeqCst);
             if pairing_file.alt_irk.is_none() {
                 pairing_file.alt_irk = Some(alt_irk_bytes);
@@ -476,6 +529,7 @@ async fn run_pairable_host_actor(
                 fail(format!("Failed to persist verified RpPairingFile: {e}"));
                 return;
             }
+            append_pair_log(&log_slot, "[Rust] Verified RpPairingFile persisted cleanly.");
             state.store(PAIR_STATE_VERIFIED, Ordering::SeqCst);
         }
         Ok(Err(e)) => {
@@ -562,6 +616,24 @@ pub extern "C" fn r6x9_pair_copy_generated_pin(
         .map(|g| g.clone())
         .unwrap_or_default();
     write_c_buf(&pin, buffer, buffer_len)
+}
+
+#[no_mangle]
+pub extern "C" fn r6x9_pair_copy_logs(
+    pair_handle: *mut c_void,
+    buffer: *mut c_char,
+    buffer_len: usize,
+) -> usize {
+    if pair_handle.is_null() {
+        return 0;
+    }
+    let handle = unsafe { &*(pair_handle as *const R6X9PairHandle) };
+    let joined = handle
+        .logs
+        .lock()
+        .map(|g| g.join("\n"))
+        .unwrap_or_default();
+    write_c_buf(&joined, buffer, buffer_len)
 }
 
 #[no_mangle]

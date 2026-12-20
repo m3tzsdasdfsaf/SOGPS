@@ -60,6 +60,12 @@ int32_t r6x9_pair_poll_state(void *pair_handle);
 size_t r6x9_pair_copy_generated_pin(void *pair_handle, char *buffer, size_t buffer_len);
 
 /*
+ * Copies newline-separated live Rust pairing/socket diagnostic log lines into `buffer`.
+ * Returns byte count copied.
+ */
+size_t r6x9_pair_copy_logs(void *pair_handle, char *buffer, size_t buffer_len);
+
+/*
  * Cancels any in-flight pairing handshake and frees `pair_handle`.
  */
 void r6x9_pair_cancel(void *pair_handle);

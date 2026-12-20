@@ -32,6 +32,13 @@ private func r6x9_pair_copy_generated_pin(
     _ bufferLen: UInt
 ) -> UInt
 
+@_silgen_name("r6x9_pair_copy_logs")
+private func r6x9_pair_copy_logs(
+    _ pairHandle: UnsafeMutableRawPointer?,
+    _ buffer: UnsafeMutablePointer<CChar>,
+    _ bufferLen: UInt
+) -> UInt
+
 @_silgen_name("r6x9_pair_cancel")
 private func r6x9_pair_cancel(_ pairHandle: UnsafeMutableRawPointer?)
 
@@ -187,6 +194,7 @@ public protocol R6X9DeviceLocationBridge: Sendable {
     func submitPairingPIN(handle: UnsafeMutableRawPointer?, pin: String) throws
     func pollPairingState(handle: UnsafeMutableRawPointer?) -> R6X9RustPairState
     func copyGeneratedPIN(handle: UnsafeMutableRawPointer?) -> String
+    func copyPairingLogs(handle: UnsafeMutableRawPointer?) -> [String]
     func cancelPairing(handle: UnsafeMutableRawPointer?)
     func lastErrorMessage() -> String
 
@@ -332,6 +340,22 @@ public final class R6X9NativeIDeviceBridge: R6X9DeviceLocationBridge, @unchecked
         return len > 0 ? String(cString: buffer) : ""
         #else
         return ""
+        #endif
+    }
+
+    public func copyPairingLogs(handle: UnsafeMutableRawPointer?) -> [String] {
+        #if R6X9_HAS_RUST_CORE
+        var buffer = [CChar](repeating: 0, count: 4096)
+        let len = buffer.withUnsafeMutableBufferPointer { ptr -> UInt in
+            guard let base = ptr.baseAddress else { return 0 }
+            return r6x9_pair_copy_logs(handle, base, UInt(ptr.count))
+        }
+        guard len > 0 else { return [] }
+        return String(cString: buffer)
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map(String.init)
+        #else
+        return []
         #endif
     }
 

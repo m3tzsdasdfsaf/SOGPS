@@ -21,6 +21,12 @@ public struct R6X9DiscoveredRemotePairingEndpoint: Sendable {
     public let port: UInt16
 }
 
+public struct R6X9BonjourTXTRecord: Identifiable, Sendable, Equatable {
+    public var id: String { key }
+    public let key: String
+    public let value: String
+}
+
 /// Real on-device iOS RemotePairing orchestrator backed by `r6x9RustCore` (idevice 0.1.68).
 ///
 /// Uses Network.framework (`NWBrowser`) to trigger iOS Local Network permission cleanly,
@@ -36,8 +42,12 @@ public final class OnDevicePairing: NSObject, ObservableObject {
     @Published public private(set) var isBonjourAdvertising: Bool = false
     @Published public private(set) var bonjourPublishStatus: String = "Idle"
     @Published public private(set) var advertisedHostName: String = "r6x9"
+    @Published public private(set) var advertisedServiceID: String = ""
     @Published public private(set) var advertisedPort: UInt16 = 0
     @Published public private(set) var advertisedTXTKeyCount: Int = 0
+    @Published public private(set) var advertisedTXTRecords: [R6X9BonjourTXTRecord] = []
+    @Published public private(set) var localWiFiIP: String = "Unknown"
+    @Published public private(set) var pairingLogs: [String] = []
     @Published public private(set) var discoveredRemotePairing: R6X9DiscoveredRemotePairingEndpoint?
     @Published public private(set) var generatedHostPIN: String = ""
     @Published public private(set) var isClientPINMode: Bool = false
@@ -47,7 +57,7 @@ public final class OnDevicePairing: NSObject, ObservableObject {
     public let pairingURL: URL
 
     private let bridge: R6X9DeviceLocationBridge
-    private let logger = Logger(subsystem: R6X9Constants.appBundleIdentifier, category: "OnDevicePairing")
+    private let logger = Logger(subsystem: R6X9Constants.resolvedAppBundleIdentifier, category: "OnDevicePairing")
 
     // Wi-Fi & Local Network monitors (Network.framework)
     private let wifiMonitor = NWPathMonitor(requiredInterfaceType: .wifi)
@@ -63,8 +73,7 @@ public final class OnDevicePairing: NSObject, ObservableObject {
 
     // Background execution guard so iOS does not suspend the listener while user is in Settings
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
-    private weak var pausedTunnelManager: R6X9TunnelManager?
-    private var shouldResumeTunnelAfterPairing: Bool = false
+    private var lastRustLogCount: Int = 0
 
     // Active native Rust SRP pairing handle + state poll timer
     private var activePairHandle: UnsafeMutableRawPointer?
@@ -115,22 +124,20 @@ public final class OnDevicePairing: NSObject, ObservableObject {
         isClientPINMode = false
         dispatchedPINNotification = false
         localNetworkDenied = false
+        pairingLogs = []
+        lastRustLogCount = 0
 
         stage = .startingTunnel
         bonjourPublishStatus = "Preparing"
-        statusMessage = "Requesting Local Network & Notification permissions..."
+        statusMessage = "Checking Wi-Fi, r6x9Tunnel, Local Network & Notification permissions..."
 
-        // 1. Temporarily pause r6x9Tunnel VPN if active so local Wi-Fi mDNS / Bonjour
-        //    advertisement is never interfered with by utun routing during pairing.
-        if tunnelManager.isConnectedOrConnecting {
-            pausedTunnelManager = tunnelManager
-            shouldResumeTunnelAfterPairing = true
-            statusMessage = "Pausing r6x9Tunnel VPN during local Bonjour pairing..."
-            tunnelManager.stopTunnel()
-            try? await Task.sleep(nanoseconds: 600_000_000)
-        } else {
-            pausedTunnelManager = nil
-            shouldResumeTunnelAfterPairing = false
+        // 1. Refresh tunnel status (do NOT stop r6x9Tunnel — its DNS is scoped only to Apple location domains).
+        await tunnelManager.refreshStatus()
+        localWiFiIP = Self.detectWiFiIPv4() ?? "Unavailable"
+        appendLog("[Net] Wi-Fi=\(isWiFiConnected ? "Connected" : "Off") en0=\(localWiFiIP)")
+        appendLog("[VPN] \(tunnelManager.rawNEVPNStatusLabel) | ext=\(tunnelManager.resolvedExtensionBundleID) | utun=\(tunnelManager.detectedTunnelInterfaceSummary)")
+        if tunnelManager.hasExternalVPNActive {
+            appendLog("[VPN] WARNING: Another app's VPN is active (\(tunnelManager.detectedTunnelInterfaceSummary)); r6x9Tunnel is Off.")
         }
 
         // 2. Trigger Local Network permission dialog via Network.framework NWBrowser,
@@ -146,7 +153,7 @@ public final class OnDevicePairing: NSObject, ObservableObject {
             stage = .failed
             bonjourPublishStatus = "Denied"
             statusMessage = "Local Network permission is denied. Open iOS Settings → r6x9 → Local Network and enable it, then retry."
-            resumeTunnelAfterPairingIfNeeded()
+            appendLog("[Net] Local Network denied (-65570)")
             return
         }
 
@@ -154,13 +161,14 @@ public final class OnDevicePairing: NSObject, ObservableObject {
             stage = .failed
             bonjourPublishStatus = "No Wi-Fi"
             statusMessage = R6X9DeviceInteropError.wifiRequired.localizedDescription
-            resumeTunnelAfterPairingIfNeeded()
+            appendLog("[Net] Aborted: Wi-Fi is not connected")
             return
         }
 
         // 3. Keep r6x9 alive in background while the user opens iOS Settings / system pairing prompt
         beginPairingBackgroundTask()
         backgroundAudio.start()
+        appendLog("[BG] Keep-Alive active (Audio=\(backgroundAudio.isActive), BGTask=\(backgroundTaskID != .invalid))")
 
         stage = .advertisingBonjour
         bonjourPublishStatus = "Registering..."
@@ -177,6 +185,7 @@ public final class OnDevicePairing: NSObject, ObservableObject {
                 outputURL: pairingURL
             )
             activePairHandle = result.handle
+            syncRustPairingLogs(handle: result.handle)
 
             guard result.listenPort > 0 else {
                 throw R6X9DeviceInteropError.pairingFailed("Failed to bind a non-zero TCP listener port.")
@@ -184,21 +193,20 @@ public final class OnDevicePairing: NSObject, ObservableObject {
 
             isClientPINMode = false
             advertisedHostName = result.txtRecords["name"] ?? "r6x9"
-            advertisedTXTKeyCount = result.txtRecords.count
             publishPairableHostBonjour(
                 serviceIdentifier: result.serviceIdentifier,
                 port: result.listenPort,
                 txtRecords: result.txtRecords
             )
 
-            statusMessage = "Registering \"\(advertisedHostName)\" on port :\(result.listenPort) via Bonjour (waiting for mDNS confirmation)..."
+            statusMessage = "Registering \"\(advertisedHostName)\" on port :\(result.listenPort) with \(result.txtRecords.count) TXT records..."
             startPollingRustPairingState()
         } catch {
             endPairingBackgroundTask()
-            resumeTunnelAfterPairingIfNeeded()
             stage = .failed
             bonjourPublishStatus = "Failed"
             statusMessage = error.localizedDescription
+            appendLog("[Rust] startRemotePairing failed: \(error.localizedDescription)")
             logger.error("r6x9_pair_start failed: \(error.localizedDescription)")
         }
     }
@@ -231,7 +239,6 @@ public final class OnDevicePairing: NSObject, ObservableObject {
         stopLocalNetworkPermissionProbe()
         stopPairableHostBonjour()
         endPairingBackgroundTask()
-        resumeTunnelAfterPairingIfNeeded()
 
         if let handle = activePairHandle {
             bridge.cancelPairing(handle: handle)
@@ -298,6 +305,7 @@ public final class OnDevicePairing: NSObject, ObservableObject {
             return
         }
 
+        syncRustPairingLogs(handle: handle)
         let rustState = bridge.pollPairingState(handle: handle)
         switch rustState {
         case .idle, .advertising:
@@ -343,11 +351,11 @@ public final class OnDevicePairing: NSObject, ObservableObject {
             finishPairingSuccess()
         case .failed:
             let errMsg = bridge.lastErrorMessage()
+            syncRustPairingLogs(handle: handle)
             pollTimer?.invalidate()
             pollTimer = nil
             stopPairableHostBonjour()
             endPairingBackgroundTask()
-            resumeTunnelAfterPairingIfNeeded()
             bridge.cancelPairing(handle: handle)
             activePairHandle = nil
             stage = .failed
@@ -357,11 +365,13 @@ public final class OnDevicePairing: NSObject, ObservableObject {
     }
 
     private func finishPairingSuccess() {
+        if let handle = activePairHandle {
+            syncRustPairingLogs(handle: handle)
+        }
         pollTimer?.invalidate()
         pollTimer = nil
         stopPairableHostBonjour()
         endPairingBackgroundTask()
-        resumeTunnelAfterPairingIfNeeded()
 
         if let handle = activePairHandle {
             bridge.cancelPairing(handle: handle)
@@ -374,6 +384,7 @@ public final class OnDevicePairing: NSObject, ObservableObject {
             bonjourPublishStatus = "Verified"
             pairingRecordKind = detectPairingRecordKind(at: pairingURL)
             statusMessage = "Verified genuine iOS pairing record saved. Tap Start Simulation on the map."
+            appendLog("[Pairing] Verified & saved: \(pairingRecordKind)")
             // Now browse `_remotepairing._tcp` so DeviceLocationEngine has the iPhone's live port ready
             startBrowsingRemotePairingServices()
             Task {
@@ -387,6 +398,7 @@ public final class OnDevicePairing: NSObject, ObservableObject {
         } catch {
             stage = .failed
             statusMessage = "Pairing verification failed: \(error.localizedDescription)"
+            appendLog("[Pairing] Verification failed: \(error.localizedDescription)")
         }
     }
 
@@ -488,17 +500,54 @@ public final class OnDevicePairing: NSObject, ObservableObject {
         localNetworkBrowser = nil
     }
 
-    private func resumeTunnelAfterPairingIfNeeded() {
-        guard shouldResumeTunnelAfterPairing, let tm = pausedTunnelManager else {
-            shouldResumeTunnelAfterPairing = false
-            pausedTunnelManager = nil
-            return
+    private func appendLog(_ message: String) {
+        if pairingLogs.count >= 40 {
+            pairingLogs.removeFirst()
         }
-        shouldResumeTunnelAfterPairing = false
-        pausedTunnelManager = nil
-        Task { @MainActor in
-            await tm.startTunnel()
+        pairingLogs.append(message)
+        logger.info("\(message, privacy: .public)")
+    }
+
+    private func syncRustPairingLogs(handle: UnsafeMutableRawPointer?) {
+        let lines = bridge.copyPairingLogs(handle: handle)
+        guard lines.count > lastRustLogCount else { return }
+        for idx in lastRustLogCount..<lines.count {
+            appendLog(lines[idx])
         }
+        lastRustLogCount = lines.count
+    }
+
+    private static func detectWiFiIPv4() -> String? {
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else { return nil }
+        defer { freeifaddrs(ifaddrPtr) }
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = cursor {
+            let flags = Int32(current.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0
+            if isUp,
+               let namePtr = current.pointee.ifa_name,
+               let addrPtr = current.pointee.ifa_addr,
+               addrPtr.pointee.sa_family == UInt8(AF_INET),
+               String(cString: namePtr) == "en0" {
+                var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                let rc = getnameinfo(
+                    addrPtr,
+                    socklen_t(addrPtr.pointee.sa_len),
+                    &hostBuf,
+                    socklen_t(hostBuf.count),
+                    nil,
+                    0,
+                    NI_NUMERICHOST
+                )
+                if rc == 0 {
+                    return String(cString: hostBuf)
+                }
+            }
+            cursor = current.pointee.ifa_next
+        }
+        return nil
     }
 
     private func publishPairableHostBonjour(
@@ -508,32 +557,45 @@ public final class OnDevicePairing: NSObject, ObservableObject {
     ) {
         stopPairableHostBonjour()
 
-        // Match standard iOS NSNetService registration (`domain: ""`, no `includesPeerToPeer`)
-        // so mDNSResponder publishes cleanly on the Wi-Fi LAN interface (`en0`) without AWDL conflicts.
+        let sortedTXT = txtRecords
+            .sorted { $0.key < $1.key }
+            .map { R6X9BonjourTXTRecord(key: $0.key, value: $0.value) }
+
+        // Publish on "local." for `_remotepairing-pairable-host._tcp.` without `includesPeerToPeer`
+        // so mDNSResponder registers cleanly on en0 Wi-Fi LAN without AWDL conflicts.
         let service = NetService(
-            domain: "",
+            domain: "local.",
             type: "\(R6X9Constants.remotePairingHostBonjourType).",
             name: serviceIdentifier,
             port: Int32(port)
         )
 
         var txtDataDict: [String: Data] = [:]
-        for (k, v) in txtRecords {
-            txtDataDict[k] = Data(v.utf8)
+        for item in sortedTXT {
+            txtDataDict[item.key] = Data(item.value.utf8)
         }
         let txtData = NetService.data(fromTXTRecord: txtDataDict)
         pendingTXTRecordData = txtData
 
         service.delegate = self
         service.schedule(in: .main, forMode: .common)
-        _ = service.setTXTRecord(txtData)
+        let preSetOK = service.setTXTRecord(txtData)
         service.publish()
 
         publishedNetService = service
+        advertisedServiceID = serviceIdentifier
         advertisedPort = port
+        advertisedTXTRecords = sortedTXT
+        advertisedTXTKeyCount = sortedTXT.count
         // Keep `isBonjourAdvertising = false` until `netServiceDidPublish(_:)` actually confirms mDNS registration!
         isBonjourAdvertising = false
         bonjourPublishStatus = "Registering..."
+
+        appendLog("[Bonjour] Publishing \(R6X9Constants.remotePairingHostBonjourType). name=\(serviceIdentifier) port=\(port)")
+        appendLog("[Bonjour] setTXTRecord(pre)=\(preSetOK) bytes=\(txtData.count) keys=\(sortedTXT.count)")
+        for item in sortedTXT {
+            appendLog("[TXT] \(item.key)=\(item.value)")
+        }
 
         publishWatchdogTask?.cancel()
         publishWatchdogTask = Task { @MainActor [weak self] in
@@ -543,10 +605,9 @@ public final class OnDevicePairing: NSObject, ObservableObject {
                 self.bonjourPublishStatus = "Blocked (Local Network?)"
                 self.localNetworkDenied = true
                 self.statusMessage = "Bonjour did not finish registering after 10s. Open Settings → r6x9 → Local Network, toggle it ON, and tap Pair again."
+                self.appendLog("[Bonjour] Watchdog timeout (10s): netServiceDidPublish not received")
             }
         }
-
-        logger.info("Registering Bonjour \(R6X9Constants.remotePairingHostBonjourType, privacy: .public) id=\(serviceIdentifier, privacy: .public) port=\(port) txtKeys=\(txtRecords.count)")
     }
 
     private func stopPairableHostBonjour() {
@@ -560,8 +621,10 @@ public final class OnDevicePairing: NSObject, ObservableObject {
             publishedNetService = nil
         }
         isBonjourAdvertising = false
+        advertisedServiceID = ""
         advertisedPort = 0
         advertisedTXTKeyCount = 0
+        advertisedTXTRecords = []
     }
 
     public func startBrowsingRemotePairingServices() {
@@ -690,21 +753,25 @@ extension OnDevicePairing: NetServiceDelegate, NetServiceBrowserDelegate {
     public nonisolated func netServiceDidPublish(_ sender: NetService) {
         let publishedPort = UInt16(max(0, sender.port))
         let senderName = sender.name
+        let senderDomain = sender.domain
         Task { @MainActor [weak self] in
             guard let self, let active = self.publishedNetService, active.name == senderName else { return }
             self.publishWatchdogTask?.cancel()
             self.publishWatchdogTask = nil
+            var postSetOK = true
             if let txtData = self.pendingTXTRecordData {
-                _ = active.setTXTRecord(txtData)
+                postSetOK = active.setTXTRecord(txtData)
             }
+            let liveTXTBytes = active.txtRecordData()?.count ?? 0
             self.isBonjourAdvertising = true
             self.localNetworkDenied = false
             self.bonjourPublishStatus = "Published (Live)"
             if publishedPort > 0 {
                 self.advertisedPort = publishedPort
             }
+            self.appendLog("[Bonjour] netServiceDidPublish domain=\(senderDomain) port=\(self.advertisedPort) setTXT(post)=\(postSetOK) liveBytes=\(liveTXTBytes)")
             if self.stage == .advertisingBonjour {
-                self.statusMessage = "Published \"\(self.advertisedHostName)\" on port :\(self.advertisedPort). Open Settings → Privacy & Security → Developer Mode → Other Devices, select \"\(self.advertisedHostName)\", and tap Pair."
+                self.statusMessage = "Published \"\(self.advertisedHostName)\" on port :\(self.advertisedPort) (\(self.advertisedTXTKeyCount) TXT). Open Settings → Privacy & Security → Developer Mode → Other Devices, select \"\(self.advertisedHostName)\", and tap Pair."
             }
         }
     }
@@ -720,7 +787,7 @@ extension OnDevicePairing: NetServiceDelegate, NetServiceBrowserDelegate {
             self.bonjourPublishStatus = "Failed (\(code))"
             self.stage = .failed
             self.endPairingBackgroundTask()
-            self.resumeTunnelAfterPairingIfNeeded()
+            self.appendLog("[Bonjour] didNotPublish errorCode=\(code)")
             if code == -72008 || code == -65570 {
                 self.localNetworkDenied = true
                 self.statusMessage = "Local Network permission denied (code \(code)). Open Settings → r6x9 → Local Network and enable it."

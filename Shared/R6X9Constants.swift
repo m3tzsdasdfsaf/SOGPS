@@ -5,12 +5,40 @@ public enum R6X9Constants {
     public static let tunnelBundleIdentifier = "com.r6x9.app.tunnel"
     public static let appGroupIdentifier = "group.com.r6x9.shared"
 
+    /// Dynamically resolves the active app bundle identifier (supports UDID re-signing stores
+    /// that rewrite CFBundleIdentifier at install time).
+    public static var resolvedAppBundleIdentifier: String {
+        Bundle.main.bundleIdentifier ?? appBundleIdentifier
+    }
+
+    /// Dynamically resolves the embedded `r6x9Tunnel.appex` bundle identifier from `PlugIns/`,
+    /// falling back to `<appBundleID>.tunnel`. Fixes tunnel profile mismatches after UDID re-signing.
+    public static var resolvedTunnelBundleIdentifier: String {
+        if let plugInsURL = Bundle.main.builtInPlugInsURL,
+           let items = try? FileManager.default.contentsOfDirectory(
+               at: plugInsURL,
+               includingPropertiesForKeys: nil,
+               options: [.skipsHiddenFiles]
+           ) {
+            for item in items where item.pathExtension.lowercased() == "appex" {
+                if let extBundle = Bundle(url: item),
+                   let extID = extBundle.bundleIdentifier,
+                   !extID.isEmpty {
+                    return extID
+                }
+            }
+        }
+        return "\(resolvedAppBundleIdentifier).tunnel"
+    }
+
     // MARK: - Anti-Snapback + Local Loopback Virtual Interface (r6x9Tunnel)
     public static let tunnelLocalIP = "10.7.0.1"
     public static let tunnelVirtualDNSIP = "10.7.0.2"
     /// Virtual loopback peer IP inside 10.7.0.0/24 reflected back into the iPhone's own network stack.
     public static let tunnelLoopbackPeerIP = "10.7.0.3"
     public static let lockdowndPort: UInt16 = 62078
+    /// Preferred deterministic TCP port for the on-device PairableHost listener (falls back to ephemeral if busy).
+    public static let preferredPairingPort: UInt16 = 51858
     public static let tunnelSubnetMask = "255.255.255.0"
     public static let tunnelSubnetAddress = "10.7.0.0"
     public static let upstreamDNSPrimary = "8.8.8.8"
@@ -66,6 +94,7 @@ public enum R6X9Constants {
     // MARK: - Bonjour Service Types
     public static let remotePairingClientBonjourType = "_remotepairing._tcp"
     public static let remotePairingHostBonjourType = "_remotepairing-pairable-host._tcp"
+    public static let remotePairingManualBonjourType = "_remotepairing-manual-pairing._tcp"
     public static let carKitIAP2BonjourType = "_r6x9-iap2._tcp"
 
     // MARK: - UserNotifications

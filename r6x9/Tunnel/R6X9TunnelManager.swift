@@ -1,4 +1,5 @@
 import Combine
+import Darwin
 import Foundation
 import NetworkExtension
 import os
@@ -16,6 +17,11 @@ public enum R6X9TunnelConnectionState: String, Sendable {
 @MainActor
 public final class R6X9TunnelManager: ObservableObject {
     @Published public private(set) var connectionState: R6X9TunnelConnectionState = .disconnected
+    @Published public private(set) var rawNEVPNStatusLabel: String = "Disconnected"
+    @Published public private(set) var detectedTunnelInterfaceSummary: String = "None"
+    @Published public private(set) var hasExternalVPNActive: Bool = false
+    @Published public private(set) var resolvedExtensionBundleID: String = R6X9Constants.resolvedTunnelBundleIdentifier
+    @Published public private(set) var activeProfileDescription: String = "Not Loaded"
     @Published public private(set) var stats: R6X9TunnelStats = R6X9SharedDefaults.shared.tunnelStats
     @Published public private(set) var logs: [R6X9TunnelLogEntry] = R6X9SharedDefaults.shared.tunnelLogs
     @Published public var blockedDomains: [String] = R6X9SharedDefaults.shared.blockedDomains
@@ -24,15 +30,26 @@ public final class R6X9TunnelManager: ObservableObject {
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
     private var statsTimer: Timer?
-    private let logger = Logger(subsystem: R6X9Constants.appBundleIdentifier, category: "R6X9TunnelManager")
+    private let logger = Logger(subsystem: R6X9Constants.resolvedAppBundleIdentifier, category: "R6X9TunnelManager")
 
     public var isConnectedOrConnecting: Bool {
         connectionState == .connected || connectionState == .connecting
     }
 
+    public var statusDisplayText: String {
+        if connectionState == .connected {
+            return "Protected (\(R6X9Constants.tunnelLocalIP))"
+        }
+        if hasExternalVPNActive {
+            return "Off (Other VPN: \(detectedTunnelInterfaceSummary))"
+        }
+        return connectionState.rawValue
+    }
+
     public init() {
         registerStatusObserver()
         startStatsPolling()
+        inspectActiveTunnelInterfaces()
         Task {
             await loadOrCreateProfile()
         }
@@ -43,6 +60,16 @@ public final class R6X9TunnelManager: ObservableObject {
             NotificationCenter.default.removeObserver(observer)
         }
         statsTimer?.invalidate()
+    }
+
+    public func refreshStatus() async {
+        if manager == nil {
+            await loadOrCreateProfile()
+        } else if let manager {
+            try? await manager.loadFromPreferences()
+            syncState(from: manager.connection.status)
+        }
+        inspectActiveTunnelInterfaces()
     }
 
     public func toggleTunnel() async {
@@ -128,13 +155,28 @@ public final class R6X9TunnelManager: ObservableObject {
     }
 
     private func loadOrCreateProfile() async {
+        let targetExtID = R6X9Constants.resolvedTunnelBundleIdentifier
+        resolvedExtensionBundleID = targetExtID
+
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+            // Match exact resolved extension bundle ID first; fall back to any profile owned by this app
+            // (crucial when UDID signing services rename bundle IDs across reinstalls).
             if let existing = managers.first(where: {
-                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == R6X9Constants.tunnelBundleIdentifier
-            }) {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == targetExtID
+            }) ?? managers.first {
+                if let proto = existing.protocolConfiguration as? NETunnelProviderProtocol,
+                   proto.providerBundleIdentifier != targetExtID {
+                    proto.providerBundleIdentifier = targetExtID
+                    proto.serverAddress = R6X9Constants.tunnelVirtualDNSIP
+                    existing.protocolConfiguration = proto
+                    try? await existing.saveToPreferences()
+                    try? await existing.loadFromPreferences()
+                }
                 self.manager = existing
+                self.activeProfileDescription = existing.localizedDescription ?? "r6x9Tunnel"
                 syncState(from: existing.connection.status)
+                inspectActiveTunnelInterfaces()
                 return
             }
 
@@ -142,8 +184,8 @@ public final class R6X9TunnelManager: ObservableObject {
             newManager.localizedDescription = "r6x9 Loopback & Anti-Snapback"
 
             let proto = NETunnelProviderProtocol()
-            proto.providerBundleIdentifier = R6X9Constants.tunnelBundleIdentifier
-            proto.serverAddress = R6X9Constants.tunnelLocalIP
+            proto.providerBundleIdentifier = targetExtID
+            proto.serverAddress = R6X9Constants.tunnelVirtualDNSIP
             proto.disconnectOnSleep = false
 
             newManager.protocolConfiguration = proto
@@ -152,9 +194,12 @@ public final class R6X9TunnelManager: ObservableObject {
             try await newManager.loadFromPreferences()
 
             self.manager = newManager
+            self.activeProfileDescription = newManager.localizedDescription ?? "r6x9Tunnel"
             syncState(from: newManager.connection.status)
+            inspectActiveTunnelInterfaces()
         } catch {
             lastError = error.localizedDescription
+            activeProfileDescription = "Error: \(error.localizedDescription)"
             logger.debug("loadOrCreateProfile note: \(error.localizedDescription)")
         }
     }
@@ -173,10 +218,14 @@ public final class R6X9TunnelManager: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] notification in
-            guard let connection = notification.object as? NEVPNConnection else { return }
-            let status = connection.status
+            let notifiedStatus = (notification.object as? NEVPNConnection)?.status
             Task { @MainActor [weak self] in
-                self?.syncState(from: status)
+                guard let self else { return }
+                let resolvedStatus = self.manager?.connection.status ?? notifiedStatus
+                if let resolvedStatus {
+                    self.syncState(from: resolvedStatus)
+                }
+                self.inspectActiveTunnelInterfaces()
             }
         }
     }
@@ -185,16 +234,25 @@ public final class R6X9TunnelManager: ObservableObject {
         switch vpnStatus {
         case .connected:
             connectionState = .connected
-        case .connecting, .reasserting:
+            rawNEVPNStatusLabel = "NEVPNStatus.connected"
+        case .connecting:
             connectionState = .connecting
+            rawNEVPNStatusLabel = "NEVPNStatus.connecting"
+        case .reasserting:
+            connectionState = .connecting
+            rawNEVPNStatusLabel = "NEVPNStatus.reasserting"
         case .disconnecting:
             connectionState = .disconnecting
+            rawNEVPNStatusLabel = "NEVPNStatus.disconnecting"
         case .disconnected:
             connectionState = .disconnected
+            rawNEVPNStatusLabel = "NEVPNStatus.disconnected"
         case .invalid:
             connectionState = .invalid
+            rawNEVPNStatusLabel = "NEVPNStatus.invalid"
         @unknown default:
             connectionState = .disconnected
+            rawNEVPNStatusLabel = "NEVPNStatus.unknown(\(vpnStatus.rawValue))"
         }
         refreshSharedTelemetry()
     }
@@ -203,11 +261,78 @@ public final class R6X9TunnelManager: ObservableObject {
         statsTimer?.invalidate()
         statsTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.refreshSharedTelemetry()
+                guard let self else { return }
+                if let status = self.manager?.connection.status {
+                    self.syncState(from: status)
+                }
+                self.inspectActiveTunnelInterfaces()
+                self.refreshSharedTelemetry()
             }
         }
         if let statsTimer {
             RunLoop.main.add(statsTimer, forMode: .common)
+        }
+    }
+
+    /// Inspects live `utun*` IPv4 interfaces via `getifaddrs()` so the UI accurately distinguishes
+    /// between `r6x9Tunnel` (`10.7.0.1`) and an external VPN profile occupying iOS's VPN slot.
+    private func inspectActiveTunnelInterfaces() {
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else {
+            return
+        }
+        defer { freeifaddrs(ifaddrPtr) }
+
+        var utunIPv4Entries: [String] = []
+        var foundR6X9IP = false
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
+        while let current = cursor {
+            let flags = Int32(current.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0
+            if isUp,
+               let namePtr = current.pointee.ifa_name,
+               let addrPtr = current.pointee.ifa_addr,
+               addrPtr.pointee.sa_family == UInt8(AF_INET) {
+                let ifName = String(cString: namePtr)
+                if ifName.hasPrefix("utun") {
+                    var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    let rc = getnameinfo(
+                        addrPtr,
+                        socklen_t(addrPtr.pointee.sa_len),
+                        &hostBuf,
+                        socklen_t(hostBuf.count),
+                        nil,
+                        0,
+                        NI_NUMERICHOST
+                    )
+                    if rc == 0 {
+                        let ip = String(cString: hostBuf)
+                        utunIPv4Entries.append("\(ifName)=\(ip)")
+                        if ip == R6X9Constants.tunnelLocalIP {
+                            foundR6X9IP = true
+                        }
+                    }
+                }
+            }
+            cursor = current.pointee.ifa_next
+        }
+
+        if foundR6X9IP {
+            detectedTunnelInterfaceSummary = utunIPv4Entries.joined(separator: ", ")
+            hasExternalVPNActive = false
+            // If r6x9Tunnel's 10.7.0.1 utun interface is genuinely up and our stats show running,
+            // make sure connectionState doesn't stay falsely stuck on disconnected if observer missed a tick.
+            if connectionState == .disconnected && stats.isRunning {
+                connectionState = .connected
+                rawNEVPNStatusLabel = "Active (utun 10.7.0.1)"
+            }
+        } else if !utunIPv4Entries.isEmpty {
+            detectedTunnelInterfaceSummary = utunIPv4Entries.joined(separator: ", ")
+            hasExternalVPNActive = (connectionState != .connected)
+        } else {
+            detectedTunnelInterfaceSummary = "No active IPv4 utun"
+            hasExternalVPNActive = false
         }
     }
 
