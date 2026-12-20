@@ -531,10 +531,11 @@ pub extern "C" fn r6x9_pair_cancel(pair_handle: *mut c_void) {
         if let Some(tx) = g.take() {
             let _ = tx.send(());
         }
-    }
+    };
     if let Ok(mut g) = handle.pin_tx.lock() {
         let _ = g.take();
-    }
+    };
+    drop(handle);
 }
 
 // ============================================================================
@@ -1039,7 +1040,8 @@ pub extern "C" fn r6x9_session_close(handle: *mut c_void) {
         .is_ok()
     {
         let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), reply_rx).await });
-    }
+    };
+    drop(session);
 }
 
 #[no_mangle]
