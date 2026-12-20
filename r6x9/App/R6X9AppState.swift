@@ -25,6 +25,7 @@ public final class R6X9AppState: ObservableObject {
     public let routeEngine: R6X9RouteEngine
     public let randomMovement: R6X9RandomMovement
     public let scheduleManager: R6X9ScheduleManager
+    public let savedLocations: R6X9SavedLocationsStore
 
     private var cancellables = Set<AnyCancellable>()
 
@@ -41,6 +42,7 @@ public final class R6X9AppState: ObservableObject {
         self.routeEngine = R6X9RouteEngine()
         self.randomMovement = R6X9RandomMovement(anchor: initial)
         self.scheduleManager = R6X9ScheduleManager()
+        self.savedLocations = R6X9SavedLocationsStore()
 
         bindCoordinateSources()
         forwardChildPublishers()
@@ -239,6 +241,10 @@ public final class R6X9AppState: ObservableObject {
             .store(in: &cancellables)
 
         scheduleManager.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+
+        savedLocations.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
     }

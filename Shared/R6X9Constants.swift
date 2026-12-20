@@ -101,7 +101,13 @@ public enum R6X9Constants {
     public static let pairingNotificationCategory = "R6X9_REMOTE_PAIRING_CATEGORY"
     public static let pairingNotificationActionInput = "R6X9_PAIRING_CODE_INPUT"
 
-    // MARK: - Default Coordinate (Tokyo Station)
-    public static let defaultLatitude: Double = 35.681236
-    public static let defaultLongitude: Double = 139.767125
+    // MARK: - Bundled Assets (Injected by r6x9_ipa_injector.py)
+    public static let bundledPairingResourceName = "r6x9_bundled_pairing"
+    public static let bundledPairingResourceExtension = "plist"
+    public static let bundledLogoResourceName = "r6x9"
+    public static let bundledLogoResourceExtension = "jpg"
+
+    // MARK: - Default Coordinate (Riyadh / Tokyo fallback)
+    public static let defaultLatitude: Double = 24.713552
+    public static let defaultLongitude: Double = 46.675296
 }

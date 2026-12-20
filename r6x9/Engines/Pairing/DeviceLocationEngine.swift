@@ -58,11 +58,12 @@ public final class DeviceLocationEngine: ObservableObject, R6X9LocationEnginePro
         }
 
         let pairingURL = pairing.pairingURL
-        let remotePort = pairing.discoveredRemotePairing?.port ?? 0
-        let targetHost = remotePort > 0
+        let isLockdownRecord = pairing.pairingRecordKind.localizedCaseInsensitiveContains("Lockdown")
+        let remotePort: UInt16 = isLockdownRecord ? 0 : (pairing.discoveredRemotePairing?.port ?? 0)
+        let targetHost = (!isLockdownRecord && remotePort > 0)
             ? (pairing.discoveredRemotePairing?.hostIP ?? R6X9Constants.tunnelLoopbackPeerIP)
             : R6X9Constants.tunnelLoopbackPeerIP
-        let targetPort = remotePort > 0 ? remotePort : R6X9Constants.lockdowndPort
+        let targetPort = (!isLockdownRecord && remotePort > 0) ? remotePort : R6X9Constants.lockdowndPort
         let bridgeRef = self.bridge
 
         do {

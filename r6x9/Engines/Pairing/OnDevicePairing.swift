@@ -51,8 +51,9 @@ public final class OnDevicePairing: NSObject, ObservableObject {
     @Published public private(set) var discoveredRemotePairing: R6X9DiscoveredRemotePairingEndpoint?
     @Published public private(set) var generatedHostPIN: String = ""
     @Published public private(set) var isClientPINMode: Bool = false
-    @Published public private(set) var statusMessage: String = "Tap \"Pair This iPhone (On-Device)\", then open Settings → Privacy & Security → Developer Mode → Other Devices and pair the r6x9 host shown here."
+    @Published public private(set) var statusMessage: String = "Ready"
     @Published public private(set) var pairingRecordKind: String = "Not Paired"
+    @Published public private(set) var isBundledPairingLoaded: Bool = false
 
     public let pairingURL: URL
 
@@ -82,18 +83,68 @@ public final class OnDevicePairing: NSObject, ObservableObject {
 
     public init(bridge: R6X9DeviceLocationBridge = R6X9NativeIDeviceBridge()) {
         self.bridge = bridge
-        let baseDir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: R6X9Constants.appGroupIdentifier)
-            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        let docsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        let pairingDir = baseDir.appendingPathComponent("r6x9Pairing", isDirectory: true)
-        try? FileManager.default.createDirectory(at: pairingDir, withIntermediateDirectories: true)
-        self.pairingURL = pairingDir.appendingPathComponent("r6x9_verified_pairing.plist")
+        try? FileManager.default.createDirectory(at: docsDir, withIntermediateDirectories: true)
+        self.pairingURL = docsDir.appendingPathComponent("r6x9_pairing.plist")
         super.init()
 
         UNUserNotificationCenter.current().delegate = self
         registerNotificationCategories()
         startWiFiMonitoring()
+        autoInstallBundledPairingIfPresent()
         verifyPersistedPairingOnLaunch()
+    }
+
+    /// Searches `Bundle.main` for a pairing record injected into `Payload/*.app/` by `r6x9_ipa_injector.py`
+    /// (`r6x9_bundled_pairing.plist` or any `*.mobiledevicepairing`), validates it with `r6x9RustCore`,
+    /// and copies it automatically into `Documents/r6x9_pairing.plist`.
+    @discardableResult
+    public func autoInstallBundledPairingIfPresent() -> Bool {
+        var candidates: [URL] = []
+
+        if let fixedURL = Bundle.main.url(
+            forResource: R6X9Constants.bundledPairingResourceName,
+            withExtension: R6X9Constants.bundledPairingResourceExtension
+        ) {
+            candidates.append(fixedURL)
+        }
+
+        if let bundleFiles = try? FileManager.default.contentsOfDirectory(
+            at: Bundle.main.bundleURL,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) {
+            for url in bundleFiles {
+                let ext = url.pathExtension.lowercased()
+                let name = url.lastPathComponent.lowercased()
+                if ext == "mobiledevicepairing" || (ext == "plist" && name.contains("pairing")) {
+                    if !candidates.contains(url) {
+                        candidates.append(url)
+                    }
+                }
+            }
+        }
+
+        for candidate in candidates {
+            do {
+                let data = try Data(contentsOf: candidate)
+                guard !data.isEmpty else { continue }
+                try bridge.validatePairingFile(at: candidate)
+                // Copy into Documents so r6x9RustCore has a writable, persistent path
+                let existingData = try? Data(contentsOf: pairingURL)
+                if existingData != data {
+                    try data.write(to: pairingURL, options: [.atomic])
+                }
+                isBundledPairingLoaded = true
+                appendLog("[Pairing] Auto-loaded bundled pairing file: \(candidate.lastPathComponent) -> Documents/r6x9_pairing.plist")
+                return true
+            } catch {
+                appendLog("[Pairing] Bundled candidate \(candidate.lastPathComponent) invalid: \(error.localizedDescription)")
+            }
+        }
+
+        return false
     }
 
     public var isPaired: Bool {
@@ -413,12 +464,16 @@ public final class OnDevicePairing: NSObject, ObservableObject {
             try bridge.validatePairingFile(at: pairingURL)
             stage = .verified
             pairingRecordKind = detectPairingRecordKind(at: pairingURL)
-            statusMessage = "Verified iOS pairing record loaded (\(pairingRecordKind)). Ready to simulate."
-            startBrowsingRemotePairingServices()
+            statusMessage = isBundledPairingLoaded
+                ? "Bundled pairing active (\(pairingRecordKind))"
+                : "Pairing active (\(pairingRecordKind))"
+            if pairingRecordKind.contains("RemotePairing") {
+                startBrowsingRemotePairingServices()
+            }
         } catch {
             stage = .unpaired
             pairingRecordKind = "Not Paired"
-            statusMessage = "Tap \"Pair This iPhone (On-Device)\" to establish a verified iOS pairing."
+            statusMessage = "No pairing file found. Inject via r6x9 IPA Injector or import below."
         }
     }
 

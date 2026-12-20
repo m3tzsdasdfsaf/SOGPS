@@ -4,15 +4,18 @@ import SwiftUI
 
 public struct MainMapView: View {
     @EnvironmentObject private var appState: R6X9AppState
+    @EnvironmentObject private var loc: R6X9Localization
+
+    @StateObject private var smartSearch = R6X9SmartPlaceSearch()
+    @FocusState private var isSearchFocused: Bool
 
     @State private var cameraPosition: MapCameraPosition
     @State private var isSatelliteStyle: Bool = false
-    @State private var showSourceSheet: Bool = false
-    @State private var showEngineSheet: Bool = false
-    @State private var showTunnelSheet: Bool = false
-    @State private var showCoordinateInput: Bool = false
-    @State private var latInput: String = ""
-    @State private var lonInput: String = ""
+    @State private var showSettingsSheet: Bool = false
+    @State private var showSavedSheet: Bool = false
+    @State private var showSaveAlert: Bool = false
+    @State private var saveNameInput: String = ""
+    @State private var savedToastVisible: Bool = false
 
     public init() {
         let initial = R6X9SharedDefaults.shared.lastCoordinate
@@ -33,61 +36,8 @@ public struct MainMapView: View {
 
             MapReader { proxy in
                 Map(position: $cameraPosition) {
-                    if appState.selectedSourceMode == .randomJitter {
-                        MapCircle(
-                            center: appState.targetCoordinate.clCoordinate,
-                            radius: appState.randomMovement.radiusMeters
-                        )
-                        .foregroundStyle(R6X9Theme.accent.opacity(0.16))
-                        .stroke(R6X9Theme.accentBright.opacity(0.75), lineWidth: 1.5)
-                    }
-
-                    if appState.selectedSourceMode == .routePlayback {
-                        if appState.routeEngine.activePath.count >= 2 {
-                            MapPolyline(coordinates: appState.routeEngine.activePath.map(\.clCoordinate))
-                                .stroke(
-                                    R6X9Theme.accentBright,
-                                    style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round)
-                                )
-                        }
-
-                        ForEach(Array(appState.routeEngine.waypoints.enumerated()), id: \.element.id) { idx, wp in
-                            Annotation(wp.name, coordinate: wp.coordinate.clCoordinate) {
-                                ZStack {
-                                    Circle()
-                                        .fill(R6X9Theme.background)
-                                        .frame(width: 24, height: 24)
-                                    Circle()
-                                        .strokeBorder(R6X9Theme.accentBright, lineWidth: 2)
-                                        .frame(width: 24, height: 24)
-                                    Text("\(idx + 1)")
-                                        .font(.system(size: 11, weight: .bold, design: .rounded))
-                                        .foregroundStyle(.white)
-                                }
-                            }
-                        }
-                    }
-
-                    if appState.selectedSourceMode == .scheduled {
-                        ForEach(appState.scheduleManager.rules) { rule in
-                            Annotation(rule.label, coordinate: rule.coordinate.clCoordinate) {
-                                VStack(spacing: 2) {
-                                    Text(rule.formattedTime)
-                                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 2)
-                                        .background(R6X9Theme.background.opacity(0.9), in: Capsule())
-                                        .foregroundStyle(R6X9Theme.accentBright)
-                                    Image(systemName: "clock.fill")
-                                        .font(.system(size: 14))
-                                        .foregroundStyle(rule.isEnabled ? R6X9Theme.accentBright : .gray)
-                                }
-                            }
-                        }
-                    }
-
                     Annotation(
-                        appState.isSimulating ? "Simulated" : "Target",
+                        appState.isSimulating ? loc.t(.simulatedPinLabel) : loc.t(.targetPinLabel),
                         coordinate: appState.activeCoordinate.clCoordinate
                     ) {
                         R6X9AnimatedPin(isActive: appState.isSimulating)
@@ -104,6 +54,9 @@ public struct MainMapView: View {
                 }
                 .ignoresSafeArea()
                 .onTapGesture { (screenPoint: CGPoint) in
+                    if isSearchFocused || !smartSearch.results.isEmpty {
+                        dismissSearchOverlay()
+                    }
                     if let coordinate = proxy.convert(screenPoint, from: .local) {
                         appState.selectCoordinate(coordinate, triggerBurst: true)
                     }
@@ -114,25 +67,30 @@ public struct MainMapView: View {
                         .onChanged { value in
                             if case .second(true, let drag?) = value,
                                let coordinate = proxy.convert(drag.startLocation, from: .local) {
+                                dismissSearchOverlay()
                                 appState.selectCoordinate(coordinate, triggerBurst: true)
                             }
                         }
                 )
             }
 
-            VStack(spacing: 0) {
-                R6X9TopStatusBar(
-                    showEngineSheet: $showEngineSheet,
-                    showTunnelSheet: $showTunnelSheet
-                )
-                .padding(.horizontal, 12)
-                .padding(.top, 6)
+            VStack(spacing: 8) {
+                R6X9TopStatusBar(showSettingsSheet: $showSettingsSheet)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 6)
+
+                smartSearchBar
+                    .padding(.horizontal, 12)
 
                 HStack {
                     Spacer()
                     Button {
                         isSatelliteStyle.toggle()
-                        R6X9DiscordLogger.shared.logButton("Toggle Map Style", screen: "MainMapView", detail: isSatelliteStyle ? "Satellite" : "Standard")
+                        R6X9DiscordLogger.shared.logButton(
+                            "Toggle Map Style",
+                            screen: "MainMapView",
+                            detail: isSatelliteStyle ? "Satellite" : "Standard"
+                        )
                     } label: {
                         Image(systemName: isSatelliteStyle ? "map.fill" : "globe.americas.fill")
                             .font(.system(size: 14, weight: .semibold))
@@ -140,65 +98,215 @@ public struct MainMapView: View {
                             .frame(width: 38, height: 38)
                             .r6x9GlassCard(cornerRadius: 12)
                     }
-                    .accessibilityLabel("Toggle Map Style")
-                    .padding(.trailing, 14)
-                    .padding(.top, 10)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(loc.t(.mapStyle))
+                    .padding(.horizontal, 14)
+                }
+
+                if savedToastVisible {
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(R6X9Theme.statusActive)
+                        Text(loc.t(.locationSavedBanner))
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .r6x9GlassCard(cornerRadius: 14)
+                    .transition(.opacity.combined(with: .scale))
                 }
 
                 Spacer()
 
                 R6X9ControlDock(
-                    showSourceSheet: $showSourceSheet,
-                    showEngineSheet: $showEngineSheet,
-                    showCoordinateInput: $showCoordinateInput,
+                    onTapSave: {
+                        saveNameInput = ""
+                        showSaveAlert = true
+                    },
+                    onTapSaved: {
+                        showSavedSheet = true
+                    },
                     onCenterTarget: centerOnActiveCoordinate
                 )
                 .padding(.horizontal, 12)
                 .padding(.bottom, 8)
             }
         }
-        .sheet(isPresented: $showSourceSheet) {
-            R6X9SourceConfigSheet()
-                .environmentObject(appState)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
+        .sheet(isPresented: $showSavedSheet) {
+            R6X9SavedLocationsSheet { saved in
+                jumpTo(saved.coordinate)
+            }
+            .environmentObject(appState)
+            .environmentObject(loc)
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
-        .sheet(isPresented: $showEngineSheet) {
-            R6X9EngineDetailsSheet()
-                .environmentObject(appState)
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $showTunnelSheet) {
+        .sheet(isPresented: $showSettingsSheet) {
             R6X9TunnelInspectorSheet()
                 .environmentObject(appState)
+                .environmentObject(loc)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
-        .alert("Jump to Coordinate", isPresented: $showCoordinateInput) {
-            TextField("Latitude (e.g. 35.681236)", text: $latInput)
-                .keyboardType(.numbersAndPunctuation)
-            TextField("Longitude (e.g. 139.767125)", text: $lonInput)
-                .keyboardType(.numbersAndPunctuation)
-            Button("Move Pin") {
-                R6X9DiscordLogger.shared.logButton("Move Pin", screen: "MainMapView", detail: "\(latInput), \(lonInput)")
-                if let lat = Double(latInput.trimmingCharacters(in: .whitespaces)),
-                   let lon = Double(lonInput.trimmingCharacters(in: .whitespaces)),
-                   (-90.0...90.0).contains(lat),
-                   (-180.0...180.0).contains(lon) {
-                    let coord = CLLocationCoordinate2D(latitude: lat, longitude: lon)
-                    appState.selectCoordinate(coord, triggerBurst: true)
-                    centerOnActiveCoordinate()
+        .alert(loc.t(.saveDialogTitle), isPresented: $showSaveAlert) {
+            TextField(loc.t(.saveNamePlaceholder), text: $saveNameInput)
+            Button(loc.t(.saveAction)) {
+                appState.savedLocations.save(name: saveNameInput, coordinate: appState.activeCoordinate)
+                saveNameInput = ""
+                showSavedToast()
+            }
+            Button(loc.t(.cancelAction), role: .cancel) {
+                saveNameInput = ""
+            }
+        } message: {
+            Text(loc.t(.saveDialogMessage))
+        }
+    }
+
+    // MARK: - Smart Search Bar & Dropdown
+
+    private var smartSearchBar: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(R6X9Theme.accentBright)
+
+                TextField(loc.t(.searchPlaceholder), text: $smartSearch.query)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.white)
+                    .focused($isSearchFocused)
+                    .submitLabel(.search)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .onChange(of: smartSearch.query) { _, newValue in
+                        smartSearch.onQueryChanged(newValue)
+                    }
+                    .onSubmit {
+                        submitSmartSearch()
+                    }
+
+                if smartSearch.isSearching {
+                    ProgressView()
+                        .tint(R6X9Theme.accentBright)
+                        .scaleEffect(0.8)
+                } else if !smartSearch.query.isEmpty {
+                    Button {
+                        smartSearch.clear()
+                        isSearchFocused = false
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 15))
+                            .foregroundStyle(.white.opacity(0.6))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(loc.t(.clearSearch))
                 }
             }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Enter decimal latitude and longitude.")
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .r6x9GlassCard(cornerRadius: 14)
+
+            if smartSearch.errorMessage != nil {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .foregroundStyle(R6X9Theme.statusWarning)
+                    Text(loc.t(.googleLinkError))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.88))
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .r6x9GlassCard(cornerRadius: 12)
+            } else if !smartSearch.results.isEmpty {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(smartSearch.results) { result in
+                            Button {
+                                R6X9DiscordLogger.shared.logButton(
+                                    "Select Search Result",
+                                    screen: "MainMapView",
+                                    detail: "\(result.title) (\(result.coordinate.formattedString))"
+                                )
+                                jumpTo(result.coordinate)
+                                smartSearch.clear()
+                                isSearchFocused = false
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: result.isDirectCoordinate ? "location.north.circle.fill" : "mappin.and.ellipse")
+                                        .font(.system(size: 15))
+                                        .foregroundStyle(R6X9Theme.accentBright)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(result.isDirectCoordinate ? loc.t(.coordinatesDetected) : result.title)
+                                            .font(.system(size: 13, weight: .semibold, design: .rounded))
+                                            .foregroundStyle(.white)
+                                            .lineLimit(1)
+                                        Text(result.isDirectCoordinate ? result.title : result.subtitle)
+                                            .font(.system(size: 11, design: result.isDirectCoordinate ? .monospaced : .default))
+                                            .foregroundStyle(.white.opacity(0.65))
+                                            .lineLimit(1)
+                                    }
+
+                                    Spacer()
+
+                                    Image(systemName: loc.language == .ar ? "chevron.left" : "chevron.right")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(.white.opacity(0.45))
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                            }
+                            .buttonStyle(.plain)
+
+                            if result.id != smartSearch.results.last?.id {
+                                Divider()
+                                    .background(Color.white.opacity(0.1))
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 220)
+                .r6x9GlassCard(cornerRadius: 14)
+            }
         }
-        .onChange(of: showCoordinateInput) { _, isPresented in
-            if isPresented {
-                latInput = String(format: "%.6f", appState.activeCoordinate.latitude)
-                lonInput = String(format: "%.6f", appState.activeCoordinate.longitude)
+    }
+
+    // MARK: - Actions
+
+    private func submitSmartSearch() {
+        Task {
+            if let coordinate = await smartSearch.submitSearch() {
+                R6X9DiscordLogger.shared.logButton("Submit Smart Search", screen: "MainMapView", detail: coordinate.formattedString)
+                jumpTo(coordinate)
+                smartSearch.clear()
+                isSearchFocused = false
+            }
+        }
+    }
+
+    private func jumpTo(_ coordinate: R6X9Coordinate) {
+        appState.selectCoordinate(coordinate.clCoordinate, triggerBurst: true)
+        centerOnActiveCoordinate()
+    }
+
+    private func dismissSearchOverlay() {
+        isSearchFocused = false
+        if !smartSearch.results.isEmpty {
+            smartSearch.clear()
+        }
+    }
+
+    private func showSavedToast() {
+        withAnimation(.easeInOut(duration: 0.25)) {
+            savedToastVisible = true
+        }
+        Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            withAnimation(.easeInOut(duration: 0.25)) {
+                savedToastVisible = false
             }
         }
     }
