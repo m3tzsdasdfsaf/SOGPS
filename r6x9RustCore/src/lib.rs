@@ -1,0 +1,1052 @@
+use std::ffi::{c_char, c_void, CStr};
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use idevice::core_device_proxy::CoreDeviceProxy;
+use idevice::dvt::location_simulation::LocationSimulationClient;
+use idevice::dvt::remote_server::RemoteServerClient;
+use idevice::pairing_file::PairingFile;
+use idevice::provider::TcpProvider;
+use idevice::remote_pairing::{
+    connect_tls_psk_tunnel_native, PairableHost, PairableHostInfo, RemotePairingClient,
+    RpPairingFile, RpPairingSocket,
+};
+use idevice::rsd::RsdHandshake;
+use idevice::tcp::adapter::Adapter;
+use idevice::{IdeviceService, RsdService};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::runtime::{Builder, Runtime};
+use tokio::sync::{mpsc, oneshot};
+
+pub const PAIR_STATE_IDLE: i32 = 0;
+pub const PAIR_STATE_ADVERTISING: i32 = 1;
+pub const PAIR_STATE_AWAITING_PIN: i32 = 2;
+pub const PAIR_STATE_COMPLETING_HANDSHAKE: i32 = 3;
+pub const PAIR_STATE_VERIFIED: i32 = 4;
+pub const PAIR_STATE_FAILED: i32 = -1;
+
+static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+static LAST_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
+
+fn runtime() -> &'static Runtime {
+    RUNTIME.get_or_init(|| {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("Failed to initialize r6x9RustCore Tokio runtime")
+    })
+}
+
+fn last_error_lock() -> &'static Mutex<String> {
+    LAST_ERROR.get_or_init(|| Mutex::new(String::new()))
+}
+
+fn set_last_error(msg: impl Into<String>) {
+    if let Ok(mut guard) = last_error_lock().lock() {
+        *guard = msg.into();
+    }
+}
+
+fn clear_last_error() {
+    set_last_error("");
+}
+
+fn read_c_str(ptr: *const c_char, name: &str) -> Result<String, String> {
+    if ptr.is_null() {
+        return Err(format!("Null pointer passed for {name}"));
+    }
+    let cstr = unsafe { CStr::from_ptr(ptr) };
+    cstr.to_str()
+        .map(|s| s.to_owned())
+        .map_err(|e| format!("Invalid UTF-8 in {name}: {e}"))
+}
+
+fn write_c_buf(text: &str, buffer: *mut c_char, buffer_len: usize) -> usize {
+    if buffer.is_null() || buffer_len == 0 {
+        return 0;
+    }
+    let bytes = text.as_bytes();
+    let copy_len = bytes.len().min(buffer_len - 1);
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer as *mut u8, copy_len);
+        *buffer.add(copy_len) = 0;
+    }
+    copy_len
+}
+
+// ============================================================================
+// PART 1: REAL ON-DEVICE REMOTEPAIRING (SRP-6a + ChaCha20Poly1305 + Ed25519)
+// ============================================================================
+
+struct R6X9PairHandle {
+    state: Arc<AtomicI32>,
+    error_message: Arc<Mutex<String>>,
+    generated_pin: Arc<Mutex<String>>,
+    pin_tx: Mutex<Option<oneshot::Sender<String>>>,
+    cancel_tx: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+#[no_mangle]
+pub extern "C" fn r6x9_pair_start(
+    target_host: *const c_char,
+    target_port: u16,
+    pairing_output_path: *const c_char,
+    out_pair_handle: *mut *mut c_void,
+    out_listen_port: *mut u16,
+    out_service_id: *mut c_char,
+    service_id_len: usize,
+    out_txt_records: *mut c_char,
+    txt_records_len: usize,
+) -> i32 {
+    clear_last_error();
+    let _ = runtime();
+
+    if out_pair_handle.is_null() {
+        set_last_error("out_pair_handle is null");
+        return -1;
+    }
+
+    let output_path = match read_c_str(pairing_output_path, "pairing_output_path") {
+        Ok(p) => p,
+        Err(e) => {
+            set_last_error(e);
+            return -1;
+        }
+    };
+
+    let host_str = if target_host.is_null() {
+        String::new()
+    } else {
+        read_c_str(target_host, "target_host").unwrap_or_default()
+    };
+
+    let state = Arc::new(AtomicI32::new(PAIR_STATE_ADVERTISING));
+    let error_message = Arc::new(Mutex::new(String::new()));
+    let generated_pin = Arc::new(Mutex::new(String::new()));
+    let (pin_tx, pin_rx) = oneshot::channel::<String>();
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+
+    if target_port > 0 && !host_str.is_empty() {
+        // MODE A: Active RemotePairingClient connecting to discovered iOS `_remotepairing._tcp`
+        // or loopback endpoint (`10.7.0.3:<port>`) over r6x9Tunnel.
+        if !out_listen_port.is_null() {
+            unsafe { *out_listen_port = 0 };
+        }
+        write_c_buf("", out_service_id, service_id_len);
+        write_c_buf("", out_txt_records, txt_records_len);
+
+        let st = Arc::clone(&state);
+        let err_slot = Arc::clone(&error_message);
+
+        std::thread::spawn(move || {
+            let local_rt = match Builder::new_current_thread().enable_all().build() {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = format!("Failed to initialize pairing runtime: {e}");
+                    if let Ok(mut g) = err_slot.lock() {
+                        *g = msg.clone();
+                    }
+                    set_last_error(msg);
+                    st.store(PAIR_STATE_FAILED, Ordering::SeqCst);
+                    return;
+                }
+            };
+
+            local_rt.block_on(run_client_pairing_actor(
+                host_str,
+                target_port,
+                output_path,
+                pin_rx,
+                cancel_rx,
+                st,
+                err_slot,
+            ));
+        });
+    } else {
+        // MODE B: Real `_remotepairing-pairable-host._tcp` responder (`PairableHost`).
+        // Bind synchronously via std::net::TcpListener so we can immediately return the real
+        // TCP port, service identifier, and Apple mDNS TXT records to Swift for Bonjour publishing.
+        let std_listener = match std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+            Ok(l) => l,
+            Err(e) => {
+                set_last_error(format!(
+                    "Failed to bind local RemotePairing listener ({e}). Verify Wi-Fi and Local Network permission."
+                ));
+                return -2;
+            }
+        };
+        if let Err(e) = std_listener.set_nonblocking(true) {
+            set_last_error(format!("Failed to configure listener socket: {e}"));
+            return -2;
+        }
+        let bound_port = match std_listener.local_addr() {
+            Ok(addr) => addr.port(),
+            Err(e) => {
+                set_last_error(format!("Failed to query listener port: {e}"));
+                return -2;
+            }
+        };
+
+        let host_name = "r6x9";
+        let pairing_file = RpPairingFile::generate(host_name);
+        let host_info = PairableHostInfo::generate(host_name, "Mac17,7");
+        let service_id = pairing_file.identifier.clone();
+        let txt_lines = host_info
+            .mdns_txt_records(&service_id)
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        if !out_listen_port.is_null() {
+            unsafe { *out_listen_port = bound_port };
+        }
+        write_c_buf(&service_id, out_service_id, service_id_len);
+        write_c_buf(&txt_lines, out_txt_records, txt_records_len);
+
+        let st = Arc::clone(&state);
+        let err_slot = Arc::clone(&error_message);
+        let pin_slot = Arc::clone(&generated_pin);
+
+        std::thread::spawn(move || {
+            let local_rt = match Builder::new_current_thread().enable_all().build() {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = format!("Failed to start pairable-host runtime: {e}");
+                    if let Ok(mut g) = err_slot.lock() {
+                        *g = msg.clone();
+                    }
+                    set_last_error(msg);
+                    st.store(PAIR_STATE_FAILED, Ordering::SeqCst);
+                    return;
+                }
+            };
+
+            local_rt.block_on(run_pairable_host_actor(
+                std_listener,
+                pairing_file,
+                host_info,
+                output_path,
+                cancel_rx,
+                st,
+                err_slot,
+                pin_slot,
+            ));
+        });
+    }
+
+    let handle = Box::new(R6X9PairHandle {
+        state,
+        error_message,
+        generated_pin,
+        pin_tx: Mutex::new(Some(pin_tx)),
+        cancel_tx: Mutex::new(Some(cancel_tx)),
+    });
+    unsafe {
+        *out_pair_handle = Box::into_raw(handle) as *mut c_void;
+    }
+    0
+}
+
+async fn run_client_pairing_actor(
+    host_str: String,
+    target_port: u16,
+    output_path: String,
+    pin_rx: oneshot::Receiver<String>,
+    cancel_rx: oneshot::Receiver<()>,
+    state: Arc<AtomicI32>,
+    error_slot: Arc<Mutex<String>>,
+) {
+    let fail = |msg: String| {
+        if let Ok(mut g) = error_slot.lock() {
+            *g = msg.clone();
+        }
+        set_last_error(msg);
+        state.store(PAIR_STATE_FAILED, Ordering::SeqCst);
+    };
+
+    let ip_addr: IpAddr = match host_str.parse() {
+        Ok(ip) => ip,
+        Err(e) => {
+            fail(format!("Invalid RemotePairing host '{host_str}': {e}"));
+            return;
+        }
+    };
+
+    let connect_fut = tokio::time::timeout(
+        Duration::from_secs(12),
+        TcpStream::connect((ip_addr, target_port)),
+    );
+
+    let stream = tokio::select! {
+        _ = cancel_rx => {
+            fail("Pairing cancelled.".to_string());
+            return;
+        }
+        res = connect_fut => match res {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                fail(format!(
+                    "Cannot reach iOS RemotePairing endpoint ({host_str}:{target_port}): {e}. Ensure Wi-Fi is ON and r6x9Tunnel is active."
+                ));
+                return;
+            }
+            Err(_) => {
+                fail(format!(
+                    "Timed out connecting to iOS RemotePairing ({host_str}:{target_port}). Verify Wi-Fi and r6x9Tunnel are ON."
+                ));
+                return;
+            }
+        }
+    };
+
+    let socket = RpPairingSocket::new(stream);
+    let mut rpf = RpPairingFile::generate("r6x9-iOS");
+    let mut rpc = RemotePairingClient::new(socket, "r6x9-iOS");
+
+    let pin_rx_holder = Arc::new(tokio::sync::Mutex::new(Some(pin_rx)));
+    let state_for_cb = Arc::clone(&state);
+
+    let pair_result = tokio::time::timeout(
+        Duration::from_secs(180),
+        rpc.connect(&mut rpf, move || {
+            let holder = Arc::clone(&pin_rx_holder);
+            let st = Arc::clone(&state_for_cb);
+            async move {
+                st.store(PAIR_STATE_AWAITING_PIN, Ordering::SeqCst);
+                let maybe_rx = holder.lock().await.take();
+                let pin = match maybe_rx {
+                    Some(rx) => rx.await.unwrap_or_default(),
+                    None => String::new(),
+                };
+                st.store(PAIR_STATE_COMPLETING_HANDSHAKE, Ordering::SeqCst);
+                pin
+            }
+        }),
+    )
+    .await;
+
+    match pair_result {
+        Ok(Ok(())) => {
+            if let Err(e) = std::fs::write(&output_path, rpf.to_bytes()) {
+                fail(format!("Handshake succeeded but failed to save pairing record: {e}"));
+                return;
+            }
+            state.store(PAIR_STATE_VERIFIED, Ordering::SeqCst);
+        }
+        Ok(Err(e)) => {
+            let detail = format!("{e}");
+            if detail.to_lowercase().contains("rejected") || detail.to_lowercase().contains("auth") {
+                fail(format!(
+                    "Invalid 6-digit PIN or pairing rejected by iOS ({detail}). Tap Pair This iPhone to retry."
+                ));
+            } else {
+                fail(format!("RemotePairing SRP handshake failed: {detail}"));
+            }
+        }
+        Err(_) => {
+            fail("Pairing timed out waiting for 6-digit PIN confirmation.".to_string());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_pairable_host_actor(
+    std_listener: std::net::TcpListener,
+    mut pairing_file: RpPairingFile,
+    host_info: PairableHostInfo,
+    output_path: String,
+    cancel_rx: oneshot::Receiver<()>,
+    state: Arc<AtomicI32>,
+    error_slot: Arc<Mutex<String>>,
+    generated_pin_slot: Arc<Mutex<String>>,
+) {
+    let fail = |msg: String| {
+        if let Ok(mut g) = error_slot.lock() {
+            *g = msg.clone();
+        }
+        set_last_error(msg);
+        state.store(PAIR_STATE_FAILED, Ordering::SeqCst);
+    };
+
+    let listener = match TcpListener::from_std(std_listener) {
+        Ok(l) => l,
+        Err(e) => {
+            fail(format!("Failed to adopt TCP listener: {e}"));
+            return;
+        }
+    };
+
+    let accept_res = tokio::select! {
+        _ = cancel_rx => {
+            fail("Pairing cancelled.".to_string());
+            return;
+        }
+        res = tokio::time::timeout(Duration::from_secs(180), listener.accept()) => res,
+    };
+
+    let (stream, _peer_addr) = match accept_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
+            fail(format!("Bonjour listener accept failed: {e}"));
+            return;
+        }
+        Err(_) => {
+            fail(
+                "Timed out waiting for iOS to connect to _remotepairing-pairable-host._tcp. Ensure Wi-Fi is connected, Local Network permission is allowed, and r6x9Tunnel is ON."
+                    .to_string(),
+            );
+            return;
+        }
+    };
+
+    let socket = RpPairingSocket::new_device(stream);
+    let mut host = PairableHost::new(socket, host_info);
+
+    let st_cb = Arc::clone(&state);
+    let pin_cb = Arc::clone(&generated_pin_slot);
+
+    let accept_result = tokio::time::timeout(
+        Duration::from_secs(120),
+        host.accept(&mut pairing_file, move |pin| {
+            let st = Arc::clone(&st_cb);
+            let pslot = Arc::clone(&pin_cb);
+            async move {
+                if let Ok(mut g) = pslot.lock() {
+                    *g = pin;
+                }
+                st.store(PAIR_STATE_AWAITING_PIN, Ordering::SeqCst);
+            }
+        }),
+    )
+    .await;
+
+    match accept_result {
+        Ok(Ok(_peer_device)) => {
+            state.store(PAIR_STATE_COMPLETING_HANDSHAKE, Ordering::SeqCst);
+            if let Err(e) = std::fs::write(&output_path, pairing_file.to_bytes()) {
+                fail(format!("Failed to persist verified RpPairingFile: {e}"));
+                return;
+            }
+            state.store(PAIR_STATE_VERIFIED, Ordering::SeqCst);
+        }
+        Ok(Err(e)) => {
+            fail(format!("iOS PairableHost SRP handshake failed: {e}"));
+        }
+        Err(_) => {
+            fail("Timed out completing iOS SRP pairing handshake.".to_string());
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn r6x9_pair_submit_pin(pair_handle: *mut c_void, pin: *const c_char) -> i32 {
+    clear_last_error();
+    if pair_handle.is_null() {
+        set_last_error("No active pairing session. Tap Pair This iPhone first.");
+        return -1;
+    }
+
+    let pin_str = match read_c_str(pin, "pin") {
+        Ok(p) => p.trim().to_string(),
+        Err(e) => {
+            set_last_error(e);
+            return -1;
+        }
+    };
+
+    if pin_str.len() != 6 || !pin_str.chars().all(|c| c.is_ascii_digit()) {
+        set_last_error("Pairing PIN must be a 6-digit numeric code.");
+        return -2;
+    }
+
+    let handle = unsafe { &*(pair_handle as *const R6X9PairHandle) };
+    let maybe_tx = handle.pin_tx.lock().ok().and_then(|mut g| g.take());
+
+    match maybe_tx {
+        Some(tx) => {
+            handle
+                .state
+                .store(PAIR_STATE_COMPLETING_HANDSHAKE, Ordering::SeqCst);
+            if tx.send(pin_str).is_err() {
+                set_last_error("Pairing handshake is no longer waiting for a PIN.");
+                return -3;
+            }
+            0
+        }
+        None => {
+            set_last_error("PIN already submitted or pairing session is in pairable-host mode.");
+            -4
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn r6x9_pair_poll_state(pair_handle: *mut c_void) -> i32 {
+    if pair_handle.is_null() {
+        return PAIR_STATE_IDLE;
+    }
+    let handle = unsafe { &*(pair_handle as *const R6X9PairHandle) };
+    let st = handle.state.load(Ordering::SeqCst);
+    if st == PAIR_STATE_FAILED {
+        if let Ok(g) = handle.error_message.lock() {
+            if !g.is_empty() {
+                set_last_error(g.clone());
+            }
+        }
+    }
+    st
+}
+
+#[no_mangle]
+pub extern "C" fn r6x9_pair_copy_generated_pin(
+    pair_handle: *mut c_void,
+    buffer: *mut c_char,
+    buffer_len: usize,
+) -> usize {
+    if pair_handle.is_null() {
+        return 0;
+    }
+    let handle = unsafe { &*(pair_handle as *const R6X9PairHandle) };
+    let pin = handle
+        .generated_pin
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    write_c_buf(&pin, buffer, buffer_len)
+}
+
+#[no_mangle]
+pub extern "C" fn r6x9_pair_cancel(pair_handle: *mut c_void) {
+    if pair_handle.is_null() {
+        return;
+    }
+    let handle = unsafe { Box::from_raw(pair_handle as *mut R6X9PairHandle) };
+    if let Ok(mut g) = handle.cancel_tx.lock() {
+        if let Some(tx) = g.take() {
+            let _ = tx.send(());
+        }
+    }
+    if let Ok(mut g) = handle.pin_tx.lock() {
+        let _ = g.take();
+    }
+}
+
+// ============================================================================
+// PART 2: VALIDATION & LIVE iOS 17-26 RSD/DVT LOCATION SIMULATION ACTOR
+// ============================================================================
+
+enum LoadedPairingKind {
+    RemotePairing(RpPairingFile),
+    Lockdown(PairingFile),
+}
+
+fn load_any_real_pairing(path: &str) -> Result<LoadedPairingKind, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("Pairing record not found or unreadable ({e})."))?;
+
+    if let Ok(rpf) = RpPairingFile::from_bytes(&bytes) {
+        return Ok(LoadedPairingKind::RemotePairing(rpf));
+    }
+    if let Ok(pf) = PairingFile::from_bytes(&bytes) {
+        return Ok(LoadedPairingKind::Lockdown(pf));
+    }
+
+    Err(
+        "Unrecognized pairing record format. Complete On-Device Pairing to generate a genuine iOS pairing record."
+            .to_string(),
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn r6x9_validate_pairing(pairing_path: *const c_char) -> i32 {
+    clear_last_error();
+    let _ = runtime();
+
+    let path = match read_c_str(pairing_path, "pairing_path") {
+        Ok(p) => p,
+        Err(e) => {
+            set_last_error(e);
+            return -1;
+        }
+    };
+
+    match load_any_real_pairing(&path) {
+        Ok(_) => 0,
+        Err(e) => {
+            set_last_error(e);
+            -2
+        }
+    }
+}
+
+enum SimCommand {
+    Set {
+        latitude: f64,
+        longitude: f64,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Clear {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
+}
+
+struct R6X9SessionHandle {
+    tx: mpsc::Sender<SimCommand>,
+}
+
+#[no_mangle]
+pub extern "C" fn r6x9_session_open(
+    pairing_path: *const c_char,
+    host_ip: *const c_char,
+    remote_pairing_port: u16,
+    out_handle: *mut *mut c_void,
+) -> i32 {
+    clear_last_error();
+    if out_handle.is_null() {
+        set_last_error("out_handle pointer is null");
+        return -1;
+    }
+
+    let path = match read_c_str(pairing_path, "pairing_path") {
+        Ok(p) => p,
+        Err(e) => {
+            set_last_error(e);
+            return -1;
+        }
+    };
+
+    let host_str = match read_c_str(host_ip, "host_ip") {
+        Ok(h) => h,
+        Err(e) => {
+            set_last_error(e);
+            return -1;
+        }
+    };
+
+    let ip_addr: IpAddr = match host_str.parse() {
+        Ok(ip) => ip,
+        Err(e) => {
+            set_last_error(format!("Invalid host IP '{host_str}': {e}"));
+            return -2;
+        }
+    };
+
+    let loaded_pairing = match load_any_real_pairing(&path) {
+        Ok(lp) => lp,
+        Err(e) => {
+            set_last_error(e);
+            return -3;
+        }
+    };
+
+    let rt = runtime();
+    let (tx, rx) = mpsc::channel::<SimCommand>(32);
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
+
+    std::thread::spawn(move || {
+        let local_rt = match Builder::new_current_thread().enable_all().build() {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = ready_tx.send(Err(format!("Failed to start session runtime: {e}")));
+                return;
+            }
+        };
+        local_rt.block_on(run_session_actor(
+            ip_addr,
+            remote_pairing_port,
+            loaded_pairing,
+            rx,
+            ready_tx,
+        ));
+    });
+
+    match rt.block_on(ready_rx) {
+        Ok(Ok(())) => {
+            let boxed = Box::new(R6X9SessionHandle { tx });
+            unsafe {
+                *out_handle = Box::into_raw(boxed) as *mut c_void;
+            }
+            0
+        }
+        Ok(Err(err_msg)) => {
+            set_last_error(err_msg);
+            -4
+        }
+        Err(_) => {
+            set_last_error("RSD actor task terminated unexpectedly during handshake.");
+            -5
+        }
+    }
+}
+
+async fn run_session_actor(
+    ip_addr: IpAddr,
+    remote_pairing_port: u16,
+    loaded_pairing: LoadedPairingKind,
+    rx: mpsc::Receiver<SimCommand>,
+    ready_tx: oneshot::Sender<Result<(), String>>,
+) {
+    let mut adapter_handle = match loaded_pairing {
+        LoadedPairingKind::RemotePairing(mut rpf) => {
+            if remote_pairing_port == 0 {
+                let _ = ready_tx.send(Err(
+                    "iOS _remotepairing._tcp service not discovered on local Wi-Fi. Ensure Wi-Fi and r6x9Tunnel are ON."
+                        .to_string(),
+                ));
+                return;
+            }
+
+            let stream = match tokio::time::timeout(
+                Duration::from_secs(12),
+                TcpStream::connect((ip_addr, remote_pairing_port)),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    let _ = ready_tx.send(Err(format!(
+                        "Failed to reach iOS RemotePairing ({ip_addr}:{remote_pairing_port}): {e}. Check Wi-Fi and r6x9Tunnel."
+                    )));
+                    return;
+                }
+                Err(_) => {
+                    let _ = ready_tx.send(Err(
+                        "Timed out connecting to iOS RemotePairing service.".to_string(),
+                    ));
+                    return;
+                }
+            };
+
+            let socket = RpPairingSocket::new(stream);
+            let mut rpc = RemotePairingClient::new(socket, "r6x9-iOS");
+            if let Err(e) = tokio::time::timeout(
+                Duration::from_secs(12),
+                rpc.connect(&mut rpf, || async { String::new() }),
+            )
+            .await
+            .map_err(|_| "Timed out verifying RemotePairing record.".to_string())
+            .and_then(|r| r.map_err(|e| format!("RemotePairing pair-verify failed ({e}). Re-pair this iPhone.")))
+            {
+                let _ = ready_tx.send(Err(e));
+                return;
+            }
+
+            let tunnel_port = match rpc.create_tcp_listener().await {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!(
+                        "Failed to request iOS CDTunnel listener ({e})."
+                    )));
+                    return;
+                }
+            };
+
+            let tunnel_stream = match tokio::time::timeout(
+                Duration::from_secs(10),
+                TcpStream::connect((ip_addr, tunnel_port)),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    let _ = ready_tx.send(Err(format!("CDTunnel TCP connect failed: {e}")));
+                    return;
+                }
+                Err(_) => {
+                    let _ = ready_tx.send(Err("Timed out connecting to CDTunnel port.".to_string()));
+                    return;
+                }
+            };
+
+            let tunnel = match tokio::time::timeout(
+                Duration::from_secs(12),
+                connect_tls_psk_tunnel_native(tunnel_stream, rpc.encryption_key()),
+            )
+            .await
+            {
+                Ok(Ok(t)) => t,
+                Ok(Err(e)) => {
+                    let _ = ready_tx.send(Err(format!("TLS-PSK CDTunnel handshake failed: {e}")));
+                    return;
+                }
+                Err(_) => {
+                    let _ = ready_tx.send(Err("Timed out during TLS-PSK CDTunnel handshake.".to_string()));
+                    return;
+                }
+            };
+
+            let client_ip: IpAddr = match tunnel.info.client_address.parse() {
+                Ok(ip) => ip,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("Invalid CDTunnel client IP: {e}")));
+                    return;
+                }
+            };
+            let server_ip: IpAddr = match tunnel.info.server_address.parse() {
+                Ok(ip) => ip,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("Invalid CDTunnel server IP: {e}")));
+                    return;
+                }
+            };
+            let rsd_port = tunnel.info.server_rsd_port;
+            let raw_stream = tunnel.into_inner();
+            let adapter = Adapter::new(Box::new(raw_stream), client_ip, server_ip);
+            (adapter.to_async_handle(), rsd_port)
+        }
+        LoadedPairingKind::Lockdown(pairing_file) => {
+            let provider = TcpProvider {
+                addr: ip_addr,
+                scope_id: None,
+                pairing_file,
+                label: "r6x9".to_string(),
+            };
+
+            let proxy = match tokio::time::timeout(
+                Duration::from_secs(12),
+                CoreDeviceProxy::connect(&provider),
+            )
+            .await
+            {
+                Ok(Ok(p)) => p,
+                Ok(Err(e)) => {
+                    let _ = ready_tx.send(Err(format!(
+                        "CoreDeviceProxy connect failed ({e}). Ensure r6x9Tunnel VPN is ON and Developer Mode is enabled."
+                    )));
+                    return;
+                }
+                Err(_) => {
+                    let _ = ready_tx.send(Err(
+                        "Timed out connecting to lockdownd/CoreDeviceProxy (10.7.0.3:62078). Turn ON r6x9Tunnel first."
+                            .to_string(),
+                    ));
+                    return;
+                }
+            };
+
+            let rsd_port = proxy.tunnel_info().server_rsd_port;
+            let adapter = match proxy.create_software_tunnel() {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("Failed to create software tunnel: {e}")));
+                    return;
+                }
+            };
+            (adapter.to_async_handle(), rsd_port)
+        }
+    };
+
+    let rsd_port = adapter_handle.1;
+    let rsd_stream = match tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter_handle.0.connect(rsd_port),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            let _ = ready_tx.send(Err(format!("RSD tunnel connect failed: {e}")));
+            return;
+        }
+        Err(_) => {
+            let _ = ready_tx.send(Err("Timed out connecting to RSD service.".to_string()));
+            return;
+        }
+    };
+
+    let mut handshake = match tokio::time::timeout(
+        Duration::from_secs(10),
+        RsdHandshake::new(rsd_stream),
+    )
+    .await
+    {
+        Ok(Ok(h)) => h,
+        Ok(Err(e)) => {
+            let _ = ready_tx.send(Err(format!("RSD handshake failed: {e}")));
+            return;
+        }
+        Err(_) => {
+            let _ = ready_tx.send(Err("Timed out during RSD handshake.".to_string()));
+            return;
+        }
+    };
+
+    let mut remote_server = match tokio::time::timeout(
+        Duration::from_secs(10),
+        RemoteServerClient::connect_rsd(&mut adapter_handle.0, &mut handshake),
+    )
+    .await
+    {
+        Ok(Ok(rs)) => rs,
+        Ok(Err(e)) => {
+            let _ = ready_tx.send(Err(format!(
+                "DVT RemoteServer unavailable ({e}). Enable Developer Mode and verify Developer Disk Image is mounted."
+            )));
+            return;
+        }
+        Err(_) => {
+            let _ = ready_tx.send(Err(
+                "Timed out connecting to DVT RemoteServer over RSD.".to_string(),
+            ));
+            return;
+        }
+    };
+
+    if let Err(e) = remote_server.read_message(0).await {
+        let _ = ready_tx.send(Err(format!("DVT handshake read failed: {e}")));
+        return;
+    }
+
+    let mut loc_client = match LocationSimulationClient::new(&mut remote_server).await {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ready_tx.send(Err(format!(
+                "LocationSimulation channel failed ({e}). Verify Developer Mode is ON."
+            )));
+            return;
+        }
+    };
+
+    let _ = ready_tx.send(Ok(()));
+    drive_location_loop(&mut loc_client, rx).await;
+}
+
+async fn drive_location_loop<R: idevice::ReadWrite>(
+    loc_client: &mut LocationSimulationClient<'_, R>,
+    mut rx: mpsc::Receiver<SimCommand>,
+) {
+    while let Some(cmd) = rx.recv().await {
+        match cmd {
+            SimCommand::Set {
+                latitude,
+                longitude,
+                reply,
+            } => {
+                let res = loc_client
+                    .set(latitude, longitude)
+                    .await
+                    .map_err(|e| format!("LocationSimulation set failed: {e}"));
+                let _ = reply.send(res);
+            }
+            SimCommand::Clear { reply } => {
+                let res = loc_client
+                    .clear()
+                    .await
+                    .map_err(|e| format!("LocationSimulation clear failed: {e}"));
+                let _ = reply.send(res);
+            }
+            SimCommand::Shutdown { reply } => {
+                let _ = loc_client.clear().await;
+                let _ = reply.send(());
+                break;
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn r6x9_set_location(
+    handle: *mut c_void,
+    latitude: f64,
+    longitude: f64,
+) -> i32 {
+    clear_last_error();
+    if handle.is_null() {
+        set_last_error("Session handle is null");
+        return -1;
+    }
+
+    let session = unsafe { &*(handle as *const R6X9SessionHandle) };
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let rt = runtime();
+
+    if rt
+        .block_on(session.tx.send(SimCommand::Set {
+            latitude,
+            longitude,
+            reply: reply_tx,
+        }))
+        .is_err()
+    {
+        set_last_error("RSD location session channel closed.");
+        return -2;
+    }
+
+    match rt.block_on(async { tokio::time::timeout(Duration::from_secs(6), reply_rx).await }) {
+        Ok(Ok(Ok(()))) => 0,
+        Ok(Ok(Err(e))) => {
+            set_last_error(e);
+            -3
+        }
+        Ok(Err(_)) => {
+            set_last_error("RSD location session dropped reply.");
+            -4
+        }
+        Err(_) => {
+            set_last_error("Timed out pushing coordinate to iOS LocationSimulation.");
+            -5
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn r6x9_clear_location(handle: *mut c_void) -> i32 {
+    clear_last_error();
+    if handle.is_null() {
+        return 0;
+    }
+
+    let session = unsafe { &*(handle as *const R6X9SessionHandle) };
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let rt = runtime();
+
+    if rt
+        .block_on(session.tx.send(SimCommand::Clear { reply: reply_tx }))
+        .is_err()
+    {
+        return -1;
+    }
+
+    match rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), reply_rx).await }) {
+        Ok(Ok(Ok(()))) => 0,
+        Ok(Ok(Err(e))) => {
+            set_last_error(e);
+            -2
+        }
+        _ => -3,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn r6x9_session_close(handle: *mut c_void) {
+    if handle.is_null() {
+        return;
+    }
+    let session = unsafe { Box::from_raw(handle as *mut R6X9SessionHandle) };
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let rt = runtime();
+    if rt
+        .block_on(session.tx.send(SimCommand::Shutdown { reply: reply_tx }))
+        .is_ok()
+    {
+        let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), reply_rx).await });
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn r6x9_copy_last_error(buffer: *mut c_char, buffer_len: usize) -> usize {
+    let msg = last_error_lock()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    write_c_buf(&msg, buffer, buffer_len)
+}

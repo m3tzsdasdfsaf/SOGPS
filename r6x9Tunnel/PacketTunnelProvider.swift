@@ -1,0 +1,309 @@
+import Foundation
+import Network
+import NetworkExtension
+import os
+
+/// Local on-device Loopback + Anti-Snapback `NEPacketTunnelProvider` (`r6x9Tunnel`).
+///
+/// - Configures local virtual interface `10.7.0.1` / `255.255.255.0`.
+/// - Reflects `10.7.0.1 <-> 10.7.0.3` loopback packets back to the iPhone's own stack
+///   so `r6x9RustCore` can connect to on-device RemotePairing / lockdownd / RSD services.
+/// - Pre-resolves Apple location verification domains into `blockedIPs` & `blockedSubnets`
+///   and blocks both DNS queries (`DNS BLOCKED`) and direct IP packets (`IP BLOCKED`)
+///   while leaving all other device internet traffic flowing natively.
+public final class PacketTunnelProvider: NEPacketTunnelProvider {
+    private let packetQueue = DispatchQueue(label: "com.r6x9.tunnel.packets", qos: .userInitiated)
+    private let statsLock = NSLock()
+    private let logger = Logger(subsystem: R6X9Constants.tunnelBundleIdentifier, category: "r6x9Tunnel")
+
+    private let matcher = R6X9DomainMatcher()
+    private var upstreamDNSSession: NWUDPSession?
+    private var pendingDNSQueries: [UInt16: Data] = [:]
+    private let pendingLock = NSLock()
+
+    private var dnsBlockedCount: Int = 0
+    private var ipBlockedCount: Int = 0
+    private var dnsForwardedCount: Int = 0
+    private var resolvedBlockedIPCount: Int = 0
+    private var isStopping: Bool = false
+    private var loggedLoopbackHandshake: Bool = false
+
+    private let localTunnelIP: UInt32 = R6X9DNSPacketCodec.ipv4HostOrder(from: R6X9Constants.tunnelLocalIP)
+    private let loopbackPeerIP: UInt32 = R6X9DNSPacketCodec.ipv4HostOrder(from: R6X9Constants.tunnelLoopbackPeerIP)
+
+    public override func startTunnel(
+        options: [String: NSObject]?,
+        completionHandler: @escaping (Error?) -> Void
+    ) {
+        isStopping = false
+        loggedLoopbackHandshake = false
+
+        let domains = R6X9SharedDefaults.shared.blockedDomains
+        matcher.updatePatterns(domains)
+
+        packetQueue.async { [weak self] in
+            guard let self else {
+                completionHandler(nil)
+                return
+            }
+
+            let resolved = self.matcher.preResolveBlockedDomains()
+            self.statsLock.lock()
+            self.resolvedBlockedIPCount = resolved.ips.count
+            self.dnsBlockedCount = 0
+            self.ipBlockedCount = 0
+            self.dnsForwardedCount = 0
+            self.statsLock.unlock()
+
+            let settings = self.buildTunnelNetworkSettings(blockedSubnets: resolved.subnets)
+            self.setTunnelNetworkSettings(settings) { [weak self] error in
+                guard let self else {
+                    completionHandler(error)
+                    return
+                }
+                if let error {
+                    self.logger.error("setTunnelNetworkSettings failed: \(error.localizedDescription)")
+                    completionHandler(error)
+                    return
+                }
+
+                self.setupUpstreamDNSSession()
+                self.publishStats(isRunning: true)
+                R6X9SharedDefaults.shared.appendTunnelLog(
+                    action: "TUNNEL UP",
+                    target: "\(R6X9Constants.tunnelLocalIP)/24 (\(resolved.ips.count) IPs cached)"
+                )
+
+                self.readLoop()
+                completionHandler(nil)
+            }
+        }
+    }
+
+    public override func stopTunnel(
+        with reason: NEProviderStopReason,
+        completionHandler: @escaping () -> Void
+    ) {
+        isStopping = true
+        upstreamDNSSession?.cancel()
+        upstreamDNSSession = nil
+
+        pendingLock.lock()
+        pendingDNSQueries.removeAll()
+        pendingLock.unlock()
+
+        publishStats(isRunning: false)
+        R6X9SharedDefaults.shared.appendTunnelLog(action: "TUNNEL DOWN", target: "Reason \(reason.rawValue)")
+        completionHandler()
+    }
+
+    public override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
+        if let command = String(data: messageData, encoding: .utf8), command == "RELOAD_RULES" {
+            matcher.updatePatterns(R6X9SharedDefaults.shared.blockedDomains)
+            packetQueue.async { [weak self] in
+                guard let self else { return }
+                let resolved = self.matcher.preResolveBlockedDomains()
+                self.statsLock.lock()
+                self.resolvedBlockedIPCount = resolved.ips.count
+                self.statsLock.unlock()
+                self.publishStats(isRunning: true)
+            }
+            completionHandler?(Data("OK".utf8))
+            return
+        }
+        completionHandler?(nil)
+    }
+
+    private func buildTunnelNetworkSettings(blockedSubnets: [R6X9IPv4Subnet]) -> NEPacketTunnelNetworkSettings {
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: R6X9Constants.tunnelLocalIP)
+        settings.mtu = NSNumber(value: R6X9Constants.tunnelMTU)
+
+        let ipv4 = NEIPv4Settings(
+            addresses: [R6X9Constants.tunnelLocalIP],
+            subnetMasks: [R6X9Constants.tunnelSubnetMask]
+        )
+
+        var includedRoutes: [NEIPv4Route] = [
+            NEIPv4Route(
+                destinationAddress: R6X9Constants.tunnelSubnetAddress,
+                subnetMask: R6X9Constants.tunnelSubnetMask
+            )
+        ]
+
+        for subnet in blockedSubnets {
+            includedRoutes.append(
+                NEIPv4Route(
+                    destinationAddress: subnet.networkAddressString,
+                    subnetMask: subnet.subnetMaskString
+                )
+            )
+        }
+
+        ipv4.includedRoutes = includedRoutes
+        settings.ipv4Settings = ipv4
+
+        let dns = NEDNSSettings(servers: [R6X9Constants.tunnelVirtualDNSIP])
+        dns.matchDomains = [""]
+        settings.dnsSettings = dns
+
+        return settings
+    }
+
+    private func readLoop() {
+        packetFlow.readPackets { [weak self] packets, protocols in
+            guard let self, !self.isStopping else { return }
+
+            self.packetQueue.async {
+                for idx in 0..<packets.count {
+                    let proto = idx < protocols.count ? protocols[idx] : NSNumber(value: AF_INET)
+                    self.handlePacket(packets[idx], protocolFamily: proto)
+                }
+            }
+
+            self.readLoop()
+        }
+    }
+
+    private func handlePacket(_ packet: Data, protocolFamily: NSNumber) {
+        guard protocolFamily.int32Value == AF_INET,
+              let parsed = R6X9DNSPacketCodec.parseIPv4(packet) else {
+            return
+        }
+
+        // 0. On-Device Loopback Reflection (10.7.0.1 <-> 10.7.0.3)
+        let isLoopbackForward = (parsed.sourceIP == localTunnelIP && parsed.destinationIP == loopbackPeerIP)
+        let isLoopbackReturn = (parsed.sourceIP == loopbackPeerIP && parsed.destinationIP == localTunnelIP)
+        if isLoopbackForward || isLoopbackReturn {
+            if let reflected = R6X9DNSPacketCodec.swapLoopbackIPs(packet) {
+                packetFlow.writePackets([reflected], withProtocols: [NSNumber(value: AF_INET)])
+                if isLoopbackForward && !loggedLoopbackHandshake {
+                    loggedLoopbackHandshake = true
+                    R6X9SharedDefaults.shared.appendTunnelLog(
+                        action: "LOOPBACK",
+                        target: "\(R6X9Constants.tunnelLoopbackPeerIP) <-> iOS RSD/Pairing"
+                    )
+                }
+            }
+            return
+        }
+
+        // 1. IP-Level Blocking
+        if matcher.isIPBlocked(parsed.destinationIP) {
+            let ipStr = R6X9DomainMatcher.ipv4String(from: parsed.destinationIP)
+            recordIPBlocked(ipStr)
+            return
+        }
+
+        // 2. DNS-Level Inspection (UDP port 53)
+        if parsed.protocolNumber == R6X9DNSPacketCodec.protoUDP,
+           parsed.destinationPort == R6X9DNSPacketCodec.dnsPort,
+           let dnsPayload = parsed.udpPayload,
+           dnsPayload.count >= 12 {
+
+            if let domain = R6X9DNSPacketCodec.extractQueryDomain(from: dnsPayload),
+               matcher.isDomainBlocked(domain) {
+                if let blockedDNS = R6X9DNSPacketCodec.blockedReply(for: dnsPayload),
+                   let responsePacket = R6X9DNSPacketCodec.swapResponse(
+                       originalPacket: packet,
+                       dnsResponsePayload: blockedDNS
+                   ) {
+                    packetFlow.writePackets([responsePacket], withProtocols: [NSNumber(value: AF_INET)])
+                    recordDNSBlocked(domain)
+                }
+                return
+            }
+
+            forwardDNSUpstream(originalPacket: packet, dnsPayload: dnsPayload)
+        }
+    }
+
+    private func setupUpstreamDNSSession() {
+        upstreamDNSSession?.cancel()
+        let endpoint = NWHostEndpoint(hostname: R6X9Constants.upstreamDNSPrimary, port: "53")
+        let session = createUDPSession(to: endpoint, from: nil)
+        session.setReadHandler({ [weak self] datagrams, error in
+            guard let self, error == nil, let datagrams else { return }
+            self.packetQueue.async {
+                for dnsReply in datagrams {
+                    self.deliverUpstreamDNSReply(dnsReply)
+                }
+            }
+        }, maxDatagrams: 32)
+        upstreamDNSSession = session
+    }
+
+    private func forwardDNSUpstream(originalPacket: Data, dnsPayload: Data) {
+        guard dnsPayload.count >= 2 else { return }
+        let txID = (UInt16(dnsPayload[dnsPayload.startIndex]) << 8) | UInt16(dnsPayload[dnsPayload.startIndex + 1])
+
+        pendingLock.lock()
+        if pendingDNSQueries.count > 256 {
+            pendingDNSQueries.removeAll()
+        }
+        pendingDNSQueries[txID] = originalPacket
+        pendingLock.unlock()
+
+        if upstreamDNSSession == nil || upstreamDNSSession?.state == .failed || upstreamDNSSession?.state == .cancelled {
+            setupUpstreamDNSSession()
+        }
+
+        upstreamDNSSession?.writeDatagram(dnsPayload) { _ in }
+
+        statsLock.lock()
+        dnsForwardedCount += 1
+        let shouldPublish = (dnsForwardedCount % 10 == 0)
+        statsLock.unlock()
+        if shouldPublish {
+            publishStats(isRunning: true)
+        }
+    }
+
+    private func deliverUpstreamDNSReply(_ dnsReply: Data) {
+        guard dnsReply.count >= 2 else { return }
+        let txID = (UInt16(dnsReply[dnsReply.startIndex]) << 8) | UInt16(dnsReply[dnsReply.startIndex + 1])
+
+        pendingLock.lock()
+        let originalPacket = pendingDNSQueries.removeValue(forKey: txID)
+        pendingLock.unlock()
+
+        guard let originalPacket,
+              let responsePacket = R6X9DNSPacketCodec.swapResponse(
+                  originalPacket: originalPacket,
+                  dnsResponsePayload: dnsReply
+              ) else {
+            return
+        }
+
+        packetFlow.writePackets([responsePacket], withProtocols: [NSNumber(value: AF_INET)])
+    }
+
+    private func recordDNSBlocked(_ domain: String) {
+        statsLock.lock()
+        dnsBlockedCount += 1
+        statsLock.unlock()
+        R6X9SharedDefaults.shared.appendTunnelLog(action: "DNS BLOCKED", target: domain)
+        publishStats(isRunning: true)
+    }
+
+    private func recordIPBlocked(_ ip: String) {
+        statsLock.lock()
+        ipBlockedCount += 1
+        statsLock.unlock()
+        R6X9SharedDefaults.shared.appendTunnelLog(action: "IP BLOCKED", target: ip)
+        publishStats(isRunning: true)
+    }
+
+    private func publishStats(isRunning: Bool) {
+        statsLock.lock()
+        let snapshot = R6X9TunnelStats(
+            isRunning: isRunning,
+            dnsBlockedCount: dnsBlockedCount,
+            ipBlockedCount: ipBlockedCount,
+            dnsForwardedCount: dnsForwardedCount,
+            resolvedBlockedIPCount: resolvedBlockedIPCount,
+            lastUpdated: Date()
+        )
+        statsLock.unlock()
+        R6X9SharedDefaults.shared.tunnelStats = snapshot
+    }
+}

@@ -1,0 +1,327 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// Engine diagnostics & real On-Device RemotePairing sheet for `r6x9`.
+public struct R6X9EngineDetailsSheet: View {
+    @EnvironmentObject private var appState: R6X9AppState
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var pinInput: String = ""
+    @State private var showFallbackImporter: Bool = false
+    @State private var fallbackMessage: String?
+
+    public init() {}
+
+    public var body: some View {
+        NavigationStack {
+            ZStack {
+                R6X9Theme.background.ignoresSafeArea()
+
+                ScrollView {
+                    VStack(spacing: 16) {
+                        onDevicePairingCard
+                        accessoryEngineCard
+                        backgroundExecutionCard
+                    }
+                    .padding(16)
+                }
+            }
+            .navigationTitle("r6x9 Engines & Pairing")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                        .foregroundStyle(R6X9Theme.accentBright)
+                }
+            }
+            .fileImporter(
+                isPresented: $showFallbackImporter,
+                allowedContentTypes: [.data, .propertyList, .xml, .item],
+                allowsMultipleSelection: false
+            ) { result in
+                if case .success(let urls) = result, let url = urls.first {
+                    do {
+                        try appState.deviceEngine.pairing.importVerifiedPairingFallback(from: url)
+                        fallbackMessage = "Verified pairing record loaded."
+                    } catch {
+                        fallbackMessage = error.localizedDescription
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - On-Device RemotePairing Card
+
+    private var onDevicePairingCard: some View {
+        let engine = appState.deviceEngine
+        let pairing = engine.pairing
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("On-Device RemotePairing", systemImage: "link.circle.fill")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                Spacer()
+                Text(pairing.stage.rawValue)
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundStyle(stageColor(pairing.stage))
+            }
+
+            // Live 5-step pipeline indicator
+            pairingPipelineBar(current: pairing.stage)
+
+            infoRow("Native Core", engine.backendLabel)
+            infoRow("Wi-Fi Local Network", pairing.isWiFiConnected ? "Connected" : "Off (Wi-Fi Required)")
+            infoRow("r6x9Tunnel Loopback", appState.tunnelManager.connectionState.rawValue)
+            infoRow("Pairing Record", pairing.pairingRecordKind)
+            if let endpoint = pairing.discoveredRemotePairing {
+                infoRow("Bonjour Endpoint", "\(endpoint.hostIP):\(endpoint.port)")
+            } else if pairing.isBonjourAdvertising {
+                infoRow("Bonjour Host Port", ":\(pairing.advertisedPort)")
+            }
+            infoRow("RSD Coordinate Pushes", "\(engine.pushCount)")
+
+            Text(pairing.statusMessage)
+                .font(.caption)
+                .foregroundStyle(pairing.stage == .failed ? R6X9Theme.statusDanger : .white.opacity(0.8))
+
+            // Primary CTA: Pair This iPhone (On-Device)
+            HStack(spacing: 8) {
+                Button {
+                    Task { await appState.pairThisDevice() }
+                } label: {
+                    HStack(spacing: 8) {
+                        if pairing.isPairingInProgress {
+                            ProgressView()
+                                .tint(.white)
+                                .scaleEffect(0.85)
+                        } else {
+                            Image(systemName: pairing.isPaired ? "arrow.clockwise.circle.fill" : "iphone.radiowaves.left.and.right")
+                        }
+                        Text(pairing.isPaired ? "Re-Pair This iPhone (On-Device)" : "Pair This iPhone (On-Device)")
+                            .font(.caption.bold())
+                    }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(
+                        LinearGradient(
+                            colors: [R6X9Theme.accent, R6X9Theme.accentBright],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        ),
+                        in: RoundedRectangle(cornerRadius: 12)
+                    )
+                }
+                .disabled(pairing.isPairingInProgress)
+
+                if pairing.isPairingInProgress {
+                    Button {
+                        pairing.cancelActivePairing()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.bold())
+                            .foregroundStyle(.white)
+                            .padding(12)
+                            .background(R6X9Theme.statusDanger.opacity(0.85), in: RoundedRectangle(cornerRadius: 12))
+                    }
+                    .accessibilityLabel("Cancel Pairing")
+                } else if pairing.isPaired {
+                    Button(role: .destructive) {
+                        pairing.deletePairingRecord()
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.caption.bold())
+                            .foregroundStyle(.white)
+                            .padding(12)
+                            .background(R6X9Theme.statusDanger.opacity(0.8), in: RoundedRectangle(cornerRadius: 12))
+                    }
+                    .accessibilityLabel("Delete Pairing Record")
+                }
+            }
+
+            // Displayed when PairableHost generates a real SRP PIN for the user to type into iOS
+            if !pairing.generatedHostPIN.isEmpty && pairing.stage == .awaitingPIN {
+                VStack(spacing: 4) {
+                    Text("ENTER THIS PIN ON THE iOS PROMPT")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(R6X9Theme.accentBright)
+                    Text(pairing.generatedHostPIN)
+                        .font(.system(size: 28, weight: .heavy, design: .monospaced))
+                        .tracking(6)
+                        .foregroundStyle(.white)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(R6X9Theme.accent.opacity(0.25), in: RoundedRectangle(cornerRadius: 12))
+            }
+
+            // In-app 6-digit PIN entry (always available even if notifications are denied)
+            if pairing.stage == .awaitingPIN || pairing.stage == .advertisingBonjour || pairing.stage == .completingHandshake {
+                HStack(spacing: 8) {
+                    TextField("Enter 6-digit iOS PIN", text: $pinInput)
+                        .keyboardType(.numberPad)
+                        .textFieldStyle(.roundedBorder)
+
+                    Button("Verify PIN") {
+                        pairing.submitPairingPIN(pinInput)
+                        pinInput = ""
+                    }
+                    .font(.caption.bold())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(R6X9Theme.accentBright, in: RoundedRectangle(cornerRadius: 8))
+                    .disabled(pinInput.trimmingCharacters(in: .whitespaces).count != 6)
+                }
+            }
+
+            if let fallbackMessage {
+                Text(fallbackMessage)
+                    .font(.caption2)
+                    .foregroundStyle(R6X9Theme.accentBright)
+            }
+
+            // Subtle secondary fallback link (not part of the primary on-device flow)
+            HStack {
+                Spacer()
+                Button("Advanced: Use Existing Pairing File…") {
+                    showFallbackImporter = true
+                }
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.white.opacity(0.45))
+            }
+        }
+        .padding(14)
+        .background(R6X9Theme.surface, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func pairingPipelineBar(current: R6X9PairingStage) -> some View {
+        let steps: [(String, R6X9PairingStage)] = [
+            ("Tunnel", .startingTunnel),
+            ("Bonjour", .advertisingBonjour),
+            ("PIN", .awaitingPIN),
+            ("SRP", .completingHandshake),
+            ("Verified", .verified)
+        ]
+        let currentRank = stageRank(current)
+
+        return HStack(spacing: 4) {
+            ForEach(Array(steps.enumerated()), id: \.offset) { idx, item in
+                let stepRank = idx + 1
+                let active = currentRank >= stepRank && current != .failed
+                VStack(spacing: 4) {
+                    Capsule()
+                        .fill(active ? R6X9Theme.accentBright : Color.white.opacity(0.15))
+                        .frame(height: 4)
+                    Text(item.0)
+                        .font(.system(size: 9, weight: active ? .bold : .medium, design: .rounded))
+                        .foregroundStyle(active ? .white : .white.opacity(0.45))
+                }
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func stageRank(_ stage: R6X9PairingStage) -> Int {
+        switch stage {
+        case .unpaired, .failed: return 0
+        case .startingTunnel: return 1
+        case .advertisingBonjour: return 2
+        case .awaitingPIN: return 3
+        case .completingHandshake: return 4
+        case .verified: return 5
+        }
+    }
+
+    private func stageColor(_ stage: R6X9PairingStage) -> Color {
+        switch stage {
+        case .verified: return R6X9Theme.statusActive
+        case .failed: return R6X9Theme.statusDanger
+        case .unpaired: return .white.opacity(0.6)
+        default: return R6X9Theme.statusWarning
+        }
+    }
+
+    // MARK: - Virtual Accessory Engine Card
+
+    private var accessoryEngineCard: some View {
+        let mgr = appState.accessoryManager
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Virtual Accessory (iAP2 / NMEA)", systemImage: "antenna.radiowaves.left.and.right")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                Spacer()
+                Text(mgr.linkState.rawValue)
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundStyle(mgr.isSimulating ? R6X9Theme.statusActive : .white.opacity(0.6))
+            }
+
+            infoRow("Transport Backend", mgr.transportBackendName)
+            infoRow("CarKit Bonjour Server", mgr.carKitServerRunning ? "Port \(mgr.carKitPort) (\(mgr.carKitClients) clients)" : "Stopped")
+            infoRow("NMEA Frames Sent", "\(mgr.framesSent)")
+            infoRow("isProducedByAccessory", mgr.isProducedByAccessory ? "true" : "false")
+            infoRow("locationd Adoption", mgr.isAdoptedByLocationd ? "Converged" : (mgr.convergenceDistanceMeters.map { String(format: "Δ %.1fm", $0) } ?? "Waiting"))
+
+            Button {
+                mgr.triggerFastBurst()
+            } label: {
+                Label("Trigger Kalman Reset Fast Burst", systemImage: "bolt.fill")
+                    .font(.caption.bold())
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(R6X9Theme.accent, in: RoundedRectangle(cornerRadius: 10))
+            }
+            .disabled(!mgr.isSimulating)
+
+            if !mgr.latestNMEASentences.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("LIVE NMEA-0183 STREAM")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(R6X9Theme.accentBright)
+                    ForEach(mgr.latestNMEASentences, id: \.self) { sentence in
+                        Text(sentence)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.green.opacity(0.9))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
+            }
+        }
+        .padding(14)
+        .background(R6X9Theme.surface, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private var backgroundExecutionCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Background Execution Guard", systemImage: "speaker.wave.2.circle.fill")
+                .font(.headline)
+                .foregroundStyle(.white)
+            infoRow("Silent AVFAudio Keep-Alive", appState.backgroundAudio.isActive ? "Running (.playback / .mixWithOthers)" : "Standby")
+            infoRow("Background Modes", "location, audio")
+        }
+        .padding(14)
+        .background(R6X9Theme.surface, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func infoRow(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.68))
+            Spacer()
+            Text(value)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.white)
+                .lineLimit(1)
+        }
+    }
+}

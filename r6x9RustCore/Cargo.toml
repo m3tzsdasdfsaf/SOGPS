@@ -1,0 +1,30 @@
+[package]
+name = "r6x9_rust_core"
+version = "1.2.0"
+edition = "2021"
+description = "Native iOS 17-26 RemotePairing + TLS-PSK CDTunnel + CoreDeviceProxy + RSD LocationSimulation FFI bridge for r6x9"
+
+[lib]
+name = "r6x9_rust_core"
+crate-type = ["staticlib"]
+
+[dependencies]
+idevice = { version = "=0.1.68", default-features = false, features = [
+  "ring",
+  "tcp",
+  "core_device_proxy",
+  "remote_pairing",
+  "rsd",
+  "dvt",
+  "tunnel_tcp_stack",
+  "location_simulation",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

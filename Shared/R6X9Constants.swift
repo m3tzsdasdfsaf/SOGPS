@@ -1,0 +1,53 @@
+import Foundation
+
+public enum R6X9Constants {
+    public static let appBundleIdentifier = "com.r6x9.app"
+    public static let tunnelBundleIdentifier = "com.r6x9.app.tunnel"
+    public static let appGroupIdentifier = "group.com.r6x9.shared"
+
+    // MARK: - Anti-Snapback + Local Loopback Virtual Interface (r6x9Tunnel)
+    public static let tunnelLocalIP = "10.7.0.1"
+    public static let tunnelVirtualDNSIP = "10.7.0.2"
+    /// Virtual loopback peer IP inside 10.7.0.0/24 reflected back into the iPhone's own network stack.
+    public static let tunnelLoopbackPeerIP = "10.7.0.3"
+    public static let lockdowndPort: UInt16 = 62078
+    public static let tunnelSubnetMask = "255.255.255.0"
+    public static let tunnelSubnetAddress = "10.7.0.0"
+    public static let upstreamDNSPrimary = "1.1.1.1"
+    public static let upstreamDNSSecondary = "8.8.8.8"
+    public static let tunnelMTU = 1400
+
+    // MARK: - Default Blocked Apple Location Verification Domains
+    public static let defaultBlockedDomains: [String] = [
+        "gs-loc.apple.com",
+        "gs-loc-cn.apple.com",
+        "wifiscan.apple.com",
+        "locus.apple.com",
+        "crowd-sourced-data.apple.com",
+        "gsp*-ssl.ls.apple.com"
+    ]
+
+    /// Concrete hostnames pre-resolved on tunnel startup to seed IP-level blocking
+    /// for wildcard rules such as `gsp*-ssl.ls.apple.com`.
+    public static let wildcardResolutionProbes: [String] = [
+        "gsp10-ssl.ls.apple.com",
+        "gsp13-ssl.ls.apple.com",
+        "gsp36-ssl.ls.apple.com",
+        "gsp57-ssl.ls.apple.com",
+        "gsp64-ssl.ls.apple.com",
+        "gsp85-ssl.ls.apple.com"
+    ]
+
+    // MARK: - Bonjour Service Types
+    public static let remotePairingClientBonjourType = "_remotepairing._tcp"
+    public static let remotePairingHostBonjourType = "_remotepairing-pairable-host._tcp"
+    public static let carKitIAP2BonjourType = "_r6x9-iap2._tcp"
+
+    // MARK: - UserNotifications
+    public static let pairingNotificationCategory = "R6X9_REMOTE_PAIRING_CATEGORY"
+    public static let pairingNotificationActionInput = "R6X9_PAIRING_CODE_INPUT"
+
+    // MARK: - Default Coordinate (Tokyo Station)
+    public static let defaultLatitude: Double = 35.681236
+    public static let defaultLongitude: Double = 139.767125
+}

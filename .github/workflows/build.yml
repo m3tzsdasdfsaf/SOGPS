@@ -1,4 +1,4 @@
-name: Build Unsigned K7Location IPA
+name: Build Unsigned r6x9 IPA
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
 
 jobs:
   build-ipa:
-    name: Build Unsigned iOS IPA (with Native idevice Rust Core)
+    name: Build Unsigned r6x9 iOS IPA (with Native r6x9RustCore)
     runs-on: macos-15
 
     steps:
@@ -29,9 +29,9 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: K7RustCore
+          workspaces: r6x9RustCore
 
-      - name: Build K7RustCore (idevice 0.1.68 staticlib for iOS arm64)
+      - name: Build r6x9RustCore (idevice 0.1.68 staticlib for iOS arm64)
         run: |
           set -euo pipefail
           export SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
@@ -40,13 +40,13 @@ jobs:
           export IPHONEOS_DEPLOYMENT_TARGET="17.0"
 
           cargo build \
-            --manifest-path K7RustCore/Cargo.toml \
+            --manifest-path r6x9RustCore/Cargo.toml \
             --release \
             --target aarch64-apple-ios
 
-          mkdir -p K7Location/Vendor
-          cp K7RustCore/target/aarch64-apple-ios/release/libk7_rust_core.a K7Location/Vendor/libk7_rust_core.a
-          ls -lh K7Location/Vendor/libk7_rust_core.a
+          mkdir -p r6x9/Vendor
+          cp r6x9RustCore/target/aarch64-apple-ios/release/libr6x9_rust_core.a r6x9/Vendor/libr6x9_rust_core.a
+          ls -lh r6x9/Vendor/libr6x9_rust_core.a
 
       - name: Install XcodeGen
         run: |
@@ -55,16 +55,16 @@ jobs:
           fi
           xcodegen --version
 
-      - name: Generate K7Location.xcodeproj
+      - name: Generate r6x9.xcodeproj
         run: |
           xcodegen generate --spec project.yml
 
-      - name: Build K7Location (Release, Unsigned)
+      - name: Build r6x9 (Release, Unsigned)
         run: |
           set -o pipefail
           xcodebuild \
-            -project K7Location.xcodeproj \
-            -scheme K7Location \
+            -project r6x9.xcodeproj \
+            -scheme r6x9 \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
@@ -74,37 +74,36 @@ jobs:
             DEVELOPMENT_TEAM="" \
             clean build
 
-      - name: Package Unsigned K7Location.ipa
+      - name: Package Unsigned r6x9.ipa
         run: |
           set -euo pipefail
-          APP_PATH="build/Build/Products/Release-iphoneos/K7Location.app"
+          APP_PATH="build/Build/Products/Release-iphoneos/r6x9.app"
           if [ ! -d "$APP_PATH" ]; then
             echo "ERROR: Built app bundle not found at $APP_PATH"
             exit 1
           fi
 
-          # Ensure K7Tunnel.appex is embedded in PlugIns/
-          TUNNEL_PATH="build/Build/Products/Release-iphoneos/K7Tunnel.appex"
-          if [ ! -d "$APP_PATH/PlugIns/K7Tunnel.appex" ] && [ -d "$TUNNEL_PATH" ]; then
+          TUNNEL_PATH="build/Build/Products/Release-iphoneos/r6x9Tunnel.appex"
+          if [ ! -d "$APP_PATH/PlugIns/r6x9Tunnel.appex" ] && [ -d "$TUNNEL_PATH" ]; then
             mkdir -p "$APP_PATH/PlugIns"
-            cp -R "$TUNNEL_PATH" "$APP_PATH/PlugIns/K7Tunnel.appex"
+            cp -R "$TUNNEL_PATH" "$APP_PATH/PlugIns/r6x9Tunnel.appex"
           fi
 
-          if [ ! -d "$APP_PATH/PlugIns/K7Tunnel.appex" ]; then
-            echo "ERROR: K7Tunnel.appex is missing from $APP_PATH/PlugIns"
+          if [ ! -d "$APP_PATH/PlugIns/r6x9Tunnel.appex" ]; then
+            echo "ERROR: r6x9Tunnel.appex is missing from $APP_PATH/PlugIns"
             exit 1
           fi
 
-          rm -rf Payload K7Location.ipa
+          rm -rf Payload r6x9.ipa
           mkdir -p Payload
-          cp -R "$APP_PATH" Payload/K7Location.app
-          zip -r -y K7Location.ipa Payload
-          ls -lh K7Location.ipa
-          unzip -l K7Location.ipa | grep -E "K7Location\.app/(K7Location|PlugIns/K7Tunnel\.appex/K7Tunnel)$"
+          cp -R "$APP_PATH" Payload/r6x9.app
+          zip -r -y r6x9.ipa Payload
+          ls -lh r6x9.ipa
+          unzip -l r6x9.ipa | grep -E "r6x9\.app/(r6x9|PlugIns/r6x9Tunnel\.appex/r6x9Tunnel)$"
 
-      - name: Upload K7Location.ipa Artifact
+      - name: Upload r6x9.ipa Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: K7Location-unsigned-ipa
-          path: K7Location.ipa
+          name: r6x9-unsigned-ipa
+          path: r6x9.ipa
           retention-days: 30
