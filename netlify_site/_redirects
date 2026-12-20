@@ -1,0 +1,6 @@
+# ==============================================================================
+# ضع رابط أداة البايثون مكان PUT_YOUR_PYTHON_URL_HERE في السطر رقم 6 بالأسفل
+# Paste your Python server / cloudflared URL in place of PUT_YOUR_PYTHON_URL_HERE on Line 6
+# مثال / Example:  /api/*  https://your-tunnel.trycloudflare.com/api/:splat  200!
+# ==============================================================================
+/api/*  http://185.227.69.163:8765/api/:splat  200!
