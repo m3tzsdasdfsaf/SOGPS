@@ -36,7 +36,7 @@ public final class R6X9BackgroundAudioKeeper: ObservableObject {
             let wavData = Self.makeSilentWAVData(durationSeconds: 1.0, sampleRate: 8_000)
             let audioPlayer = try AVAudioPlayer(data: wavData)
             audioPlayer.numberOfLoops = -1
-            audioPlayer.volume = 0.0
+            audioPlayer.volume = 0.01
             audioPlayer.prepareToPlay()
             audioPlayer.play()
 

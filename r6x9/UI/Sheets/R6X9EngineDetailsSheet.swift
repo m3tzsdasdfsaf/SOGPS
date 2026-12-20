@@ -75,9 +75,12 @@ public struct R6X9EngineDetailsSheet: View {
             infoRow("Wi-Fi Local Network", pairing.localNetworkDenied ? "Permission Denied" : (pairing.isWiFiConnected ? "Connected" : "Off (Wi-Fi Required)"))
             infoRow("r6x9Tunnel Loopback", appState.tunnelManager.connectionState.rawValue)
             infoRow("Pairing Record", pairing.pairingRecordKind)
-            if pairing.isBonjourAdvertising && pairing.advertisedPort > 0 {
+            if pairing.isPairingInProgress || pairing.advertisedPort > 0 {
+                infoRow("Bonjour Status", pairing.bonjourPublishStatus)
                 infoRow("Bonjour Host Name", pairing.advertisedHostName)
-                infoRow("Bonjour Host Port", ":\(pairing.advertisedPort)")
+                if pairing.advertisedPort > 0 {
+                    infoRow("Bonjour Host Port", ":\(pairing.advertisedPort) (\(pairing.advertisedTXTKeyCount) TXT)")
+                }
             } else if let endpoint = pairing.discoveredRemotePairing {
                 infoRow("Bonjour Endpoint", "\(endpoint.hostIP):\(endpoint.port)")
             }

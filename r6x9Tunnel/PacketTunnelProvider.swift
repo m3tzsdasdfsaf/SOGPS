@@ -115,7 +115,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func buildTunnelNetworkSettings(blockedSubnets: [R6X9IPv4Subnet]) -> NEPacketTunnelNetworkSettings {
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: R6X9Constants.tunnelLocalIP)
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: R6X9Constants.tunnelVirtualDNSIP)
         settings.mtu = NSNumber(value: R6X9Constants.tunnelMTU)
 
         let ipv4 = NEIPv4Settings(
@@ -143,8 +143,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         settings.ipv4Settings = ipv4
 
         let dns = NEDNSSettings(servers: [R6X9Constants.tunnelVirtualDNSIP])
-        dns.matchDomains = [""]
-        dns.matchDomainsNoSearch = true
+        dns.matchDomains = R6X9Constants.tunnelDNSMatchDomains
         settings.dnsSettings = dns
 
         return settings

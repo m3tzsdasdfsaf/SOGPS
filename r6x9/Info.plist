@@ -25,7 +25,7 @@
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
-		<false/>
+		<true/>
 	</dict>
 	<key>UILaunchScreen</key>
 	<dict>
@@ -53,9 +53,8 @@
 	<string>r6x9 uses local network Bonjour services for on-device iOS RemotePairing and virtual iAP2 accessory transport.</string>
 	<key>NSBonjourServices</key>
 	<array>
-		<string>_remotepairing._tcp</string>
 		<string>_remotepairing-pairable-host._tcp</string>
-		<string>_r6x9-iap2._tcp</string>
+		<string>_remotepairing._tcp</string>
 	</array>
 	<key>UISupportedExternalAccessoryProtocols</key>
 	<array>

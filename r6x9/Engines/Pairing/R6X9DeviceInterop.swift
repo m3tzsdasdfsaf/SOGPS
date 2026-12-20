@@ -282,8 +282,8 @@ public final class R6X9NativeIDeviceBridge: R6X9DeviceLocationBridge, @unchecked
         let serviceID = String(cString: serviceIDBuf)
         let txtRaw = String(cString: txtBuf)
         var txtDict: [String: String] = [:]
-        for line in txtRaw.split(separator: "\n") {
-            let parts = line.split(separator: "=", maxSplits: 1)
+        for line in txtRaw.split(separator: "\n", omittingEmptySubsequences: true) {
+            let parts = line.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
             if parts.count == 2 {
                 txtDict[String(parts[0])] = String(parts[1])
             }

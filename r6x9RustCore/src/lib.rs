@@ -218,11 +218,23 @@ pub extern "C" fn r6x9_pair_start(
             }
         };
 
-        let host_name = "r6x9";
-        let mut pairing_file = RpPairingFile::generate(host_name);
-        let host_info = PairableHostInfo::generate(host_name, "Mac17,7");
-        pairing_file.alt_irk = Some(host_info.alt_irk.to_vec());
+        // Generate a fresh per-session host display name (e.g. "r6x9-A1B2") so iOS
+        // Settings -> Developer Mode -> Other Devices never hides a stale cached entry.
+        let mut pairing_file = RpPairingFile::generate("r6x9");
         let service_id = pairing_file.identifier.clone();
+        let short_tag: String = service_id
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .take(4)
+            .collect::<String>()
+            .to_uppercase();
+        let host_name = if short_tag.is_empty() {
+            "r6x9".to_string()
+        } else {
+            format!("r6x9-{short_tag}")
+        };
+        let host_info = PairableHostInfo::generate(&host_name, "Mac17,7");
+        pairing_file.alt_irk = Some(host_info.alt_irk.to_vec());
         let txt_lines = host_info
             .mdns_txt_records(&service_id)
             .into_iter()

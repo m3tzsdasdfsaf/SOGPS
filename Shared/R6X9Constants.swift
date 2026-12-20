@@ -13,9 +13,23 @@ public enum R6X9Constants {
     public static let lockdowndPort: UInt16 = 62078
     public static let tunnelSubnetMask = "255.255.255.0"
     public static let tunnelSubnetAddress = "10.7.0.0"
-    public static let upstreamDNSPrimary = "1.1.1.1"
-    public static let upstreamDNSSecondary = "8.8.8.8"
+    public static let upstreamDNSPrimary = "8.8.8.8"
+    public static let upstreamDNSSecondary = "1.1.1.1"
     public static let tunnelMTU = 1400
+
+    /// Scoped DNS match domains so `r6x9Tunnel` intercepts Apple location verification
+    /// domains without hijacking local `.local` / Bonjour / mDNS queries.
+    public static let tunnelDNSMatchDomains: [String] = [
+        "gs-loc.apple.com",
+        "gs-loc-cn.apple.com",
+        "wifiscan.apple.com",
+        "locus.apple.com",
+        "locus-cn.apple.com",
+        "crowd-sourced-data.apple.com",
+        "crowd-sourced-data-cn.apple.com",
+        "ls.apple.com",
+        "ls-apple.com.akadns.net"
+    ]
 
     // MARK: - Default Blocked Apple Location Verification Domains
     public static let defaultBlockedDomains: [String] = [
