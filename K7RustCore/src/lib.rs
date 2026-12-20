@@ -18,6 +18,7 @@ static LAST_ERROR: OnceLock<Mutex<String>> = OnceLock::new();
 
 fn runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         Builder::new_multi_thread()
             .worker_threads(2)
@@ -140,155 +141,21 @@ pub extern "C" fn k7_idevice_session_open(
     };
 
     let rt = runtime();
-    let (tx, mut rx) = mpsc::channel::<SimCommand>(32);
+    let (tx, rx) = mpsc::channel::<SimCommand>(32);
     let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
 
-    rt.spawn(async move {
-        let provider = TcpProvider {
-            addr: ip_addr,
-            scope_id: None,
-            pairing_file,
-            label: "K7Location".to_string(),
-        };
-
-        // 1. Connect to CoreDeviceProxy over K7Tunnel loopback (port 62078 -> CDTunnel)
-        let proxy = match tokio::time::timeout(
-            Duration::from_secs(12),
-            CoreDeviceProxy::connect(&provider),
-        )
-        .await
-        {
-            Ok(Ok(p)) => p,
-            Ok(Err(e)) => {
-                let _ = ready_tx.send(Err(format!(
-                    "CoreDeviceProxy connect failed ({e}). Ensure K7Tunnel VPN is ON, Developer Mode is enabled, and the pairing file belongs to this iPhone."
-                )));
-                return;
-            }
-            Err(_) => {
-                let _ = ready_tx.send(Err(
-                    "Timed out connecting to lockdownd/CoreDeviceProxy (10.7.0.3:62078). Turn ON K7Tunnel VPN first."
-                        .to_string(),
-                ));
-                return;
-            }
-        };
-
-        let rsd_port = proxy.tunnel_info().server_rsd_port;
-
-        // 2. Spin up in-process jktcp software IPv6/TCP tunnel inside CoreDeviceProxy
-        let adapter = match proxy.create_software_tunnel() {
-            Ok(a) => a,
+    // Run the CoreDeviceProxy + RSD + DVT actor on a dedicated OS thread with a
+    // current_thread Tokio runtime (`block_on`), avoiding rustc's Send/HRTB limitation
+    // on `RsdService::connect_rsd` inside `tokio::spawn`.
+    std::thread::spawn(move || {
+        let local_rt = match Builder::new_current_thread().enable_all().build() {
+            Ok(r) => r,
             Err(e) => {
-                let _ = ready_tx.send(Err(format!("Failed to create software tunnel: {e}")));
+                let _ = ready_tx.send(Err(format!("Failed to start session runtime: {e}")));
                 return;
             }
         };
-        let mut adapter = adapter.to_async_handle();
-
-        // 3. Connect to RSD port and run RemoteXPC RSD handshake (iOS 17, 18, 26+)
-        let rsd_stream = match tokio::time::timeout(
-            Duration::from_secs(10),
-            adapter.connect(rsd_port),
-        )
-        .await
-        {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                let _ = ready_tx.send(Err(format!("RSD tunnel connect failed: {e}")));
-                return;
-            }
-            Err(_) => {
-                let _ = ready_tx.send(Err("Timed out connecting to RSD service.".to_string()));
-                return;
-            }
-        };
-
-        let mut handshake = match tokio::time::timeout(
-            Duration::from_secs(10),
-            RsdHandshake::new(rsd_stream),
-        )
-        .await
-        {
-            Ok(Ok(h)) => h,
-            Ok(Err(e)) => {
-                let _ = ready_tx.send(Err(format!("RSD handshake failed: {e}")));
-                return;
-            }
-            Err(_) => {
-                let _ = ready_tx.send(Err("Timed out during RSD handshake.".to_string()));
-                return;
-            }
-        };
-
-        // 4. Open DVT RemoteServerClient over RSD (requires Developer Mode + mounted DDI)
-        let mut remote_server = match tokio::time::timeout(
-            Duration::from_secs(10),
-            RemoteServerClient::connect_rsd(&mut adapter, &mut handshake),
-        )
-        .await
-        {
-            Ok(Ok(rs)) => rs,
-            Ok(Err(e)) => {
-                let _ = ready_tx.send(Err(format!(
-                    "DVT RemoteServer unavailable ({e}). Enable Developer Mode and ensure Developer Disk Image (DDI) is mounted."
-                )));
-                return;
-            }
-            Err(_) => {
-                let _ = ready_tx.send(Err(
-                    "Timed out connecting to DVT RemoteServer over RSD.".to_string(),
-                ));
-                return;
-            }
-        };
-
-        if let Err(e) = remote_server.read_message(0).await {
-            let _ = ready_tx.send(Err(format!("DVT handshake read failed: {e}")));
-            return;
-        }
-
-        // 5. Open LocationSimulationClient channel on DVT RemoteServer
-        let mut loc_client = match LocationSimulationClient::new(&mut remote_server).await {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = ready_tx.send(Err(format!(
-                    "LocationSimulation channel failed ({e}). Verify Developer Mode is ON."
-                )));
-                return;
-            }
-        };
-
-        let _ = ready_tx.send(Ok(()));
-
-        // 6. Actor loop owns the live DVT & LocationSimulation channel without self-referential lifetimes
-        while let Some(cmd) = rx.recv().await {
-            match cmd {
-                SimCommand::Set {
-                    latitude,
-                    longitude,
-                    reply,
-                } => {
-                    let res = loc_client
-                        .set(latitude, longitude)
-                        .await
-                        .map_err(|e| format!("LocationSimulation set failed: {e}"));
-                    let _ = reply.send(res);
-                }
-                SimCommand::Clear { reply } => {
-                    let res = loc_client
-                        .clear()
-                        .await
-                        .map_err(|e| format!("LocationSimulation clear failed: {e}"));
-                    let _ = reply.send(res);
-                }
-                SimCommand::Shutdown { reply } => {
-                    let _ = loc_client.clear().await;
-                    let _ = reply.send(());
-                    break;
-                }
-            }
-        }
+        local_rt.block_on(run_session_actor(ip_addr, pairing_file, rx, ready_tx));
     });
 
     match rt.block_on(ready_rx) {
@@ -306,6 +173,159 @@ pub extern "C" fn k7_idevice_session_open(
         Err(_) => {
             set_last_error("RSD actor task terminated unexpectedly during handshake.");
             -5
+        }
+    }
+}
+
+async fn run_session_actor(
+    ip_addr: IpAddr,
+    pairing_file: PairingFile,
+    mut rx: mpsc::Receiver<SimCommand>,
+    ready_tx: oneshot::Sender<Result<(), String>>,
+) {
+    let provider = TcpProvider {
+        addr: ip_addr,
+        scope_id: None,
+        pairing_file,
+        label: "K7Location".to_string(),
+    };
+
+    // 1. Connect to CoreDeviceProxy over K7Tunnel loopback (port 62078 -> CDTunnel)
+    let proxy = match tokio::time::timeout(
+        Duration::from_secs(12),
+        CoreDeviceProxy::connect(&provider),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => {
+            let _ = ready_tx.send(Err(format!(
+                "CoreDeviceProxy connect failed ({e}). Ensure K7Tunnel VPN is ON, Developer Mode is enabled, and the pairing file belongs to this iPhone."
+            )));
+            return;
+        }
+        Err(_) => {
+            let _ = ready_tx.send(Err(
+                "Timed out connecting to lockdownd/CoreDeviceProxy (10.7.0.3:62078). Turn ON K7Tunnel VPN first."
+                    .to_string(),
+            ));
+            return;
+        }
+    };
+
+    let rsd_port = proxy.tunnel_info().server_rsd_port;
+
+    // 2. Spin up in-process jktcp software IPv6/TCP tunnel inside CoreDeviceProxy
+    let adapter = match proxy.create_software_tunnel() {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = ready_tx.send(Err(format!("Failed to create software tunnel: {e}")));
+            return;
+        }
+    };
+    let mut adapter = adapter.to_async_handle();
+
+    // 3. Connect to RSD port and run RemoteXPC RSD handshake (iOS 17, 18, 26+)
+    let rsd_stream = match tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.connect(rsd_port),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            let _ = ready_tx.send(Err(format!("RSD tunnel connect failed: {e}")));
+            return;
+        }
+        Err(_) => {
+            let _ = ready_tx.send(Err("Timed out connecting to RSD service.".to_string()));
+            return;
+        }
+    };
+
+    let mut handshake = match tokio::time::timeout(
+        Duration::from_secs(10),
+        RsdHandshake::new(rsd_stream),
+    )
+    .await
+    {
+        Ok(Ok(h)) => h,
+        Ok(Err(e)) => {
+            let _ = ready_tx.send(Err(format!("RSD handshake failed: {e}")));
+            return;
+        }
+        Err(_) => {
+            let _ = ready_tx.send(Err("Timed out during RSD handshake.".to_string()));
+            return;
+        }
+    };
+
+    // 4. Open DVT RemoteServerClient over RSD (requires Developer Mode + mounted DDI)
+    let mut remote_server = match tokio::time::timeout(
+        Duration::from_secs(10),
+        RemoteServerClient::connect_rsd(&mut adapter, &mut handshake),
+    )
+    .await
+    {
+        Ok(Ok(rs)) => rs,
+        Ok(Err(e)) => {
+            let _ = ready_tx.send(Err(format!(
+                "DVT RemoteServer unavailable ({e}). Enable Developer Mode and ensure Developer Disk Image (DDI) is mounted."
+            )));
+            return;
+        }
+        Err(_) => {
+            let _ = ready_tx.send(Err(
+                "Timed out connecting to DVT RemoteServer over RSD.".to_string(),
+            ));
+            return;
+        }
+    };
+
+    if let Err(e) = remote_server.read_message(0).await {
+        let _ = ready_tx.send(Err(format!("DVT handshake read failed: {e}")));
+        return;
+    }
+
+    // 5. Open LocationSimulationClient channel on DVT RemoteServer
+    let mut loc_client = match LocationSimulationClient::new(&mut remote_server).await {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ready_tx.send(Err(format!(
+                "LocationSimulation channel failed ({e}). Verify Developer Mode is ON."
+            )));
+            return;
+        }
+    };
+
+    let _ = ready_tx.send(Ok(()));
+
+    // 6. Actor loop owns the live DVT & LocationSimulation channel cleanly on this thread
+    while let Some(cmd) = rx.recv().await {
+        match cmd {
+            SimCommand::Set {
+                latitude,
+                longitude,
+                reply,
+            } => {
+                let res = loc_client
+                    .set(latitude, longitude)
+                    .await
+                    .map_err(|e| format!("LocationSimulation set failed: {e}"));
+                let _ = reply.send(res);
+            }
+            SimCommand::Clear { reply } => {
+                let res = loc_client
+                    .clear()
+                    .await
+                    .map_err(|e| format!("LocationSimulation clear failed: {e}"));
+                let _ = reply.send(res);
+            }
+            SimCommand::Shutdown { reply } => {
+                let _ = loc_client.clear().await;
+                let _ = reply.send(());
+                break;
+            }
         }
     }
 }
