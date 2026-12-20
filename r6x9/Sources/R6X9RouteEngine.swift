@@ -99,7 +99,7 @@ public final class R6X9RouteEngine: ObservableObject, R6X9CoordinateSource {
         updateETA()
 
         if wasRunning {
-            start()
+            self.start()
         }
     }
 
