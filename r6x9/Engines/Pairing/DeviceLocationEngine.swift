@@ -60,11 +60,19 @@ public final class DeviceLocationEngine: ObservableObject, R6X9LocationEnginePro
         let pairingURL = pairing.pairingURL
         let isLockdownRecord = pairing.pairingRecordKind.localizedCaseInsensitiveContains("Lockdown")
         let remotePort: UInt16 = isLockdownRecord ? 0 : (pairing.discoveredRemotePairing?.port ?? 0)
+        // Match K7Location / LocalDevVPN / StosVPN: connect directly to the local utun IP (10.7.0.1:62078)
+        // for Lockdown .mobiledevicepairing records. r6x9RustCore also automatically probes fallbacks
+        // (10.7.0.3 loopback peer & Wi-Fi en0 IP) and reports exact errno on failure.
         let targetHost = (!isLockdownRecord && remotePort > 0)
-            ? (pairing.discoveredRemotePairing?.hostIP ?? R6X9Constants.tunnelLoopbackPeerIP)
-            : R6X9Constants.tunnelLoopbackPeerIP
+            ? (pairing.discoveredRemotePairing?.hostIP ?? R6X9Constants.tunnelLocalIP)
+            : R6X9Constants.tunnelLocalIP
         let targetPort = (!isLockdownRecord && remotePort > 0) ? remotePort : R6X9Constants.lockdowndPort
         let bridgeRef = self.bridge
+
+        R6X9DiscordLogger.shared.log(
+            .bonjour,
+            "Opening RSD/DVT session | record=\(pairing.pairingRecordKind) | target=\(targetHost):\(targetPort) | remotePort=\(remotePort)"
+        )
 
         do {
             let opened = try await Task.detached(priority: .userInitiated) {

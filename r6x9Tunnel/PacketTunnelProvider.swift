@@ -175,7 +175,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func buildTunnelNetworkSettings(blockedSubnets: [R6X9IPv4Subnet]) -> NEPacketTunnelNetworkSettings {
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: R6X9Constants.tunnelVirtualDNSIP)
+        // Match K7Tunnel / LocalDevVPN: tunnelRemoteAddress = 10.7.0.1 so iOS does NOT bypass
+        // virtual DNS 10.7.0.2 (DNS queries enter packetFlow cleanly), while 10.7.0.1 remains
+        // our local utun IPv4 address for direct CoreDeviceProxy / lockdownd (10.7.0.1:62078).
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: R6X9Constants.tunnelLocalIP)
         settings.mtu = NSNumber(value: R6X9Constants.tunnelMTU)
 
         let ipv4 = NEIPv4Settings(
@@ -247,7 +250,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     loggedLoopbackHandshake = true
                     appendLog(
                         action: "LOOPBACK",
-                        target: "\(R6X9Constants.tunnelLoopbackPeerIP) <-> iOS RSD/Pairing"
+                        target: "\(R6X9Constants.tunnelLocalIP) <-> \(R6X9Constants.tunnelLoopbackPeerIP) (proto=\(parsed.protocolNumber))"
+                    )
+                    R6X9DiscordLogger.shared.log(
+                        .tunnel,
+                        "Loopback packet reflected: \(R6X9Constants.tunnelLocalIP) <-> \(R6X9Constants.tunnelLoopbackPeerIP) proto=\(parsed.protocolNumber)"
                     )
                 }
             }

@@ -115,6 +115,9 @@ public struct R6X9LanguagePickerView: View {
     }
 
     public static func loadBundledLogo() -> UIImage? {
+        if let assetImage = UIImage(named: "R6X9Logo") {
+            return assetImage
+        }
         if let url = Bundle.main.url(
             forResource: R6X9Constants.bundledLogoResourceName,
             withExtension: R6X9Constants.bundledLogoResourceExtension

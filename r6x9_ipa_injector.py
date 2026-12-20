@@ -2,14 +2,10 @@
 """
 r6x9 IPA Pairing Injector (GUI)
 ===============================
-Injects an iOS pairing file (.mobiledevicepairing / .plist) and the local
-`r6x9.jpg` branding asset directly into `Payload/*.app/` inside an `.ipa`,
-preserving Mach-O executable permissions so the resulting `*_paired.ipa`
-is immediately ready for signing and installation.
-
-Bundled filenames recognized automatically by the r6x9 iOS app on launch:
-  - Payload/<App>.app/r6x9_bundled_pairing.plist
-  - Payload/<App>.app/r6x9.jpg
+Injects an iOS pairing file (.mobiledevicepairing / .plist) directly into
+`Payload/*.app/r6x9_bundled_pairing.plist` inside an `.ipa`, preserving
+Mach-O executable permissions so the resulting `*_paired.ipa` is immediately
+ready for signing and installation.
 """
 
 import os
@@ -23,7 +19,6 @@ import tkinter as tk
 from tkinter import filedialog, messagebox
 
 BUNDLED_PAIRING_FILENAME = "r6x9_bundled_pairing.plist"
-BUNDLED_IMAGE_FILENAME = "r6x9.jpg"
 
 BG_DARK = "#091220"
 SURFACE = "#101B2E"
@@ -60,11 +55,10 @@ def validate_pairing_file(path: Path) -> str:
 def inject_into_ipa(
     ipa_path: Path,
     pairing_path: Path,
-    image_path: Path | None,
     output_path: Path,
     log_cb,
 ) -> Path:
-    """Unpacks the IPA, injects pairing + r6x9.jpg into Payload/*.app/, preserves POSIX perms, and re-packs."""
+    """Unpacks the IPA, injects the pairing file into Payload/*.app/, preserves POSIX perms, and re-packs."""
     if not ipa_path.is_file():
         raise FileNotFoundError(f"IPA not found: {ipa_path}")
     if not pairing_path.is_file():
@@ -99,7 +93,7 @@ def inject_into_ipa(
 
         log_cb(f"[2/4] Found app bundle: {app_dir_rel}/")
 
-        # Remove stale _CodeSignature folders if present so UDID re-signers sign cleanly
+        # Remove stale _CodeSignature folders if present so signers sign cleanly
         for sig_dir in list(app_dir.rglob("_CodeSignature")):
             if sig_dir.is_dir():
                 shutil.rmtree(sig_dir, ignore_errors=True)
@@ -110,41 +104,25 @@ def inject_into_ipa(
         shutil.copy2(pairing_path, dest_pairing)
         log_cb(f"[3/4] Injected pairing file -> {app_dir_rel}/{BUNDLED_PAIRING_FILENAME}")
 
-        # Inject r6x9.jpg if available
-        if image_path and image_path.is_file():
-            dest_img = app_dir / BUNDLED_IMAGE_FILENAME
-            shutil.copy2(image_path, dest_img)
-            log_cb(f"      Injected image -> {app_dir_rel}/{BUNDLED_IMAGE_FILENAME}")
-        else:
-            log_cb(f"[WARN] {BUNDLED_IMAGE_FILENAME} not found next to script — continuing without image.")
-
-        # Re-pack into *_paired.ipa while preserving executable permissions on Mach-O binaries
-        log_cb(f"[4/4] Repacking -> {output_path.name} ...")
-        if output_path.exists():
-            output_path.unlink()
-
-        payload_root = tmp_dir / "Payload"
+        # Re-pack into *_paired.ipa preserving original ZIP external_attr (Mach-O +x perms)
+        log_cb(f"[4/4] Packaging {output_path.name} ...")
+        output_path.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zout:
-            for root, dirs, files in os.walk(payload_root):
-                root_path = Path(root)
-                rel_dir = root_path.relative_to(tmp_dir).as_posix().rstrip("/") + "/"
-                dir_info = zipfile.ZipInfo(rel_dir)
-                dir_info.external_attr = orig_attrs.get(rel_dir, (0o40755 << 16) | 0x10)
-                zout.writestr(dir_info, b"")
-
+            for root_str, dirs, files in os.walk(tmp_dir):
+                dirs.sort()
+                files.sort()
+                root_path = Path(root_str)
                 for fname in files:
-                    fpath = root_path / fname
-                    arcname = fpath.relative_to(tmp_dir).as_posix()
-                    data = fpath.read_bytes()
-
+                    full_path = root_path / fname
+                    arcname = full_path.relative_to(tmp_dir).as_posix()
                     zinfo = zipfile.ZipInfo(arcname)
                     zinfo.compress_type = zipfile.ZIP_DEFLATED
-                    if arcname in orig_attrs and orig_attrs[arcname] != 0:
+                    if arcname in orig_attrs and orig_attrs[arcname]:
                         zinfo.external_attr = orig_attrs[arcname]
                     else:
-                        # Regular readable file (0o644) for newly injected resources
-                        zinfo.external_attr = (0o100644 << 16)
-                    zout.writestr(zinfo, data)
+                        # Default regular file permissions (0o644) for newly injected pairing file
+                        zinfo.external_attr = (0o100644 & 0xFFFF) << 16
+                    zout.writestr(zinfo, full_path.read_bytes())
 
     size_mb = output_path.stat().st_size / (1024 * 1024)
     log_cb(f"[DONE] Created {output_path} ({size_mb:.2f} MB)")
@@ -155,22 +133,17 @@ class R6X9InjectorApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("r6x9 IPA Pairing Injector")
-        self.geometry("640x520")
-        self.minsize(580, 480)
+        self.geometry("620x470")
+        self.minsize(560, 440)
         self.configure(bg=BG_DARK)
 
-        self.script_dir = Path(__file__).resolve().parent
         self.ipa_var = tk.StringVar()
         self.pairing_var = tk.StringVar()
-        self.image_var = tk.StringVar()
-
-        default_img = self.script_dir / BUNDLED_IMAGE_FILENAME
-        if default_img.is_file():
-            self.image_var.set(str(default_img))
+        self.output_var = tk.StringVar()
 
         self._build_ui()
-        # Prompt user immediately on startup for IPA then Pairing file (can be skipped/re-picked anytime)
-        self.after(250, self._startup_guided_pick)
+        # Guided startup: prompt for IPA then Pairing file automatically
+        self.after(250, self._guided_startup_prompts)
 
     def _build_ui(self) -> None:
         header = tk.Frame(self, bg=BG_DARK)
@@ -178,216 +151,220 @@ class R6X9InjectorApp(tk.Tk):
 
         tk.Label(
             header,
-            text="r6x9  •  IPA Pairing Injector",
-            font=("Segoe UI", 16, "bold"),
+            text="r6x9 IPA Pairing Injector",
+            font=("Segoe UI", 18, "bold"),
             fg=TEXT_PRIMARY,
             bg=BG_DARK,
         ).pack(anchor="w")
-
         tk.Label(
             header,
-            text="حقن ملف الاقتران وصورة r6x9.jpg داخل ملف IPA تلقائياً  |  Inject pairing record & r6x9.jpg into IPA",
-            font=("Segoe UI", 9),
+            text="حقن ملف الاقتران (.mobiledevicepairing / .plist) داخل ملف r6x9.ipa تلقائياً",
+            font=("Segoe UI", 10),
             fg=TEXT_MUTED,
             bg=BG_DARK,
         ).pack(anchor="w", pady=(2, 0))
 
-        card = tk.Frame(self, bg=SURFACE, highlightbackground="#253657", highlightthickness=1)
+        card = tk.Frame(self, bg=SURFACE, highlightbackground="#253654", highlightthickness=1)
         card.pack(fill="x", padx=20, pady=6)
 
+        self._add_file_row(card, "1. ملف التطبيق (.ipa) / Input IPA:", self.ipa_var, self.pick_ipa)
         self._add_file_row(
             card,
-            label="1. ملف التطبيق (.ipa)  /  App IPA File",
-            var=self.ipa_var,
-            cmd=self._pick_ipa,
+            "2. ملف الاقتران (.mobiledevicepairing / .plist):",
+            self.pairing_var,
+            self.pick_pairing,
         )
-        self._add_file_row(
-            card,
-            label="2. ملف الاقتران (.mobiledevicepairing / .plist)  /  Pairing File",
-            var=self.pairing_var,
-            cmd=self._pick_pairing,
-        )
-        self._add_file_row(
-            card,
-            label="3. صورة التطبيق (r6x9.jpg) — تُكتشف تلقائياً من نفس المجلد",
-            var=self.image_var,
-            cmd=self._pick_image,
-        )
+        self._add_file_row(card, "3. مسار الحفظ / Output IPA:", self.output_var, self.pick_output)
 
-        btn_row = tk.Frame(self, bg=BG_DARK)
-        btn_row.pack(fill="x", padx=20, pady=12)
+        btn_frame = tk.Frame(self, bg=BG_DARK)
+        btn_frame.pack(fill="x", padx=20, pady=10)
 
         self.inject_btn = tk.Button(
-            btn_row,
-            text="حقن وتجهيز الـ IPA  •  Build Paired IPA",
-            font=("Segoe UI", 11, "bold"),
-            fg=TEXT_PRIMARY,
+            btn_frame,
+            text="حقن وإنتاج ملف IPA جاهز للتوقيع  •  Inject & Build Paired IPA",
+            command=self.start_injection,
             bg=ACCENT,
+            fg=TEXT_PRIMARY,
             activebackground=ACCENT_BRIGHT,
             activeforeground=TEXT_PRIMARY,
             relief="flat",
-            cursor="hand2",
+            font=("Segoe UI", 11, "bold"),
             pady=10,
-            command=self._start_inject,
+            cursor="hand2",
         )
         self.inject_btn.pack(fill="x")
 
-        log_frame = tk.Frame(self, bg=SURFACE, highlightbackground="#253657", highlightthickness=1)
-        log_frame.pack(fill="both", expand=True, padx=20, pady=(0, 18))
+        log_card = tk.Frame(self, bg=SURFACE, highlightbackground="#253654", highlightthickness=1)
+        log_card.pack(fill="both", expand=True, padx=20, pady=(0, 16))
 
         tk.Label(
-            log_frame,
-            text="STATUS LOG  /  سجل العمليات",
-            font=("Consolas", 9, "bold"),
+            log_card,
+            text="السجل / Log",
+            font=("Segoe UI", 9, "bold"),
             fg=ACCENT_BRIGHT,
             bg=SURFACE,
-        ).pack(anchor="w", padx=12, pady=(8, 4))
+        ).pack(anchor="w", padx=12, pady=(8, 2))
 
         self.log_text = tk.Text(
-            log_frame,
-            bg="#060D17",
-            fg="#D6E2F5",
+            log_card,
+            bg="#060C16",
+            fg="#B6F2C9",
             insertbackground=TEXT_PRIMARY,
-            font=("Consolas", 9),
             relief="flat",
-            wrap="word",
-            state="disabled",
+            font=("Consolas", 9),
             height=9,
+            state="disabled",
+            wrap="word",
         )
-        self.log_text.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        self.log_text.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+        self.log("Ready. Select r6x9.ipa and your .mobiledevicepairing / .plist file.")
 
-        if self.image_var.get():
-            self._log(f"[AUTO] Detected {BUNDLED_IMAGE_FILENAME}: {self.image_var.get()}")
-        else:
-            self._log(f"[NOTE] Place {BUNDLED_IMAGE_FILENAME} next to this script or pick it above.")
+    def _add_file_row(self, parent: tk.Frame, label_text: str, var: tk.StringVar, cmd) -> None:
+        row = tk.Frame(parent, bg=SURFACE)
+        row.pack(fill="x", padx=14, pady=(10, 4))
 
-    def _add_file_row(self, parent: tk.Widget, label: str, var: tk.StringVar, cmd) -> None:
-        wrap = tk.Frame(parent, bg=SURFACE)
-        wrap.pack(fill="x", padx=14, pady=8)
-
-        tk.Label(wrap, text=label, font=("Segoe UI", 9, "bold"), fg=TEXT_PRIMARY, bg=SURFACE).pack(anchor="w")
-        row = tk.Frame(wrap, bg=SURFACE)
-        row.pack(fill="x", pady=(4, 0))
-
-        entry = tk.Entry(
+        tk.Label(
             row,
+            text=label_text,
+            font=("Segoe UI", 9, "bold"),
+            fg=TEXT_PRIMARY,
+            bg=SURFACE,
+        ).pack(anchor="w")
+
+        inner = tk.Frame(row, bg=SURFACE)
+        inner.pack(fill="x", pady=(4, 2))
+
+        tk.Entry(
+            inner,
             textvariable=var,
             bg=SURFACE_ELEV,
             fg=TEXT_PRIMARY,
             insertbackground=TEXT_PRIMARY,
             relief="flat",
             font=("Consolas", 9),
-        )
-        entry.pack(side="left", fill="x", expand=True, ipady=6, padx=(0, 8))
+        ).pack(side="left", fill="x", expand=True, ipady=6, padx=(0, 8))
 
         tk.Button(
-            row,
+            inner,
             text="اختيار / Browse",
-            font=("Segoe UI", 9, "bold"),
+            command=cmd,
+            bg=SURFACE_ELEV,
             fg=TEXT_PRIMARY,
-            bg="#263B5E",
             activebackground=ACCENT,
             activeforeground=TEXT_PRIMARY,
             relief="flat",
-            cursor="hand2",
+            font=("Segoe UI", 9, "bold"),
             padx=12,
             pady=4,
-            command=cmd,
+            cursor="hand2",
         ).pack(side="right")
 
-    def _startup_guided_pick(self) -> None:
+    def _guided_startup_prompts(self) -> None:
         if not self.ipa_var.get():
-            self._pick_ipa()
+            self.pick_ipa()
         if self.ipa_var.get() and not self.pairing_var.get():
-            self._pick_pairing()
+            self.pick_pairing()
 
-    def _pick_ipa(self) -> None:
-        chosen = filedialog.askopenfilename(
-            title="اختر ملف r6x9 (.ipa) / Select r6x9 IPA",
-            initialdir=str(self.script_dir),
+    def pick_ipa(self) -> None:
+        selected = filedialog.askopenfilename(
+            title="اختر ملف التطبيق (Select .ipa)",
             filetypes=[("iOS App Archive", "*.ipa"), ("All Files", "*.*")],
         )
-        if chosen:
-            self.ipa_var.set(chosen)
-            self._log(f"[IPA] Selected: {chosen}")
+        if selected:
+            ipa_p = Path(selected)
+            self.ipa_var.set(str(ipa_p))
+            default_out = ipa_p.with_name(f"{ipa_p.stem}_paired.ipa")
+            self.output_var.set(str(default_out))
+            self.log(f"Selected IPA: {ipa_p.name}")
 
-    def _pick_pairing(self) -> None:
-        chosen = filedialog.askopenfilename(
-            title="اختر ملف الاقتران / Select Pairing File",
-            initialdir=str(self.script_dir),
+    def pick_pairing(self) -> None:
+        selected = filedialog.askopenfilename(
+            title="اختر ملف الاقتران (Select .mobiledevicepairing / .plist)",
             filetypes=[
                 ("iOS Pairing Files", "*.mobiledevicepairing *.plist"),
                 ("All Files", "*.*"),
             ],
         )
-        if chosen:
-            self.pairing_var.set(chosen)
-            self._log(f"[PAIR] Selected: {chosen}")
+        if selected:
+            p = Path(selected)
+            self.pairing_var.set(str(p))
+            try:
+                kind = validate_pairing_file(p)
+                self.log(f"Selected pairing file: {p.name} ({kind})")
+            except Exception as exc:
+                self.log(f"[ERROR] {exc}")
+                messagebox.showwarning("ملف غير صالح / Invalid Pairing File", str(exc))
 
-    def _pick_image(self) -> None:
-        chosen = filedialog.askopenfilename(
-            title="اختر صورة r6x9.jpg / Select r6x9.jpg",
-            initialdir=str(self.script_dir),
-            filetypes=[("JPEG Image", "*.jpg *.jpeg"), ("All Files", "*.*")],
+    def pick_output(self) -> None:
+        selected = filedialog.asksaveasfilename(
+            title="حفظ ملف IPA المحقون (Save Paired IPA)",
+            defaultextension=".ipa",
+            initialfile=Path(self.output_var.get()).name if self.output_var.get() else "r6x9_paired.ipa",
+            filetypes=[("iOS App Archive", "*.ipa")],
         )
-        if chosen:
-            self.image_var.set(chosen)
-            self._log(f"[IMG] Selected: {chosen}")
+        if selected:
+            self.output_var.set(selected)
 
-    def _log(self, text: str) -> None:
-        def append() -> None:
+    def log(self, message: str) -> None:
+        def _append() -> None:
             self.log_text.configure(state="normal")
-            self.log_text.insert("end", text + "\n")
+            self.log_text.insert("end", message + "\n")
             self.log_text.see("end")
             self.log_text.configure(state="disabled")
 
-        self.after(0, append)
+        self.after(0, _append)
 
-    def _start_inject(self) -> None:
+    def start_injection(self) -> None:
         ipa_str = self.ipa_var.get().strip()
         pair_str = self.pairing_var.get().strip()
-        img_str = self.image_var.get().strip()
+        out_str = self.output_var.get().strip()
 
         if not ipa_str:
-            messagebox.showwarning("Missing IPA", "يرجى اختيار ملف التطبيق (.ipa) أولاً.")
+            messagebox.showerror("خطأ / Missing IPA", "يرجى اختيار ملف .ipa أولاً.\nPlease select an .ipa file.")
             return
         if not pair_str:
-            messagebox.showwarning("Missing Pairing File", "يرجى اختيار ملف الاقتران (.mobiledevicepairing / .plist) أولاً.")
+            messagebox.showerror(
+                "خطأ / Missing Pairing File",
+                "يرجى اختيار ملف الاقتران (.mobiledevicepairing أو .plist).\nPlease select a pairing file.",
+            )
             return
 
         ipa_path = Path(ipa_str)
-        pairing_path = Path(pair_str)
-        image_path = Path(img_str) if img_str else (self.script_dir / BUNDLED_IMAGE_FILENAME)
-        if not image_path.is_file():
-            image_path = None
+        pair_path = Path(pair_str)
+        out_path = Path(out_str) if out_str else ipa_path.with_name(f"{ipa_path.stem}_paired.ipa")
+        self.output_var.set(str(out_path))
 
-        output_path = ipa_path.with_name(f"{ipa_path.stem}_paired.ipa")
+        self.inject_btn.configure(state="disabled", text="جارٍ الحقن والضغط... / Processing...")
 
-        self.inject_btn.configure(state="disabled", text="جارٍ الحقن والضغط... / Building...")
-        self._log("------------------------------------------------------------")
-
-        def worker() -> None:
+        def _worker() -> None:
             try:
-                out = inject_into_ipa(ipa_path, pairing_path, image_path, output_path, self._log)
-
-                def on_success() -> None:
-                    self.inject_btn.configure(state="normal", text="حقن وتجهيز الـ IPA  •  Build Paired IPA")
-                    messagebox.showinfo(
+                result = inject_into_ipa(
+                    ipa_path=ipa_path,
+                    pairing_path=pair_path,
+                    output_path=out_path,
+                    log_cb=self.log,
+                )
+                self.after(
+                    0,
+                    lambda: messagebox.showinfo(
                         "تم بنجاح / Success",
-                        f"تم تجهيز ملف الـ IPA بنجاح وجاهز للتوقيع والتثبيت:\n\n{out}",
-                    )
-
-                self.after(0, on_success)
+                        f"تم تجهيز ملف IPA بنجاح!\n\n{result}\n\n"
+                        "يمكنك الآن توقيعه وتثبيته مباشرة على الآيفون.",
+                    ),
+                )
             except Exception as exc:
-                self._log(f"[ERROR] {exc}")
+                self.log(f"[ERROR] {exc}")
+                self.after(0, lambda: messagebox.showerror("فشل العملية / Error", str(exc)))
+            finally:
+                self.after(
+                    0,
+                    lambda: self.inject_btn.configure(
+                        state="normal",
+                        text="حقن وإنتاج ملف IPA جاهز للتوقيع  •  Inject & Build Paired IPA",
+                    ),
+                )
 
-                def on_error() -> None:
-                    self.inject_btn.configure(state="normal", text="حقن وتجهيز الـ IPA  •  Build Paired IPA")
-                    messagebox.showerror("خطأ / Error", str(exc))
-
-                self.after(0, on_error)
-
-        threading.Thread(target=worker, daemon=True).start()
+        threading.Thread(target=_worker, daemon=True).start()
 
 
 if __name__ == "__main__":

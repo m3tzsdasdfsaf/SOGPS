@@ -659,7 +659,7 @@ pub extern "C" fn r6x9_pair_cancel(pair_handle: *mut c_void) {
 
 enum LoadedPairingKind {
     RemotePairing(RpPairingFile),
-    Lockdown(PairingFile),
+    Lockdown(Vec<u8>),
 }
 
 fn load_any_real_pairing(path: &str) -> Result<LoadedPairingKind, String> {
@@ -669,14 +669,32 @@ fn load_any_real_pairing(path: &str) -> Result<LoadedPairingKind, String> {
     if let Ok(rpf) = RpPairingFile::from_bytes(&bytes) {
         return Ok(LoadedPairingKind::RemotePairing(rpf));
     }
-    if let Ok(pf) = PairingFile::from_bytes(&bytes) {
-        return Ok(LoadedPairingKind::Lockdown(pf));
+    if PairingFile::from_bytes(&bytes).is_ok() {
+        return Ok(LoadedPairingKind::Lockdown(bytes));
     }
 
     Err(
-        "Unrecognized pairing record format. Complete On-Device Pairing to generate a genuine iOS pairing record."
+        "Unrecognized pairing record format. Inject or import a valid iOS pairing record (.mobiledevicepairing / .plist)."
             .to_string(),
     )
+}
+
+fn format_io_error(io_err: &std::io::Error) -> String {
+    match io_err.raw_os_error() {
+        Some(code) => format!("errno={code}, kind={:?}: {io_err}", io_err.kind()),
+        None => format!("kind={:?}: {io_err}", io_err.kind()),
+    }
+}
+
+fn format_idevice_error(err: &idevice::IdeviceError) -> String {
+    use std::error::Error as _;
+    if let Some(src) = err.source() {
+        if let Some(io_err) = src.downcast_ref::<std::io::Error>() {
+            return format!("{err} [{}]", format_io_error(io_err));
+        }
+        return format!("{err} [source={src}, debug={err:?}]");
+    }
+    format!("{err} [{err:?}]")
 }
 
 #[no_mangle]
@@ -919,32 +937,93 @@ async fn run_session_actor(
             let adapter = Adapter::new(Box::new(raw_stream), client_ip, server_ip);
             (adapter.to_async_handle(), rsd_port)
         }
-        LoadedPairingKind::Lockdown(pairing_file) => {
-            let provider = TcpProvider {
-                addr: ip_addr,
-                scope_id: None,
-                pairing_file,
-                label: "r6x9".to_string(),
-            };
-
-            let proxy = match tokio::time::timeout(
-                Duration::from_secs(12),
-                CoreDeviceProxy::connect(&provider),
-            )
-            .await
-            {
-                Ok(Ok(p)) => p,
-                Ok(Err(e)) => {
-                    let _ = ready_tx.send(Err(format!(
-                        "CoreDeviceProxy connect failed ({e}). Ensure r6x9Tunnel VPN is ON and Developer Mode is enabled."
-                    )));
-                    return;
+        LoadedPairingKind::Lockdown(pairing_bytes) => {
+            // Try candidate lockdownd endpoints in priority order:
+            // 1. Requested host_ip (10.7.0.1 from DeviceLocationEngine, matching K7Location / LocalDevVPN / StosVPN)
+            // 2. 10.7.0.1 (if host_ip differed)
+            // 3. 10.7.0.3 (r6x9Tunnel loopback reflection peer)
+            // 4. 127.0.0.1 (local fallback)
+            let mut candidates: Vec<IpAddr> = vec![ip_addr];
+            for fallback_str in ["10.7.0.1", "10.7.0.3", "127.0.0.1"] {
+                if let Ok(fb) = fallback_str.parse::<IpAddr>() {
+                    if !candidates.contains(&fb) {
+                        candidates.push(fb);
+                    }
                 }
-                Err(_) => {
-                    let _ = ready_tx.send(Err(
-                        "Timed out connecting to lockdownd/CoreDeviceProxy (10.7.0.3:62078). Turn ON r6x9Tunnel first."
-                            .to_string(),
-                    ));
+            }
+
+            let mut connected_proxy = None;
+            let mut diagnostics: Vec<String> = Vec::new();
+
+            for cand_ip in candidates {
+                // Step 1: Fast raw TCP pre-probe so we capture exact OS errno / ErrorKind on IP:62078
+                match tokio::time::timeout(
+                    Duration::from_secs(3),
+                    TcpStream::connect((cand_ip, 62078)),
+                )
+                .await
+                {
+                    Ok(Ok(probe_stream)) => {
+                        drop(probe_stream);
+                    }
+                    Ok(Err(io_err)) => {
+                        diagnostics.push(format!(
+                            "{cand_ip}:62078 tcp [{}]",
+                            format_io_error(&io_err)
+                        ));
+                        continue;
+                    }
+                    Err(_) => {
+                        diagnostics.push(format!("{cand_ip}:62078 tcp [timeout 3s]"));
+                        continue;
+                    }
+                }
+
+                // Step 2: Open CoreDeviceProxy over lockdownd on the reachable IP
+                let pf = match PairingFile::from_bytes(&pairing_bytes) {
+                    Ok(pf) => pf,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("Invalid pairing record bytes: {e}")));
+                        return;
+                    }
+                };
+
+                let provider = TcpProvider {
+                    addr: cand_ip,
+                    scope_id: None,
+                    pairing_file: pf,
+                    label: "r6x9".to_string(),
+                };
+
+                match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    CoreDeviceProxy::connect(&provider),
+                )
+                .await
+                {
+                    Ok(Ok(p)) => {
+                        connected_proxy = Some(p);
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        diagnostics.push(format!(
+                            "{cand_ip}:62078 CoreDeviceProxy [{}]",
+                            format_idevice_error(&e)
+                        ));
+                    }
+                    Err(_) => {
+                        diagnostics.push(format!("{cand_ip}:62078 CoreDeviceProxy [timeout 10s]"));
+                    }
+                }
+            }
+
+            let proxy = match connected_proxy {
+                Some(p) => p,
+                None => {
+                    let detail = diagnostics.join(" | ");
+                    let _ = ready_tx.send(Err(format!(
+                        "CoreDeviceProxy connect failed: {detail}. Ensure r6x9Tunnel VPN is ON and Developer Mode is enabled."
+                    )));
                     return;
                 }
             };
@@ -953,7 +1032,10 @@ async fn run_session_actor(
             let adapter = match proxy.create_software_tunnel() {
                 Ok(a) => a,
                 Err(e) => {
-                    let _ = ready_tx.send(Err(format!("Failed to create software tunnel: {e}")));
+                    let _ = ready_tx.send(Err(format!(
+                        "Failed to create software tunnel ({})",
+                        format_idevice_error(&e)
+                    )));
                     return;
                 }
             };
