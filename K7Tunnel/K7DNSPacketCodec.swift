@@ -13,8 +13,43 @@ public struct K7ParsedIPv4Packet: Sendable {
 /// Low-level IPv4 / UDP / DNS packet parser and synthetic response builder
 /// (`blockedReply` + `swapResponse`) with exact RFC 1071 / RFC 768 checksums.
 public enum K7DNSPacketCodec {
+    public static let protoTCP: UInt8 = 6
     public static let protoUDP: UInt8 = 17
     public static let dnsPort: UInt16 = 53
+
+    /// Parses dotted IPv4 string (e.g. `"10.7.0.3"`) into host-order `UInt32`.
+    public static func ipv4HostOrder(from string: String) -> UInt32 {
+        let parts = string.split(separator: ".").compactMap { UInt32($0) }
+        guard parts.count == 4 else { return 0 }
+        return (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]
+    }
+
+    /// Swaps source and destination IPv4 addresses in-place for LocalDevVPN/StosVPN-style
+    /// loopback packet reflection (10.7.0.1 <-> 10.7.0.3), preserving TCP/UDP ports and recomputing
+    /// the IPv4 header checksum. Because `srcIP + dstIP == dstIP + srcIP` in one's-complement math,
+    /// the L4 TCP/UDP pseudo-header checksum remains valid.
+    public static func swapLoopbackIPs(_ packet: Data) -> Data? {
+        guard packet.count >= 20 else { return nil }
+        let version = packet[packet.startIndex] >> 4
+        guard version == 4 else { return nil }
+        let ihl = Int(packet[packet.startIndex] & 0x0F) * 4
+        guard ihl >= 20, packet.count >= ihl else { return nil }
+
+        var out = Data(packet)
+        let src = out[12..<16]
+        let dst = out[16..<20]
+        let srcBytes = Array(src)
+        let dstBytes = Array(dst)
+        out.replaceSubrange(12..<16, with: dstBytes)
+        out.replaceSubrange(16..<20, with: srcBytes)
+
+        // Zero and recompute IPv4 header checksum
+        out[10] = 0
+        out[11] = 0
+        let ipChecksum = internetChecksum(out.subdata(in: 0..<ihl))
+        writeUInt16BE(&out, offset: 10, value: ipChecksum)
+        return out
+    }
 
     /// Parses an IPv4 packet from `NEPacketTunnelFlow`.
     public static func parseIPv4(_ packet: Data) -> K7ParsedIPv4Packet? {

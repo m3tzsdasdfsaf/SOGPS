@@ -8,9 +8,9 @@ import UserNotifications
 public struct K7PairingRecord: Codable, Sendable {
     public let hostID: String
     public let systemBUID: String
-    public let hostPublicKeyBase64: String
-    public let deviceCertificateDigest: String
-    public let pairingCodeHash: String
+    public let udid: String?
+    public let wifiMACAddress: String?
+    public let isVerifiedApplePairing: Bool
     public let rsdEndpointHost: String
     public let rsdEndpointPort: UInt16
     public let createdAt: Date
@@ -20,35 +20,40 @@ public enum K7PairingState: String, Sendable {
     case unpaired = "Unpaired"
     case advertising = "Advertising Bonjour"
     case awaitingCode = "Awaiting Pairing Code"
-    case paired = "Paired"
+    case paired = "Verified Pairing"
+    case localOnly = "Local Key Only"
     case failed = "Pairing Failed"
 }
 
-/// Manages PC-free on-device pairing by advertising `_remotepairing-pairable-host._tcp`
-/// via `Network.framework`, prompting the user via a local `UserNotification` to enter
-/// the pairing code directly on-device, and saving the generated pairing record to `pairingURL`.
+/// Manages pairing files for on-device iOS 17–26 RSD/XPC Location Simulation:
+/// 1. Imports and validates genuine `.mobiledevicepairing` / `.plist` pairing records
+///    (from `idevice_pair`, `SideStore`, `StikDebug`, `JitterbugPair`, etc.).
+/// 2. Also advertises `_remotepairing-pairable-host._tcp` via `Network.framework` and
+///    dispatches local `UserNotification` code prompts.
 @MainActor
 public final class OnDevicePairing: NSObject, ObservableObject {
     @Published public private(set) var state: K7PairingState = .unpaired
     @Published public private(set) var isBonjourAdvertising: Bool = false
     @Published public private(set) var advertisedPort: UInt16 = 0
     @Published public private(set) var pairingRecord: K7PairingRecord?
-    @Published public private(set) var lastMessage: String = "Ready for on-device pairing"
+    @Published public private(set) var lastMessage: String = "Import a real .mobiledevicepairing / .plist file to enable system GPS spoofing."
 
-    /// Local filesystem URL where the persisted pairing record plist/JSON is stored.
+    /// Local filesystem URL where the active pairing plist is persisted.
     public let pairingURL: URL
 
     private let listenerQueue = DispatchQueue(label: "com.k7location.pairing.bonjour", qos: .userInitiated)
     private var listener: NWListener?
+    private let bridge: K7DeviceLocationBridge
     private let logger = Logger(subsystem: K7Constants.appBundleIdentifier, category: "OnDevicePairing")
 
-    public override init() {
+    public init(bridge: K7DeviceLocationBridge = K7DynamicIDeviceBridge()) {
+        self.bridge = bridge
         let baseDir = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: K7Constants.appGroupIdentifier)
             ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let pairingDir = baseDir.appendingPathComponent("K7Pairing", isDirectory: true)
         try? FileManager.default.createDirectory(at: pairingDir, withIntermediateDirectories: true)
-        self.pairingURL = pairingDir.appendingPathComponent("k7_ondevice_pairing.plist")
+        self.pairingURL = pairingDir.appendingPathComponent("k7_pairing.mobiledevicepairing")
         super.init()
 
         UNUserNotificationCenter.current().delegate = self
@@ -57,11 +62,54 @@ public final class OnDevicePairing: NSObject, ObservableObject {
     }
 
     public var isPaired: Bool {
-        pairingRecord != nil && FileManager.default.fileExists(atPath: pairingURL.path)
+        pairingRecord?.isVerifiedApplePairing == true && FileManager.default.fileExists(atPath: pairingURL.path)
+    }
+
+    /// Imports and cryptographically validates a real Apple iOS pairing plist (`.mobiledevicepairing` / `.plist`).
+    public func importPairingFile(from sourceURL: URL) throws {
+        let accessed = sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                sourceURL.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let rawData = try Data(contentsOf: sourceURL)
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("k7_validate_\(UUID().uuidString).plist")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        try rawData.write(to: tempURL, options: [.atomic])
+
+        // Validate via plist key inspection + native Rust idevice::PairingFile parser
+        try bridge.validatePairingFile(at: tempURL)
+
+        let plistObj = try PropertyListSerialization.propertyList(from: rawData, format: nil) as? [String: Any]
+        let hostID = (plistObj?["HostID"] as? String) ?? UUID().uuidString
+        let systemBUID = (plistObj?["SystemBUID"] as? String) ?? UUID().uuidString
+        let udid = plistObj?["UDID"] as? String
+        let wifiMAC = plistObj?["WiFiMACAddress"] as? String
+
+        try rawData.write(to: pairingURL, options: [.atomic])
+
+        let record = K7PairingRecord(
+            hostID: hostID,
+            systemBUID: systemBUID,
+            udid: udid,
+            wifiMACAddress: wifiMAC,
+            isVerifiedApplePairing: true,
+            rsdEndpointHost: K7Constants.tunnelLoopbackPeerIP,
+            rsdEndpointPort: K7Constants.lockdowndPort,
+            createdAt: Date()
+        )
+        self.pairingRecord = record
+        self.state = .paired
+        let shortID = udid.map { String($0.prefix(10)) + "…" } ?? String(hostID.prefix(8)) + "…"
+        self.lastMessage = "Verified Apple pairing file imported (\(shortID)). Ready for iOS 17–26 RSD."
+        logger.info("Imported verified iOS pairing file to \(self.pairingURL.path, privacy: .public)")
     }
 
     /// Starts advertising `_remotepairing-pairable-host._tcp` on the local network and triggers
-    /// an interactive UserNotification allowing the user to submit the 6-digit pairing code.
+    /// an interactive UserNotification allowing the user to submit a 6-digit pairing code.
     public func beginOnDevicePairing() async {
         state = .advertising
         lastMessage = "Starting Bonjour advertiser (\(K7Constants.remotePairingBonjourType))..."
@@ -80,8 +128,7 @@ public final class OnDevicePairing: NSObject, ObservableObject {
         }
     }
 
-    /// Accepts a 6-digit pairing code (either from the UserNotification reply action
-    /// or the in-app pairing sheet), generates a cryptographic pairing record, and writes it to `pairingURL`.
+    /// Accepts a 6-digit code from the notification or in-app input (local key session scaffold).
     public func completePairing(withCode rawCode: String) throws {
         let cleaned = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else {
@@ -90,42 +137,26 @@ public final class OnDevicePairing: NSObject, ObservableObject {
             return
         }
 
-        let privateKey = Curve25519.Signing.PrivateKey()
-        let publicKeyBase64 = privateKey.publicKey.rawRepresentation.base64EncodedString()
-        let codeDigest = SHA256.hash(data: Data(cleaned.utf8))
-            .compactMap { String(format: "%02x", $0) }
-            .joined()
-        let certDigest = SHA256.hash(data: privateKey.publicKey.rawRepresentation)
-            .compactMap { String(format: "%02x", $0) }
-            .joined()
-
         let record = K7PairingRecord(
             hostID: UUID().uuidString,
             systemBUID: UUID().uuidString,
-            hostPublicKeyBase64: publicKeyBase64,
-            deviceCertificateDigest: certDigest,
-            pairingCodeHash: codeDigest,
-            rsdEndpointHost: "127.0.0.1",
-            rsdEndpointPort: advertisedPort > 0 ? advertisedPort : 49152,
+            udid: nil,
+            wifiMACAddress: nil,
+            isVerifiedApplePairing: false,
+            rsdEndpointHost: K7Constants.tunnelLoopbackPeerIP,
+            rsdEndpointPort: K7Constants.lockdowndPort,
             createdAt: Date()
         )
-
-        let encoder = PropertyListEncoder()
-        encoder.outputFormat = .xml
-        let plistData = try encoder.encode(record)
-        try plistData.write(to: pairingURL, options: [.atomic])
-
         self.pairingRecord = record
-        self.state = .paired
-        self.lastMessage = "Pairing record saved to \(pairingURL.lastPathComponent)"
-        logger.info("On-device pairing completed and saved at \(self.pairingURL.path, privacy: .public)")
+        self.state = .localOnly
+        self.lastMessage = "Local session code accepted. For real system GPS injection, import a .mobiledevicepairing / .plist file."
     }
 
     public func deletePairingRecord() {
         try? FileManager.default.removeItem(at: pairingURL)
         pairingRecord = nil
         state = isBonjourAdvertising ? .advertising : .unpaired
-        lastMessage = "Pairing record removed."
+        lastMessage = "Pairing record removed. Import a .mobiledevicepairing / .plist file."
     }
 
     // MARK: - Bonjour Advertisement
@@ -156,7 +187,7 @@ public final class OnDevicePairing: NSObject, ObservableObject {
                         if !self.isPaired {
                             self.state = .awaitingCode
                         }
-                        self.lastMessage = "Bonjour active on port \(self.advertisedPort) — awaiting pairing code."
+                        self.lastMessage = "Bonjour active on port \(self.advertisedPort)."
                     case .failed(let error):
                         self.isBonjourAdvertising = false
                         self.state = .failed
@@ -185,9 +216,7 @@ public final class OnDevicePairing: NSObject, ObservableObject {
     private nonisolated func handleIncomingPairingConnection(_ connection: NWConnection) {
         connection.stateUpdateHandler = { state in
             if case .ready = state {
-                connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { _, _, _, _ in
-                    // Keep channel alive during local pairing handshake exchange
-                }
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { _, _, _, _ in }
             }
         }
         connection.start(queue: listenerQueue)
@@ -217,13 +246,13 @@ public final class OnDevicePairing: NSObject, ObservableObject {
         do {
             let granted = try await center.requestAuthorization(options: [.alert, .sound, .badge])
             guard granted else {
-                lastMessage = "Notifications denied — enter pairing code directly inside K7Location."
+                lastMessage = "Notifications denied — enter code or import pairing file inside K7Location."
                 return
             }
 
             let content = UNMutableNotificationContent()
             content.title = "K7Location On-Device Pairing"
-            content.body = "Pull down or tap to enter the 6-digit pairing code to generate your local RSD pairing record."
+            content.body = "Pull down to enter the 6-digit pairing code, or import your .mobiledevicepairing file in Engine Diagnostics."
             content.sound = .default
             content.categoryIdentifier = K7Constants.pairingNotificationCategory
 
@@ -234,23 +263,44 @@ public final class OnDevicePairing: NSObject, ObservableObject {
                 trigger: trigger
             )
             try await center.add(request)
-            lastMessage = "Pairing notification dispatched. Enter code in notification or below."
         } catch {
             lastMessage = "Notification error: \(error.localizedDescription)"
         }
     }
 
     private func loadExistingPairingRecord() {
-        guard FileManager.default.fileExists(atPath: pairingURL.path),
-              let data = try? Data(contentsOf: pairingURL),
-              let decoded = try? PropertyListDecoder().decode(K7PairingRecord.self, from: data) else {
+        guard FileManager.default.fileExists(atPath: pairingURL.path) else {
             state = .unpaired
             pairingRecord = nil
             return
         }
-        pairingRecord = decoded
-        state = .paired
-        lastMessage = "Loaded local pairing record (\(decoded.hostID.prefix(8))…)"
+
+        do {
+            try bridge.validatePairingFile(at: pairingURL)
+            let data = try Data(contentsOf: pairingURL)
+            let plistObj = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+            let hostID = (plistObj?["HostID"] as? String) ?? UUID().uuidString
+            let systemBUID = (plistObj?["SystemBUID"] as? String) ?? UUID().uuidString
+            let udid = plistObj?["UDID"] as? String
+            let wifiMAC = plistObj?["WiFiMACAddress"] as? String
+
+            pairingRecord = K7PairingRecord(
+                hostID: hostID,
+                systemBUID: systemBUID,
+                udid: udid,
+                wifiMACAddress: wifiMAC,
+                isVerifiedApplePairing: true,
+                rsdEndpointHost: K7Constants.tunnelLoopbackPeerIP,
+                rsdEndpointPort: K7Constants.lockdowndPort,
+                createdAt: Date()
+            )
+            state = .paired
+            lastMessage = "Verified iOS pairing file loaded (\(hostID.prefix(8))…)."
+        } catch {
+            state = .unpaired
+            pairingRecord = nil
+            lastMessage = "Import a valid .mobiledevicepairing / .plist file to enable system GPS simulation."
+        }
     }
 }
 

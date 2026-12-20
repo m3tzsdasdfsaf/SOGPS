@@ -9,7 +9,7 @@ on:
 
 jobs:
   build-ipa:
-    name: Build Unsigned iOS IPA
+    name: Build Unsigned iOS IPA (with Native idevice Rust Core)
     runs-on: macos-15
 
     steps:
@@ -20,6 +20,33 @@ jobs:
         run: |
           xcodebuild -version
           xcode-select -p
+
+      - name: Setup Rust Toolchain (aarch64-apple-ios)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: K7RustCore
+
+      - name: Build K7RustCore (idevice 0.1.68 staticlib for iOS arm64)
+        run: |
+          set -euo pipefail
+          export SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
+          export CC_aarch64_apple_ios="$(xcrun --sdk iphoneos --find clang)"
+          export AR_aarch64_apple_ios="$(xcrun --sdk iphoneos --find ar)"
+          export IPHONEOS_DEPLOYMENT_TARGET="17.0"
+
+          cargo build \
+            --manifest-path K7RustCore/Cargo.toml \
+            --release \
+            --target aarch64-apple-ios
+
+          mkdir -p K7Location/Vendor
+          cp K7RustCore/target/aarch64-apple-ios/release/libk7_rust_core.a K7Location/Vendor/libk7_rust_core.a
+          ls -lh K7Location/Vendor/libk7_rust_core.a
 
       - name: Install XcodeGen
         run: |
@@ -34,6 +61,7 @@ jobs:
 
       - name: Build K7Location (Release, Unsigned)
         run: |
+          set -o pipefail
           xcodebuild \
             -project K7Location.xcodeproj \
             -scheme K7Location \

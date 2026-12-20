@@ -25,6 +25,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var dnsForwardedCount: Int = 0
     private var resolvedBlockedIPCount: Int = 0
     private var isStopping: Bool = false
+    private var loggedLoopbackHandshake: Bool = false
+
+    private let localTunnelIP: UInt32 = K7DNSPacketCodec.ipv4HostOrder(from: K7Constants.tunnelLocalIP)
+    private let loopbackPeerIP: UInt32 = K7DNSPacketCodec.ipv4HostOrder(from: K7Constants.tunnelLoopbackPeerIP)
 
     public override func startTunnel(
         options: [String: NSObject]?,
@@ -176,6 +180,25 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         // Only inspect IPv4 packets here
         guard protocolFamily.int32Value == AF_INET,
               let parsed = K7DNSPacketCodec.parseIPv4(packet) else {
+            return
+        }
+
+        // 0. On-Device Loopback Reflection (10.7.0.1 <-> 10.7.0.3):
+        // Reflects TCP/UDP packets back into the iPhone's own network stack so K7Location's
+        // native `idevice` CoreDeviceProxy/RSD engine can connect to lockdownd (62078+) on-device.
+        let isLoopbackForward = (parsed.sourceIP == localTunnelIP && parsed.destinationIP == loopbackPeerIP)
+        let isLoopbackReturn = (parsed.sourceIP == loopbackPeerIP && parsed.destinationIP == localTunnelIP)
+        if isLoopbackForward || isLoopbackReturn {
+            if let reflected = K7DNSPacketCodec.swapLoopbackIPs(packet) {
+                packetFlow.writePackets([reflected], withProtocols: [NSNumber(value: AF_INET)])
+                if isLoopbackForward && !loggedLoopbackHandshake {
+                    loggedLoopbackHandshake = true
+                    K7SharedDefaults.shared.appendTunnelLog(
+                        action: "LOOPBACK",
+                        target: "\(K7Constants.tunnelLoopbackPeerIP) <-> lockdownd/RSD"
+                    )
+                }
+            }
             return
         }
 

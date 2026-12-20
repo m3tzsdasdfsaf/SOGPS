@@ -9,7 +9,7 @@ import SwiftUI
 /// Engine C (`K7TunnelManager`), and silent background audio keep-alive.
 @MainActor
 public final class K7AppState: ObservableObject {
-    @Published public var selectedEngine: K7EngineType = .virtualAccessory
+    @Published public var selectedEngine: K7EngineType = .onDevicePairing
     @Published public var selectedSourceMode: K7SourceMode = .staticPoint
     @Published public var targetCoordinate: K7Coordinate
     @Published public var activeCoordinate: K7Coordinate
@@ -122,6 +122,15 @@ public final class K7AppState: ObservableObject {
     public func startSimulation() async {
         statusBannerMessage = nil
         backgroundAudio.start()
+
+        // Engine B (iOS 17-26 RSD/DVT) requires K7Tunnel loopback (10.7.0.1 <-> 10.7.0.3) to be active.
+        if selectedEngine == .onDevicePairing && tunnelManager.connectionState != .connected {
+            await tunnelManager.startTunnel()
+            for _ in 0..<20 {
+                if tunnelManager.connectionState == .connected { break }
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+        }
 
         do {
             try await currentEngine.startSimulation(at: activeCoordinate)

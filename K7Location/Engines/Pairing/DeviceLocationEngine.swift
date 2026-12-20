@@ -2,9 +2,10 @@ import Combine
 import Foundation
 import os
 
-/// Engine B coordinator: opens an RSD/XPC developer location simulation session using
-/// opaque C-interop handles (`locPairingHandle`, `locAdapterHandle`, `locServerHandle`,
-/// `locSimHandle`) and maintains a `refreshTimer` so iOS never times out the active coordinate.
+/// Engine B coordinator: opens a real CoreDeviceProxy -> Software Tunnel -> RSD -> DVT
+/// `LocationSimulationClient` session over K7Tunnel loopback (`10.7.0.3:62078`) using
+/// `K7RustCore` (`idevice 0.1.68`) for iOS 17 through the latest iOS release, and maintains
+/// a `refreshTimer` so iOS never drops the active simulated coordinate.
 @MainActor
 public final class DeviceLocationEngine: ObservableObject, K7LocationEngineProtocol {
     public let engineType: K7EngineType = .onDevicePairing
@@ -26,6 +27,7 @@ public final class DeviceLocationEngine: ObservableObject, K7LocationEngineProto
     private let bridge: K7DeviceLocationBridge
     private var refreshTimer: Timer?
     private var activeCoordinate: K7Coordinate?
+    private var isPushingCoordinate: Bool = false
     private let logger = Logger(subsystem: K7Constants.appBundleIdentifier, category: "DeviceLocationEngine")
 
     public var isSimulating: Bool {
@@ -36,44 +38,61 @@ public final class DeviceLocationEngine: ObservableObject, K7LocationEngineProto
         bridge.backendLabel
     }
 
+    public var isNativeCoreLinked: Bool {
+        bridge.isNativeCoreLinked
+    }
+
     public init(
         pairing: OnDevicePairing? = nil,
         bridge: K7DeviceLocationBridge = K7DynamicIDeviceBridge()
     ) {
-        self.pairing = pairing ?? OnDevicePairing()
         self.bridge = bridge
+        self.pairing = pairing ?? OnDevicePairing(bridge: bridge)
     }
 
     public func startSimulation(at coordinate: K7Coordinate) async throws {
         status = .connecting
-        statusDetail = "Opening RSD/XPC Location Simulation session..."
+        statusDetail = "Connecting to CoreDeviceProxy / RSD (10.7.0.3:62078)..."
         activeCoordinate = coordinate
 
-        // If no pairing record exists yet, initialize an on-device loopback pairing record automatically
-        // or use the user-generated pairing file at `pairing.pairingURL`.
-        if !pairing.isPaired {
-            try pairing.completePairing(withCode: "000000")
+        guard pairing.isPaired else {
+            status = .error
+            statusDetail = K7DeviceInteropError.pairingRecordMissing.localizedDescription
+            throw K7DeviceInteropError.pairingRecordMissing
         }
 
+        let pairingURL = pairing.pairingURL
+        let loopbackHost = K7Constants.tunnelLoopbackPeerIP
+        let loopbackPort = K7Constants.lockdowndPort
+        let bridgeRef = self.bridge
+
         do {
-            let pairingHandle = try bridge.loadPairing(from: pairing.pairingURL)
-            let host = pairing.pairingRecord?.rsdEndpointHost ?? "127.0.0.1"
-            let port = pairing.pairingRecord?.rsdEndpointPort ?? 49152
-            let adapterHandle = try bridge.openAdapter(pairing: pairingHandle, host: host, port: port)
-            let serverHandle = try bridge.openRSDServer(adapter: adapterHandle, pairing: pairingHandle)
-            let simHandle = try bridge.openLocationSimulation(server: serverHandle)
+            // Run blocking TLS/CoreDeviceProxy/RSD/DVT handshake on a detached background task
+            let opened = try await Task.detached(priority: .userInitiated) {
+                let pHandle = try bridgeRef.loadPairing(from: pairingURL)
+                let aHandle = try bridgeRef.openAdapter(pairing: pHandle, host: loopbackHost, port: loopbackPort)
+                let sHandle = try bridgeRef.openRSDServer(adapter: aHandle, pairing: pHandle)
+                let simHandle = try bridgeRef.openLocationSimulation(server: sHandle)
+                try bridgeRef.setLocation(
+                    simHandle: simHandle,
+                    latitude: coordinate.latitude,
+                    longitude: coordinate.longitude
+                )
+                return (pHandle, aHandle, sHandle, simHandle)
+            }.value
 
-            self.locPairingHandle = pairingHandle
-            self.locAdapterHandle = adapterHandle
-            self.locServerHandle = serverHandle
-            self.locSimHandle = simHandle
+            self.locPairingHandle = opened.0
+            self.locAdapterHandle = opened.1
+            self.locServerHandle = opened.2
+            self.locSimHandle = opened.3
 
-            try pushCoordinateNow(coordinate)
+            self.pushCount &+= 1
+            self.lastPushDate = Date()
             startRefreshTimer()
 
             status = .active
-            statusDetail = "RSD/XPC Active (\(bridge.backendLabel))"
-            logger.info("DeviceLocationEngine started RSD/XPC simulation.")
+            statusDetail = "RSD/DVT Active (\(bridge.backendLabel))"
+            logger.info("DeviceLocationEngine connected and injected initial coordinate.")
         } catch {
             teardownHandles()
             status = .error
@@ -91,19 +110,13 @@ public final class DeviceLocationEngine: ObservableObject, K7LocationEngineProto
         activeCoordinate = coordinate
         guard isSimulating else { return }
 
-        do {
-            try pushCoordinateNow(coordinate)
-            if fastSwitch {
-                // Re-send once shortly after pin change to reinforce RSD/XPC handoff
-                Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 150_000_000)
-                    guard let self, self.isSimulating, let latest = self.activeCoordinate else { return }
-                    try? self.pushCoordinateNow(latest)
-                }
+        pushCoordinateAsync(coordinate)
+        if fastSwitch {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                guard let self, self.isSimulating, let latest = self.activeCoordinate else { return }
+                self.pushCoordinateAsync(latest)
             }
-        } catch {
-            status = .error
-            statusDetail = "RSD push failed: \(error.localizedDescription)"
         }
     }
 
@@ -111,17 +124,36 @@ public final class DeviceLocationEngine: ObservableObject, K7LocationEngineProto
         refreshTimer?.invalidate()
         refreshTimer = nil
 
-        if let sim = locSimHandle {
-            try? bridge.clearLocation(simHandle: sim)
-        }
-        teardownHandles()
+        let sim = locSimHandle
+        let server = locServerHandle
+        let adapter = locAdapterHandle
+        let pairingH = locPairingHandle
+        let bridgeRef = self.bridge
+
+        locSimHandle = nil
+        locServerHandle = nil
+        locAdapterHandle = nil
+        locPairingHandle = nil
         activeCoordinate = nil
+
+        await Task.detached(priority: .userInitiated) {
+            if let sim {
+                try? bridgeRef.clearLocation(simHandle: sim)
+            }
+            bridgeRef.closeAll(
+                simHandle: sim,
+                serverHandle: server,
+                adapterHandle: adapter,
+                pairingHandle: pairingH
+            )
+        }.value
+
         status = .idle
         statusDetail = "RSD/XPC Engine Standby"
-        logger.info("DeviceLocationEngine stopped simulation.")
+        logger.info("DeviceLocationEngine stopped simulation and cleared GPS override.")
     }
 
-    // MARK: - Refresh Timer & Injection
+    // MARK: - Refresh Timer & Non-Blocking Injection
 
     private func startRefreshTimer() {
         refreshTimer?.invalidate()
@@ -131,11 +163,7 @@ public final class DeviceLocationEngine: ObservableObject, K7LocationEngineProto
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isSimulating, let coord = self.activeCoordinate else { return }
-                do {
-                    try self.pushCoordinateNow(coord)
-                } catch {
-                    self.logger.error("RSD refreshTimer push error: \(error.localizedDescription)")
-                }
+                self.pushCoordinateAsync(coord)
             }
         }
         if let refreshTimer {
@@ -143,17 +171,28 @@ public final class DeviceLocationEngine: ObservableObject, K7LocationEngineProto
         }
     }
 
-    private func pushCoordinateNow(_ coordinate: K7Coordinate) throws {
-        guard let simHandle = locSimHandle else {
-            throw K7DeviceInteropError.sessionOpenFailed(-1)
+    private func pushCoordinateAsync(_ coordinate: K7Coordinate) {
+        guard !isPushingCoordinate, let simHandle = locSimHandle else { return }
+        isPushingCoordinate = true
+        let bridgeRef = self.bridge
+
+        Task { @MainActor [weak self] in
+            defer { self?.isPushingCoordinate = false }
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try bridgeRef.setLocation(
+                        simHandle: simHandle,
+                        latitude: coordinate.latitude,
+                        longitude: coordinate.longitude
+                    )
+                }.value
+                self?.pushCount &+= 1
+                self?.lastPushDate = Date()
+            } catch {
+                self?.logger.error("RSD push error: \(error.localizedDescription)")
+                self?.statusDetail = "RSD warning: \(error.localizedDescription)"
+            }
         }
-        try bridge.setLocation(
-            simHandle: simHandle,
-            latitude: coordinate.latitude,
-            longitude: coordinate.longitude
-        )
-        pushCount &+= 1
-        lastPushDate = Date()
     }
 
     private func teardownHandles() {

@@ -1,13 +1,16 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
-/// Live diagnostics & control sheet for Engine A (Virtual Accessory iAP2/NMEA + Kalman Burst)
-/// and Engine B (On-Device Pairing Bonjour + UserNotification pairing code + RSD/XPC).
+/// Live diagnostics & control sheet for Engine B (Native iOS 17–26 `idevice` RSD/DVT + Pairing File Importer)
+/// and Engine A (Virtual Accessory iAP2/NMEA + Kalman Burst).
 public struct K7EngineDetailsSheet: View {
     @EnvironmentObject private var appState: K7AppState
     @Environment(\.dismiss) private var dismiss
 
+    @State private var showPairingImporter: Bool = false
     @State private var manualPairingCode: String = ""
     @State private var pairingFeedback: String?
+    @State private var pairingFeedbackIsError: Bool = false
 
     public init() {}
 
@@ -18,8 +21,8 @@ public struct K7EngineDetailsSheet: View {
 
                 ScrollView {
                     VStack(spacing: 16) {
-                        accessoryEngineCard
                         onDevicePairingCard
+                        accessoryEngineCard
                         backgroundExecutionCard
                     }
                     .padding(16)
@@ -33,7 +36,148 @@ public struct K7EngineDetailsSheet: View {
                         .foregroundStyle(K7Theme.accentBright)
                 }
             }
+            .fileImporter(
+                isPresented: $showPairingImporter,
+                allowedContentTypes: [.data, .propertyList, .xml, .item],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    guard let fileURL = urls.first else { return }
+                    do {
+                        try appState.deviceEngine.pairing.importPairingFile(from: fileURL)
+                        pairingFeedback = "Verified Apple pairing file imported successfully!"
+                        pairingFeedbackIsError = false
+                    } catch {
+                        pairingFeedback = error.localizedDescription
+                        pairingFeedbackIsError = true
+                    }
+                case .failure(let error):
+                    pairingFeedback = "Import cancelled: \(error.localizedDescription)"
+                    pairingFeedbackIsError = true
+                }
+            }
         }
+    }
+
+    // MARK: - Engine B: On-Device Pairing (iOS 17–26 Native RSD / DVT)
+
+    private var onDevicePairingCard: some View {
+        let engine = appState.deviceEngine
+        let pairing = engine.pairing
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Engine B: On-Device RSD/DVT", systemImage: "link.circle.fill")
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                Spacer()
+                Text(pairing.state.rawValue)
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundStyle(pairing.isPaired ? K7Theme.statusActive : K7Theme.statusWarning)
+            }
+
+            infoRow("RSD/XPC Backend", engine.backendLabel)
+            infoRow("Loopback Endpoint", "\(K7Constants.tunnelLoopbackPeerIP):\(K7Constants.lockdowndPort)")
+            infoRow("K7Tunnel VPN", appState.tunnelManager.connectionState.rawValue)
+            infoRow("Pairing File", pairing.isPaired ? "Verified (.mobiledevicepairing)" : "Missing — Import Below")
+            infoRow("RSD Coordinate Pushes", "\(engine.pushCount)")
+
+            Text(pairing.lastMessage)
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.76))
+
+            // Primary CTA: Import Real iOS Pairing File (.mobiledevicepairing / .plist)
+            Button {
+                showPairingImporter = true
+            } label: {
+                Label("Import Pairing File (.mobiledevicepairing / .plist)", systemImage: "doc.badge.plus")
+                    .font(.caption.bold())
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(
+                        LinearGradient(
+                            colors: [K7Theme.accent, K7Theme.accentBright],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        ),
+                        in: RoundedRectangle(cornerRadius: 10)
+                    )
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    Task {
+                        await pairing.beginOnDevicePairing()
+                    }
+                } label: {
+                    Label("Bonjour + Notify", systemImage: "bell.badge.fill")
+                        .font(.caption.bold())
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(K7Theme.surfaceElevated, in: RoundedRectangle(cornerRadius: 10))
+                }
+
+                if pairing.isPaired {
+                    Button(role: .destructive) {
+                        pairing.deletePairingRecord()
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.caption.bold())
+                            .foregroundStyle(.white)
+                            .padding(9)
+                            .background(K7Theme.statusDanger.opacity(0.8), in: RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+            }
+
+            // Direct in-app pairing code entry
+            HStack(spacing: 8) {
+                TextField("6-digit pairing code", text: $manualPairingCode)
+                    .keyboardType(.numberPad)
+                    .textFieldStyle(.roundedBorder)
+
+                Button("Pair") {
+                    do {
+                        try pairing.completePairing(withCode: manualPairingCode)
+                        manualPairingCode = ""
+                        pairingFeedback = pairing.lastMessage
+                        pairingFeedbackIsError = false
+                    } catch {
+                        pairingFeedback = error.localizedDescription
+                        pairingFeedbackIsError = true
+                    }
+                }
+                .font(.caption.bold())
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(K7Theme.surfaceElevated, in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            if let pairingFeedback {
+                Text(pairingFeedback)
+                    .font(.caption2)
+                    .foregroundStyle(pairingFeedbackIsError ? K7Theme.statusDanger : K7Theme.statusActive)
+            }
+
+            // Quick iOS 17–26 Setup Guide
+            VStack(alignment: .leading, spacing: 4) {
+                Text("iOS 17 – LATEST CHECKLIST")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundStyle(K7Theme.accentBright)
+                Text("1. Enable Developer Mode in iOS Settings → Privacy & Security.\n2. Import your iPhone's .mobiledevicepairing / .plist file above.\n3. Ensure K7Tunnel VPN shield is ON (Protected), then tap Start Simulation.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.68))
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 10))
+        }
+        .padding(14)
+        .background(K7Theme.surface, in: RoundedRectangle(cornerRadius: 16))
     }
 
     // MARK: - Engine A: Virtual Accessory (iAP2 / NMEA)
@@ -86,91 +230,6 @@ public struct K7EngineDetailsSheet: View {
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 10))
-            }
-        }
-        .padding(14)
-        .background(K7Theme.surface, in: RoundedRectangle(cornerRadius: 16))
-    }
-
-    // MARK: - Engine B: On-Device Pairing (RSD / XPC)
-
-    private var onDevicePairingCard: some View {
-        let engine = appState.deviceEngine
-        let pairing = engine.pairing
-
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("Engine B: On-Device Pairing", systemImage: "link.circle.fill")
-                    .font(.headline)
-                    .foregroundStyle(.white)
-                Spacer()
-                Text(pairing.state.rawValue)
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundStyle(pairing.isPaired ? K7Theme.statusActive : K7Theme.statusWarning)
-            }
-
-            infoRow("RSD/XPC Backend", engine.backendLabel)
-            infoRow("Bonjour Advertiser", pairing.isBonjourAdvertising ? "_remotepairing-pairable-host._tcp (:\(pairing.advertisedPort))" : "Inactive")
-            infoRow("Pairing Record", pairing.isPaired ? pairing.pairingURL.lastPathComponent : "Not Created")
-            infoRow("RSD Coordinate Pushes", "\(engine.pushCount)")
-
-            Text(pairing.lastMessage)
-                .font(.caption)
-                .foregroundStyle(.white.opacity(0.7))
-
-            HStack(spacing: 8) {
-                Button {
-                    Task {
-                        await pairing.beginOnDevicePairing()
-                    }
-                } label: {
-                    Label("Start Bonjour + Notify", systemImage: "bell.badge.fill")
-                        .font(.caption.bold())
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 9)
-                        .background(K7Theme.accent, in: RoundedRectangle(cornerRadius: 10))
-                }
-
-                if pairing.isPaired {
-                    Button(role: .destructive) {
-                        pairing.deletePairingRecord()
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.caption.bold())
-                            .foregroundStyle(.white)
-                            .padding(9)
-                            .background(K7Theme.statusDanger.opacity(0.8), in: RoundedRectangle(cornerRadius: 10))
-                    }
-                }
-            }
-
-            // Direct in-app pairing code entry fallback
-            HStack(spacing: 8) {
-                TextField("6-digit pairing code", text: $manualPairingCode)
-                    .keyboardType(.numberPad)
-                    .textFieldStyle(.roundedBorder)
-
-                Button("Pair") {
-                    do {
-                        try pairing.completePairing(withCode: manualPairingCode)
-                        manualPairingCode = ""
-                        pairingFeedback = "Local pairing record saved."
-                    } catch {
-                        pairingFeedback = error.localizedDescription
-                    }
-                }
-                .font(.caption.bold())
-                .foregroundStyle(.white)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(K7Theme.accentBright, in: RoundedRectangle(cornerRadius: 8))
-            }
-
-            if let pairingFeedback {
-                Text(pairingFeedback)
-                    .font(.caption2)
-                    .foregroundStyle(K7Theme.statusActive)
             }
         }
         .padding(14)

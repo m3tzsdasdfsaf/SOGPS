@@ -7,3 +7,5 @@ DerivedData/
 Payload/
 .build/
 *.xcuserstate
+K7RustCore/target/
+K7Location/Vendor/

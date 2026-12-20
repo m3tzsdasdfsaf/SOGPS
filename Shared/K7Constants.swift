@@ -5,9 +5,12 @@ public enum K7Constants {
     public static let tunnelBundleIdentifier = "com.k7location.app.tunnel"
     public static let appGroupIdentifier = "group.com.k7location.shared"
 
-    // MARK: - Anti-Snapback Virtual Interface (K7Tunnel)
+    // MARK: - Anti-Snapback + Local Loopback Virtual Interface (K7Tunnel)
     public static let tunnelLocalIP = "10.7.0.1"
     public static let tunnelVirtualDNSIP = "10.7.0.2"
+    /// Virtual loopback peer IP inside 10.7.0.0/24 routed back to the iPhone's own lockdownd/CoreDeviceProxy (port 62078+).
+    public static let tunnelLoopbackPeerIP = "10.7.0.3"
+    public static let lockdowndPort: UInt16 = 62078
     public static let tunnelSubnetMask = "255.255.255.0"
     public static let tunnelSubnetAddress = "10.7.0.0"
     public static let upstreamDNSPrimary = "1.1.1.1"
