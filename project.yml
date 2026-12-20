@@ -47,6 +47,7 @@ targets:
       - sdk: Network.framework
       - sdk: NetworkExtension.framework
       - sdk: AVFAudio.framework
+      - sdk: CFNetwork.framework
       - sdk: CryptoKit.framework
       - sdk: Security.framework
       - sdk: SystemConfiguration.framework
@@ -79,7 +80,7 @@ targets:
           DEPLOYMENT_POSTPROCESSING: YES
           STRIP_INSTALLED_PRODUCT: YES
           COPY_PHASE_STRIP: YES
-          STRIP_STYLE: all
+          STRIP_STYLE: non-global
           DEAD_CODE_STRIPPING: YES
           SWIFT_COMPILATION_MODE: wholemodule
           SWIFT_OPTIMIZATION_LEVEL: "-O"

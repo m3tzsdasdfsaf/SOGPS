@@ -16,6 +16,7 @@
 //  decompilation, hooking, or redistribution is strictly prohibited.
 //
 
+import CFNetwork
 import CryptoKit
 import Darwin
 import Foundation
@@ -232,12 +233,14 @@ public enum R6X9SecurityVault {
     }
 
     public static func isSystemHTTPProxyEnabled() -> Bool {
-        guard let proxySettings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
+        guard let unmanaged = CFNetworkCopySystemProxySettings(),
+              let proxySettings = unmanaged.takeRetainedValue() as? [String: Any] else {
             return false
         }
-        let httpEnabled = (proxySettings[kCFNetworkProxiesHTTPEnable as String] as? NSNumber)?.boolValue ?? false
+        let httpEnabled = (proxySettings["HTTPEnable"] as? NSNumber)?.boolValue ?? false
         let httpsEnabled = (proxySettings["HTTPSEnable"] as? NSNumber)?.boolValue ?? false
-        return httpEnabled || httpsEnabled
+        let hasHTTPProxy = (proxySettings["HTTPProxy"] as? String)?.isEmpty == false
+        return httpEnabled || httpsEnabled || hasHTTPProxy
     }
 
     // MARK: - Device-Bound Keychain Sealed License Storage
