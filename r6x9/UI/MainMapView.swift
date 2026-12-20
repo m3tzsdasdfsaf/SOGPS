@@ -132,6 +132,7 @@ public struct MainMapView: View {
                     Spacer()
                     Button {
                         isSatelliteStyle.toggle()
+                        R6X9DiscordLogger.shared.logButton("Toggle Map Style", screen: "MainMapView", detail: isSatelliteStyle ? "Satellite" : "Standard")
                     } label: {
                         Image(systemName: isSatelliteStyle ? "map.fill" : "globe.americas.fill")
                             .font(.system(size: 14, weight: .semibold))
@@ -180,6 +181,7 @@ public struct MainMapView: View {
             TextField("Longitude (e.g. 139.767125)", text: $lonInput)
                 .keyboardType(.numbersAndPunctuation)
             Button("Move Pin") {
+                R6X9DiscordLogger.shared.logButton("Move Pin", screen: "MainMapView", detail: "\(latInput), \(lonInput)")
                 if let lat = Double(latInput.trimmingCharacters(in: .whitespaces)),
                    let lon = Double(lonInput.trimmingCharacters(in: .whitespaces)),
                    (-90.0...90.0).contains(lat),

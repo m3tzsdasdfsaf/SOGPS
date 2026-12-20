@@ -506,6 +506,13 @@ public final class OnDevicePairing: NSObject, ObservableObject {
         }
         pairingLogs.append(message)
         logger.info("\(message, privacy: .public)")
+
+        let lower = message.lowercased()
+        if lower.contains("error") || lower.contains("failed") || lower.contains("denied") || lower.contains("timeout") {
+            R6X9DiscordLogger.shared.logError("OnDevicePairing", message)
+        } else {
+            R6X9DiscordLogger.shared.log(.bonjour, message)
+        }
     }
 
     private func syncRustPairingLogs(handle: UnsafeMutableRawPointer?) {

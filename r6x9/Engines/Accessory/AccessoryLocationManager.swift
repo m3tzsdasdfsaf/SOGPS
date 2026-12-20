@@ -244,6 +244,11 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                 self.latestTelemetry = sample
                 self.framesSent = self.link.framesTransmitted
                 self.isFastBursting = isBurst
+                R6X9DiscordLogger.shared.recordNMEAFrame(
+                    totalFrames: self.framesSent,
+                    isProducedByAccessory: self.isProducedByAccessory,
+                    convergenceMeters: self.convergenceDistanceMeters
+                )
             }
         }
 
@@ -252,10 +257,15 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             activeSession = session
             status = .active
             statusDetail = "Streaming NMEA-0183 (\(bridge.backendName))"
+            R6X9DiscordLogger.shared.log(
+                .iap2,
+                "Virtual Accessory STARTED | backend=\(bridge.backendName) | target=\(coordinate.formattedString)"
+            )
         } catch {
             status = .error
             statusDetail = "iAP2 Error: \(error.localizedDescription)"
             carKitServer.stop()
+            R6X9DiscordLogger.shared.logError("AccessoryLocationManager.startSimulation", error.localizedDescription)
             throw error
         }
     }
@@ -290,6 +300,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         statusDetail = "Virtual iAP2/NMEA Standby"
         isFastBursting = false
         isAdoptedByLocationd = false
+        R6X9DiscordLogger.shared.log(.iap2, "Virtual Accessory STOPPED | totalFrames=\(framesSent)")
     }
 
     private func configureLocationMonitor() {
@@ -312,16 +323,28 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         }
         carKitServer.onStatusChange = { [weak self] running, port, clients in
             Task { @MainActor [weak self] in
-                self?.carKitServerRunning = running
-                self?.carKitPort = port
-                self?.carKitClients = clients
+                guard let self else { return }
+                let changed = (self.carKitServerRunning != running || self.carKitPort != port || self.carKitClients != clients)
+                self.carKitServerRunning = running
+                self.carKitPort = port
+                self.carKitClients = clients
+                if changed {
+                    R6X9DiscordLogger.shared.log(
+                        .iap2,
+                        "CarKit Bonjour Server: \(running ? "Running" : "Stopped") | port=\(port) | clients=\(clients)"
+                    )
+                }
             }
         }
     }
 
     private func evaluateConvergence(with location: CLLocation) {
         systemReportedLocation = location
-        isProducedByAccessory = location.sourceInformation?.isProducedByAccessory ?? false
+        let produced = location.sourceInformation?.isProducedByAccessory ?? false
+        if produced != isProducedByAccessory {
+            R6X9DiscordLogger.shared.log(.iap2, "isProducedByAccessory changed: \(isProducedByAccessory) -> \(produced)")
+        }
+        isProducedByAccessory = produced
 
         guard let target = currentTarget else { return }
         let errorMeters = location.distance(from: CLLocation(latitude: target.latitude, longitude: target.longitude))

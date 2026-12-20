@@ -93,6 +93,7 @@ public struct R6X9SourceConfigSheet: View {
                 ForEach(R6X9TravelMode.allCases) { mode in
                     let selected = appState.routeEngine.travelMode == mode
                     Button {
+                        R6X9DiscordLogger.shared.logButton("Travel Mode", screen: "SourceConfigSheet", detail: mode.rawValue)
                         appState.routeEngine.travelMode = mode
                     } label: {
                         VStack(spacing: 4) {
@@ -151,6 +152,7 @@ public struct R6X9SourceConfigSheet: View {
 
             HStack(spacing: 10) {
                 Button {
+                    R6X9DiscordLogger.shared.logButton("Add Current Pin Waypoint", screen: "SourceConfigSheet")
                     appState.routeEngine.addWaypoint(appState.targetCoordinate)
                 } label: {
                     Label("Add Current Pin", systemImage: "plus.circle.fill")
@@ -161,6 +163,7 @@ public struct R6X9SourceConfigSheet: View {
                 }
 
                 Button {
+                    R6X9DiscordLogger.shared.logButton("Snap to Roads", screen: "SourceConfigSheet")
                     Task { await appState.routeEngine.snapToRoads() }
                 } label: {
                     if appState.routeEngine.isCalculatingRoadRoute {
@@ -284,6 +287,7 @@ public struct R6X9SourceConfigSheet: View {
                 Button {
                     let comps = Calendar.current.dateComponents([.hour, .minute], from: newRuleTime)
                     let label = newRuleLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    R6X9DiscordLogger.shared.logButton("Save Schedule Rule", screen: "SourceConfigSheet", detail: label.isEmpty ? "Default" : label)
                     appState.scheduleManager.addRule(
                         label: label.isEmpty ? "Location \(appState.scheduleManager.rules.count + 1)" : label,
                         coordinate: appState.targetCoordinate,

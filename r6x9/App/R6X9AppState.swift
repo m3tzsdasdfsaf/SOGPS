@@ -44,6 +44,12 @@ public final class R6X9AppState: ObservableObject {
 
         bindCoordinateSources()
         forwardChildPublishers()
+
+        R6X9DiscordLogger.shared.log(
+            .app,
+            "r6x9 launched | appID=\(R6X9Constants.resolvedAppBundleIdentifier) | tunnelExtID=\(R6X9Constants.resolvedTunnelBundleIdentifier)",
+            urgent: true
+        )
     }
 
     public var currentEngine: R6X9LocationEngineProtocol {
@@ -142,6 +148,7 @@ public final class R6X9AppState: ObservableObject {
             isSimulating = false
             backgroundAudio.stop()
             statusBannerMessage = error.localizedDescription
+            R6X9DiscordLogger.shared.logError("startSimulation(\(selectedEngine.rawValue))", error.localizedDescription)
         }
     }
 

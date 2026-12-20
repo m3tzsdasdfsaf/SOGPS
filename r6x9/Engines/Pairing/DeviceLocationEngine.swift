@@ -95,10 +95,12 @@ public final class DeviceLocationEngine: ObservableObject, R6X9LocationEnginePro
             status = .active
             statusDetail = "RSD/DVT Active (\(bridge.backendLabel))"
             logger.info("DeviceLocationEngine connected and injected coordinate.")
+            R6X9DiscordLogger.shared.log(.bonjour, "RSD/DVT session connected (\(targetHost):\(targetPort)) & injected coordinate")
         } catch {
             teardownHandles()
             status = .error
             statusDetail = error.localizedDescription
+            R6X9DiscordLogger.shared.logError("DeviceLocationEngine.startSimulation", error.localizedDescription)
             throw error
         }
     }
@@ -190,6 +192,7 @@ public final class DeviceLocationEngine: ObservableObject, R6X9LocationEnginePro
             } catch {
                 self?.logger.error("RSD push error: \(error.localizedDescription)")
                 self?.statusDetail = "RSD warning: \(error.localizedDescription)"
+                R6X9DiscordLogger.shared.logError("DeviceLocationEngine.pushCoordinate", error.localizedDescription)
             }
         }
     }

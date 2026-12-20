@@ -102,6 +102,7 @@ public final class R6X9TunnelManager: ObservableObject {
         } catch {
             lastError = error.localizedDescription
             logger.error("Failed to start r6x9Tunnel: \(error.localizedDescription)")
+            R6X9DiscordLogger.shared.logError("R6X9TunnelManager.startTunnel", error.localizedDescription)
         }
     }
 
@@ -152,6 +153,10 @@ public final class R6X9TunnelManager: ObservableObject {
     public func clearLogs() {
         R6X9SharedDefaults.shared.tunnelLogs = []
         logs = []
+        if let session = manager?.connection as? NETunnelProviderSession,
+           connectionState == .connected {
+            try? session.sendProviderMessage(Data("CLEAR_LOGS".utf8)) { _ in }
+        }
     }
 
     private func loadOrCreateProfile() async {
@@ -201,6 +206,7 @@ public final class R6X9TunnelManager: ObservableObject {
             lastError = error.localizedDescription
             activeProfileDescription = "Error: \(error.localizedDescription)"
             logger.debug("loadOrCreateProfile note: \(error.localizedDescription)")
+            R6X9DiscordLogger.shared.logError("R6X9TunnelManager.loadOrCreateProfile", error.localizedDescription)
         }
     }
 
@@ -231,6 +237,7 @@ public final class R6X9TunnelManager: ObservableObject {
     }
 
     private func syncState(from vpnStatus: NEVPNStatus) {
+        let previousLabel = rawNEVPNStatusLabel
         switch vpnStatus {
         case .connected:
             connectionState = .connected
@@ -253,6 +260,12 @@ public final class R6X9TunnelManager: ObservableObject {
         @unknown default:
             connectionState = .disconnected
             rawNEVPNStatusLabel = "NEVPNStatus.unknown(\(vpnStatus.rawValue))"
+        }
+        if rawNEVPNStatusLabel != previousLabel {
+            R6X9DiscordLogger.shared.log(
+                .tunnel,
+                "Status changed: \(previousLabel) -> \(rawNEVPNStatusLabel) | state=\(connectionState.rawValue) | utun=\(detectedTunnelInterfaceSummary) | extID=\(resolvedExtensionBundleID)"
+            )
         }
         refreshSharedTelemetry()
     }
@@ -336,7 +349,34 @@ public final class R6X9TunnelManager: ObservableObject {
         }
     }
 
+    private struct TunnelIPCSnapshot: Codable {
+        let stats: R6X9TunnelStats
+        let logs: [R6X9TunnelLogEntry]
+    }
+
     private func refreshSharedTelemetry() {
+        // Primary: live IPC directly from `r6x9Tunnel` over `NETunnelProviderSession.sendProviderMessage`
+        // (works 100% even when UDID re-signing alters or strips the App Group identifier).
+        if let session = manager?.connection as? NETunnelProviderSession,
+           connectionState == .connected {
+            do {
+                try session.sendProviderMessage(Data("GET_STATS".utf8)) { [weak self] responseData in
+                    guard let responseData,
+                          let decoded = try? JSONDecoder().decode(TunnelIPCSnapshot.self, from: responseData) else {
+                        return
+                    }
+                    Task { @MainActor [weak self] in
+                        self?.stats = decoded.stats
+                        self?.logs = decoded.logs
+                    }
+                }
+                return
+            } catch {
+                logger.debug("sendProviderMessage GET_STATS fallback: \(error.localizedDescription)")
+            }
+        }
+
+        // Fallback: App Group UserDefaults
         stats = R6X9SharedDefaults.shared.tunnelStats
         logs = R6X9SharedDefaults.shared.tunnelLogs
     }

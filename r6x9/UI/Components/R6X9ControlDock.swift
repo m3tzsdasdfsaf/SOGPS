@@ -24,6 +24,7 @@ public struct R6X9ControlDock: View {
             // Quick pairing prompt if On-Device Pairing engine is selected and not yet verified
             if appState.selectedEngine == .onDevicePairing && !appState.deviceEngine.pairing.isPaired {
                 Button {
+                    R6X9DiscordLogger.shared.logButton("Pair This iPhone Banner", screen: "ControlDock")
                     showEngineSheet = true
                 } label: {
                     HStack(spacing: 8) {
@@ -77,6 +78,7 @@ public struct R6X9ControlDock: View {
 
             HStack(spacing: 10) {
                 Button {
+                    R6X9DiscordLogger.shared.logButton("Coordinate Input", screen: "ControlDock", detail: appState.activeCoordinate.formattedString)
                     showCoordinateInput = true
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
@@ -95,6 +97,7 @@ public struct R6X9ControlDock: View {
 
                 if appState.selectedEngine == .virtualAccessory && appState.isSimulating {
                     Button {
+                        R6X9DiscordLogger.shared.logButton("Trigger Kalman Fast Burst", screen: "ControlDock")
                         appState.accessoryManager.triggerFastBurst()
                     } label: {
                         Image(systemName: "bolt.circle.fill")
@@ -104,7 +107,10 @@ public struct R6X9ControlDock: View {
                     .accessibilityLabel("Trigger Kalman Fast Burst")
                 }
 
-                Button(action: onCenterTarget) {
+                Button {
+                    R6X9DiscordLogger.shared.logButton("Center on Pin", screen: "ControlDock")
+                    onCenterTarget()
+                } label: {
                     Image(systemName: "location.viewfinder")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white)
@@ -114,6 +120,7 @@ public struct R6X9ControlDock: View {
                 .accessibilityLabel("Center on Pin")
 
                 Button {
+                    R6X9DiscordLogger.shared.logButton("Configure Coordinate Source", screen: "ControlDock")
                     showSourceSheet = true
                 } label: {
                     Image(systemName: "slider.horizontal.3")
@@ -129,6 +136,7 @@ public struct R6X9ControlDock: View {
                 ForEach(R6X9SourceMode.allCases) { mode in
                     let isSelected = appState.selectedSourceMode == mode
                     Button {
+                        R6X9DiscordLogger.shared.logButton("Switch Source Mode", screen: "ControlDock", detail: mode.rawValue)
                         appState.switchSourceMode(to: mode)
                     } label: {
                         HStack(spacing: 4) {
@@ -164,6 +172,7 @@ public struct R6X9ControlDock: View {
             }
 
             Button {
+                R6X9DiscordLogger.shared.logButton(appState.isSimulating ? "Stop Simulation" : "Start Simulation", screen: "ControlDock", detail: appState.selectedEngine.rawValue)
                 Task { await appState.toggleSimulation() }
             } label: {
                 HStack(spacing: 8) {

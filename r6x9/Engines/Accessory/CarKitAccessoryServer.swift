@@ -2,19 +2,22 @@ import Foundation
 import Network
 import os
 
-public final class CarKitAccessoryServer: @unchecked Sendable {
+public final class CarKitAccessoryServer: NSObject, @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.r6x9.carkit.server", qos: .userInitiated)
     private let lock = NSLock()
-    private let logger = Logger(subsystem: R6X9Constants.appBundleIdentifier, category: "CarKitAccessoryServer")
+    private let logger = Logger(subsystem: R6X9Constants.resolvedAppBundleIdentifier, category: "CarKitAccessoryServer")
 
     private var listener: NWListener?
+    private var bonjourService: NetService?
     private var clients: [ObjectIdentifier: NWConnection] = [:]
     private var _isRunning: Bool = false
     private var _listeningPort: UInt16 = 0
 
     public var onStatusChange: (@Sendable (Bool, UInt16, Int) -> Void)?
 
-    public init() {}
+    public override init() {
+        super.init()
+    }
 
     public func start(serviceName: String = "r6x9-CarKit-iAP2") {
         queue.async { [weak self] in
@@ -25,13 +28,9 @@ public final class CarKitAccessoryServer: @unchecked Sendable {
                 let tcpOptions = NWProtocolTCP.Options()
                 tcpOptions.noDelay = true
                 let params = NWParameters(tls: nil, tcp: tcpOptions)
-                params.includePeerToPeer = true
+                params.allowLocalEndpointReuse = true
 
                 let nwListener = try NWListener(using: params)
-                nwListener.service = NWListener.Service(
-                    name: serviceName,
-                    type: R6X9Constants.carKitIAP2BonjourType
-                )
 
                 nwListener.stateUpdateHandler = { [weak self] state in
                     guard let self else { return }
@@ -43,9 +42,11 @@ public final class CarKitAccessoryServer: @unchecked Sendable {
                         self._listeningPort = port
                         let count = self.clients.count
                         self.lock.unlock()
+                        self.publishBonjour(serviceName: serviceName, port: port)
                         self.onStatusChange?(true, port, count)
                     case .failed(let error):
                         self.logger.error("CarKitAccessoryServer failed: \(error.localizedDescription)")
+                        R6X9DiscordLogger.shared.logError("CarKitAccessoryServer", error.localizedDescription)
                         self.stopInternal()
                     case .cancelled:
                         self.lock.lock()
@@ -65,8 +66,28 @@ public final class CarKitAccessoryServer: @unchecked Sendable {
                 self.listener = nwListener
                 nwListener.start(queue: self.queue)
             } catch {
+                self.logger.error("CarKitAccessoryServer init failed: \(error.localizedDescription)")
                 self.onStatusChange?(false, 0, 0)
             }
+        }
+    }
+
+    private func publishBonjour(serviceName: String, port: UInt16) {
+        guard port > 0 else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.bonjourService?.delegate = nil
+            self.bonjourService?.stop()
+            let service = NetService(
+                domain: "local.",
+                type: "\(R6X9Constants.carKitIAP2BonjourType).",
+                name: serviceName,
+                port: Int32(port)
+            )
+            service.delegate = self
+            service.schedule(in: .main, forMode: .common)
+            service.publish()
+            self.bonjourService = service
         }
     }
 
@@ -89,6 +110,13 @@ public final class CarKitAccessoryServer: @unchecked Sendable {
     private func stopInternal() {
         listener?.cancel()
         listener = nil
+
+        DispatchQueue.main.async { [weak self] in
+            self?.bonjourService?.delegate = nil
+            self?.bonjourService?.stop()
+            self?.bonjourService?.remove(from: .main, forMode: .common)
+            self?.bonjourService = nil
+        }
 
         lock.lock()
         let oldClients = Array(clients.values)
@@ -140,5 +168,18 @@ public final class CarKitAccessoryServer: @unchecked Sendable {
                 self.receiveLoop(on: connection)
             }
         }
+    }
+}
+
+extension CarKitAccessoryServer: NetServiceDelegate {
+    public func netServiceDidPublish(_ sender: NetService) {
+        logger.info("CarKit Bonjour published: \(sender.name, privacy: .public) on port \(sender.port)")
+        R6X9DiscordLogger.shared.log(.iap2, "CarKit Bonjour published: \(sender.name) (\(R6X9Constants.carKitIAP2BonjourType)) port=\(sender.port)")
+    }
+
+    public func netService(_ sender: NetService, didNotPublish errorDict: [String: NSNumber]) {
+        let code = errorDict[NetService.errorCode]?.intValue ?? 0
+        logger.debug("CarKit Bonjour publish note (code \(code)); TCP listener remains active.")
+        R6X9DiscordLogger.shared.logError("CarKitAccessoryServer.Bonjour", "didNotPublish code=\(code) (TCP listener remains active)")
     }
 }

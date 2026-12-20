@@ -29,6 +29,7 @@ public struct R6X9TopStatusBar: View {
                 // r6x9Tunnel Loopback & Anti-Snapback toggle + live status pill
                 HStack(spacing: 6) {
                     Button {
+                        R6X9DiscordLogger.shared.logButton("Tunnel Status Pill", screen: "TopStatusBar", detail: appState.tunnelManager.connectionState.rawValue)
                         showTunnelSheet = true
                     } label: {
                         HStack(spacing: 5) {
@@ -44,6 +45,7 @@ public struct R6X9TopStatusBar: View {
                     }
 
                     Button {
+                        R6X9DiscordLogger.shared.logButton("Toggle r6x9Tunnel", screen: "TopStatusBar", detail: appState.tunnelManager.isConnectedOrConnecting ? "Disconnect" : "Connect")
                         Task { await appState.tunnelManager.toggleTunnel() }
                     } label: {
                         Image(systemName: appState.tunnelManager.isConnectedOrConnecting ? "shield.fill" : "shield.slash")
@@ -61,6 +63,7 @@ public struct R6X9TopStatusBar: View {
                 }
 
                 Button {
+                    R6X9DiscordLogger.shared.logButton("Engine & Pairing Sheet", screen: "TopStatusBar")
                     showEngineSheet = true
                 } label: {
                     Image(systemName: "waveform.and.magnifyingglass")
@@ -76,6 +79,7 @@ public struct R6X9TopStatusBar: View {
                 ForEach(R6X9EngineType.allCases) { engine in
                     let selected = appState.selectedEngine == engine
                     Button {
+                        R6X9DiscordLogger.shared.logButton("Switch Engine", screen: "TopStatusBar", detail: engine.rawValue)
                         Task { await appState.switchEngine(to: engine) }
                     } label: {
                         HStack(spacing: 6) {

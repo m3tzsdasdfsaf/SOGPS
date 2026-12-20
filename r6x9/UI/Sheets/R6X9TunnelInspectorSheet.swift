@@ -26,9 +26,13 @@ public struct R6X9TunnelInspectorSheet: View {
                                     Text("Virtual Interface \(R6X9Constants.tunnelLocalIP) / \(R6X9Constants.tunnelSubnetMask)")
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundStyle(.white.opacity(0.68))
+                                    Text("\(tunnel.rawNEVPNStatusLabel) • \(tunnel.detectedTunnelInterfaceSummary)")
+                                        .font(.system(size: 10, design: .monospaced))
+                                        .foregroundStyle(tunnel.connectionState == .connected ? R6X9Theme.statusActive : .white.opacity(0.55))
                                 }
                                 Spacer()
                                 Button {
+                                    R6X9DiscordLogger.shared.logButton(tunnel.isConnectedOrConnecting ? "Disconnect Tunnel" : "Enable Tunnel", screen: "TunnelInspectorSheet")
                                     Task { await tunnel.toggleTunnel() }
                                 } label: {
                                     Text(tunnel.isConnectedOrConnecting ? "Disconnect" : "Enable")
@@ -65,7 +69,10 @@ public struct R6X9TunnelInspectorSheet: View {
                                     .font(.headline)
                                     .foregroundStyle(.white)
                                 Spacer()
-                                Button("Reset Defaults") { tunnel.resetDefaultDomains() }
+                                Button("Reset Defaults") {
+                                    R6X9DiscordLogger.shared.logButton("Reset Default Domains", screen: "TunnelInspectorSheet")
+                                    tunnel.resetDefaultDomains()
+                                }
                                     .font(.caption.bold())
                                     .foregroundStyle(R6X9Theme.accentBright)
                             }
@@ -77,6 +84,7 @@ public struct R6X9TunnelInspectorSheet: View {
                                     .textFieldStyle(.roundedBorder)
 
                                 Button("Add") {
+                                    R6X9DiscordLogger.shared.logButton("Add Blocked Domain", screen: "TunnelInspectorSheet", detail: newDomainInput)
                                     tunnel.addBlockedDomain(newDomainInput)
                                     newDomainInput = ""
                                 }
@@ -114,7 +122,10 @@ public struct R6X9TunnelInspectorSheet: View {
                                     .font(.headline)
                                     .foregroundStyle(.white)
                                 Spacer()
-                                Button("Clear") { tunnel.clearLogs() }
+                                Button("Clear") {
+                                    R6X9DiscordLogger.shared.logButton("Clear Tunnel Logs", screen: "TunnelInspectorSheet")
+                                    tunnel.clearLogs()
+                                }
                                     .font(.caption.bold())
                                     .foregroundStyle(.white.opacity(0.7))
                             }
@@ -152,6 +163,9 @@ public struct R6X9TunnelInspectorSheet: View {
                     Button("Done") { dismiss() }
                         .foregroundStyle(R6X9Theme.accentBright)
                 }
+            }
+            .onAppear {
+                Task { await tunnel.refreshStatus() }
             }
         }
     }

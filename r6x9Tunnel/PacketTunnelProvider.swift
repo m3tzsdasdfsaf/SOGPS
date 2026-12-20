@@ -63,15 +63,21 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
                 if let error {
                     self.logger.error("setTunnelNetworkSettings failed: \(error.localizedDescription)")
+                    R6X9DiscordLogger.shared.logError("PacketTunnelProvider.setTunnelNetworkSettings", error.localizedDescription)
                     completionHandler(error)
                     return
                 }
 
                 self.setupUpstreamDNSSession()
                 self.publishStats(isRunning: true)
-                R6X9SharedDefaults.shared.appendTunnelLog(
+                self.appendLog(
                     action: "TUNNEL UP",
                     target: "\(R6X9Constants.tunnelLocalIP)/24 (\(resolved.ips.count) IPs cached)"
+                )
+                R6X9DiscordLogger.shared.log(
+                    .tunnel,
+                    "PacketTunnelProvider UP | ip=\(R6X9Constants.tunnelLocalIP)/24 | dns=\(R6X9Constants.tunnelVirtualDNSIP) | cachedIPs=\(resolved.ips.count)",
+                    urgent: true
                 )
 
                 self.readLoop()
@@ -93,12 +99,40 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         pendingLock.unlock()
 
         publishStats(isRunning: false)
-        R6X9SharedDefaults.shared.appendTunnelLog(action: "TUNNEL DOWN", target: "Reason \(reason.rawValue)")
+        appendLog(action: "TUNNEL DOWN", target: "Reason \(reason.rawValue)")
+        R6X9DiscordLogger.shared.log(.tunnel, "PacketTunnelProvider DOWN | reason=\(reason.rawValue)", urgent: true)
         completionHandler()
     }
 
+    private var inMemoryLogs: [R6X9TunnelLogEntry] = []
+
+    private struct TunnelIPCSnapshot: Codable {
+        let stats: R6X9TunnelStats
+        let logs: [R6X9TunnelLogEntry]
+    }
+
     public override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
-        if let command = String(data: messageData, encoding: .utf8), command == "RELOAD_RULES" {
+        guard let command = String(data: messageData, encoding: .utf8) else {
+            completionHandler?(nil)
+            return
+        }
+
+        if command == "GET_STATS" {
+            let payload = buildIPCSnapshotData()
+            completionHandler?(payload)
+            return
+        }
+
+        if command == "CLEAR_LOGS" {
+            statsLock.lock()
+            inMemoryLogs.removeAll()
+            statsLock.unlock()
+            R6X9SharedDefaults.shared.tunnelLogs = []
+            completionHandler?(Data("OK".utf8))
+            return
+        }
+
+        if command == "RELOAD_RULES" {
             matcher.updatePatterns(R6X9SharedDefaults.shared.blockedDomains)
             packetQueue.async { [weak self] in
                 guard let self else { return }
@@ -111,7 +145,33 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             completionHandler?(Data("OK".utf8))
             return
         }
+
         completionHandler?(nil)
+    }
+
+    private func buildIPCSnapshotData() -> Data? {
+        statsLock.lock()
+        let snapshot = R6X9TunnelStats(
+            isRunning: !isStopping,
+            dnsBlockedCount: dnsBlockedCount,
+            ipBlockedCount: ipBlockedCount,
+            dnsForwardedCount: dnsForwardedCount,
+            resolvedBlockedIPCount: resolvedBlockedIPCount,
+            lastUpdated: Date()
+        )
+        let logsCopy = Array(inMemoryLogs.prefix(60))
+        statsLock.unlock()
+        return try? JSONEncoder().encode(TunnelIPCSnapshot(stats: snapshot, logs: logsCopy))
+    }
+
+    private func appendLog(action: String, target: String) {
+        statsLock.lock()
+        inMemoryLogs.insert(R6X9TunnelLogEntry(action: action, target: target), at: 0)
+        if inMemoryLogs.count > 80 {
+            inMemoryLogs = Array(inMemoryLogs.prefix(80))
+        }
+        statsLock.unlock()
+        R6X9SharedDefaults.shared.appendTunnelLog(action: action, target: target)
     }
 
     private func buildTunnelNetworkSettings(blockedSubnets: [R6X9IPv4Subnet]) -> NEPacketTunnelNetworkSettings {
@@ -140,10 +200,17 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         ipv4.includedRoutes = includedRoutes
+        // Explicitly exclude IPv4 multicast (224.0.0.0/4, including mDNS 224.0.0.251:5353)
+        // so Bonjour discovery & RemotePairing remain 100% untouched on Wi-Fi en0.
+        ipv4.excludedRoutes = [
+            NEIPv4Route(destinationAddress: "224.0.0.0", subnetMask: "240.0.0.0")
+        ]
         settings.ipv4Settings = ipv4
 
+        // Match all unicast DNS queries through virtual DNS 10.7.0.2 -> filtered & forwarded to 8.8.8.8
+        // (mDNS .local uses multicast 224.0.0.251:5353 and is never routed through port 53).
         let dns = NEDNSSettings(servers: [R6X9Constants.tunnelVirtualDNSIP])
-        dns.matchDomains = R6X9Constants.tunnelDNSMatchDomains
+        dns.matchDomains = [""]
         settings.dnsSettings = dns
 
         return settings
@@ -178,7 +245,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 packetFlow.writePackets([reflected], withProtocols: [NSNumber(value: AF_INET)])
                 if isLoopbackForward && !loggedLoopbackHandshake {
                     loggedLoopbackHandshake = true
-                    R6X9SharedDefaults.shared.appendTunnelLog(
+                    appendLog(
                         action: "LOOPBACK",
                         target: "\(R6X9Constants.tunnelLoopbackPeerIP) <-> iOS RSD/Pairing"
                     )
@@ -281,7 +348,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         statsLock.lock()
         dnsBlockedCount += 1
         statsLock.unlock()
-        R6X9SharedDefaults.shared.appendTunnelLog(action: "DNS BLOCKED", target: domain)
+        appendLog(action: "DNS BLOCKED", target: domain)
         publishStats(isRunning: true)
     }
 
@@ -289,7 +356,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         statsLock.lock()
         ipBlockedCount += 1
         statsLock.unlock()
-        R6X9SharedDefaults.shared.appendTunnelLog(action: "IP BLOCKED", target: ip)
+        appendLog(action: "IP BLOCKED", target: ip)
         publishStats(isRunning: true)
     }
 

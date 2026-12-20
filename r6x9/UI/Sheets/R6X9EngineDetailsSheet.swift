@@ -30,9 +30,15 @@ public struct R6X9EngineDetailsSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
+                    Button("Done") {
+                        R6X9DiscordLogger.shared.logButton("Done", screen: "EnginesAndPairingSheet")
+                        dismiss()
+                    }
                         .foregroundStyle(R6X9Theme.accentBright)
                 }
+            }
+            .onAppear {
+                Task { await appState.tunnelManager.refreshStatus() }
             }
             .fileImporter(
                 isPresented: $showFallbackImporter,
@@ -162,6 +168,7 @@ public struct R6X9EngineDetailsSheet: View {
 
             if pairing.localNetworkDenied {
                 Button {
+                    R6X9DiscordLogger.shared.logButton("Open iOS Settings -> Local Network", screen: "EnginesAndPairingSheet")
                     pairing.openAppSettings()
                 } label: {
                     Label("Open iOS Settings → Local Network", systemImage: "gearshape.fill")
@@ -176,6 +183,7 @@ public struct R6X9EngineDetailsSheet: View {
             // Primary CTA: Pair This iPhone (On-Device)
             HStack(spacing: 8) {
                 Button {
+                    R6X9DiscordLogger.shared.logButton(pairing.isPaired ? "Re-Pair This iPhone (On-Device)" : "Pair This iPhone (On-Device)", screen: "EnginesAndPairingSheet")
                     Task { await appState.pairThisDevice() }
                 } label: {
                     HStack(spacing: 8) {
@@ -205,6 +213,7 @@ public struct R6X9EngineDetailsSheet: View {
 
                 if pairing.isPairingInProgress {
                     Button {
+                        R6X9DiscordLogger.shared.logButton("Cancel Pairing", screen: "EnginesAndPairingSheet")
                         pairing.cancelActivePairing()
                     } label: {
                         Image(systemName: "xmark")
@@ -216,6 +225,7 @@ public struct R6X9EngineDetailsSheet: View {
                     .accessibilityLabel("Cancel Pairing")
                 } else if pairing.isPaired {
                     Button(role: .destructive) {
+                        R6X9DiscordLogger.shared.logButton("Delete Pairing Record", screen: "EnginesAndPairingSheet")
                         pairing.deletePairingRecord()
                     } label: {
                         Image(systemName: "trash")
@@ -252,6 +262,7 @@ public struct R6X9EngineDetailsSheet: View {
                         .textFieldStyle(.roundedBorder)
 
                     Button("Verify PIN") {
+                        R6X9DiscordLogger.shared.logButton("Verify PIN", screen: "EnginesAndPairingSheet")
                         pairing.submitPairingPIN(pinInput)
                         pinInput = ""
                     }
@@ -274,6 +285,7 @@ public struct R6X9EngineDetailsSheet: View {
             HStack {
                 Spacer()
                 Button("Advanced: Use Existing Pairing File…") {
+                    R6X9DiscordLogger.shared.logButton("Use Existing Pairing File", screen: "EnginesAndPairingSheet")
                     showFallbackImporter = true
                 }
                 .font(.system(size: 10, weight: .medium))
@@ -353,7 +365,14 @@ public struct R6X9EngineDetailsSheet: View {
             infoRow("isProducedByAccessory", mgr.isProducedByAccessory ? "true" : "false")
             infoRow("locationd Adoption", mgr.isAdoptedByLocationd ? "Converged" : (mgr.convergenceDistanceMeters.map { String(format: "Δ %.1fm", $0) } ?? "Waiting"))
 
+            if mgr.isSimulating && !mgr.isProducedByAccessory {
+                Text("Note: Stock iOS blocks unentitled CoreAccessories XPC without an Apple MFi hardware coprocessor. Use On-Device Pairing (RSD) for system-wide locationd adoption.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.white.opacity(0.65))
+            }
+
             Button {
+                R6X9DiscordLogger.shared.logButton("Trigger Kalman Reset Fast Burst", screen: "EnginesAndPairingSheet")
                 mgr.triggerFastBurst()
             } label: {
                 Label("Trigger Kalman Reset Fast Burst", systemImage: "bolt.fill")
