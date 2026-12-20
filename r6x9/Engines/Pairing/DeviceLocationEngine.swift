@@ -51,6 +51,12 @@ public final class DeviceLocationEngine: ObservableObject, R6X9LocationEnginePro
             throw R6X9DeviceInteropError.pairingRecordMissing
         }
 
+        // Refresh `_remotepairing._tcp` discovery briefly if not yet cached
+        if pairing.discoveredRemotePairing == nil {
+            pairing.startBrowsingRemotePairingServices()
+            try? await Task.sleep(nanoseconds: 800_000_000)
+        }
+
         let pairingURL = pairing.pairingURL
         let remotePort = pairing.discoveredRemotePairing?.port ?? 0
         let targetHost = remotePort > 0

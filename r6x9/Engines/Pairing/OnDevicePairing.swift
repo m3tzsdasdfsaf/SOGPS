@@ -34,11 +34,12 @@ public final class OnDevicePairing: NSObject, ObservableObject {
     @Published public private(set) var isWiFiConnected: Bool = false
     @Published public private(set) var localNetworkDenied: Bool = false
     @Published public private(set) var isBonjourAdvertising: Bool = false
+    @Published public private(set) var advertisedHostName: String = "r6x9"
     @Published public private(set) var advertisedPort: UInt16 = 0
     @Published public private(set) var discoveredRemotePairing: R6X9DiscoveredRemotePairingEndpoint?
     @Published public private(set) var generatedHostPIN: String = ""
     @Published public private(set) var isClientPINMode: Bool = false
-    @Published public private(set) var statusMessage: String = "Tap \"Pair This iPhone (On-Device)\" to advertise r6x9 and complete real iOS RemotePairing."
+    @Published public private(set) var statusMessage: String = "Tap \"Pair This iPhone (On-Device)\", then open Settings → Privacy & Security → Developer Mode → Other Devices and pair \"r6x9\"."
     @Published public private(set) var pairingRecordKind: String = "Not Paired"
 
     public let pairingURL: URL
@@ -156,13 +157,14 @@ public final class OnDevicePairing: NSObject, ObservableObject {
             }
 
             isClientPINMode = false
+            advertisedHostName = result.txtRecords["name"] ?? "r6x9"
             publishPairableHostBonjour(
                 serviceIdentifier: result.serviceIdentifier,
                 port: result.listenPort,
                 txtRecords: result.txtRecords
             )
 
-            statusMessage = "Advertising \"r6x9\" on port :\(result.listenPort). Open iOS Settings → General → Pair with Mac / Developer and tap r6x9 — the 6-digit PIN will pop up automatically."
+            statusMessage = "Advertising \"\(advertisedHostName)\" on port :\(result.listenPort). Open Settings → Privacy & Security → Developer Mode → Other Devices, select \"\(advertisedHostName)\", and tap Pair."
             startPollingRustPairingState()
         } catch {
             endPairingBackgroundTask()
@@ -558,7 +560,12 @@ public final class OnDevicePairing: NSObject, ObservableObject {
                 NI_NUMERICHOST
             )
             guard rc == 0 else { return nil }
-            return String(cString: hostBuf)
+            let raw = String(cString: hostBuf)
+            // Strip interface scope suffix (e.g. "fe80::1%en0" -> "fe80::1") so Rust IpAddr::parse succeeds
+            if let pct = raw.firstIndex(of: "%") {
+                return String(raw[..<pct])
+            }
+            return raw
         }
     }
 }

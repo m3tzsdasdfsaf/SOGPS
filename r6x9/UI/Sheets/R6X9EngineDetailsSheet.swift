@@ -76,6 +76,7 @@ public struct R6X9EngineDetailsSheet: View {
             infoRow("r6x9Tunnel Loopback", appState.tunnelManager.connectionState.rawValue)
             infoRow("Pairing Record", pairing.pairingRecordKind)
             if pairing.isBonjourAdvertising && pairing.advertisedPort > 0 {
+                infoRow("Bonjour Host Name", pairing.advertisedHostName)
                 infoRow("Bonjour Host Port", ":\(pairing.advertisedPort)")
             } else if let endpoint = pairing.discoveredRemotePairing {
                 infoRow("Bonjour Endpoint", "\(endpoint.hostIP):\(endpoint.port)")
@@ -85,6 +86,21 @@ public struct R6X9EngineDetailsSheet: View {
             Text(pairing.statusMessage)
                 .font(.caption)
                 .foregroundStyle(pairing.stage == .failed ? R6X9Theme.statusDanger : .white.opacity(0.8))
+
+            // Exact Apple Developer Mode pairing guidance
+            if pairing.stage == .advertisingBonjour || pairing.stage == .unpaired {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("HOW TO PAIR ON-DEVICE")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(R6X9Theme.accentBright)
+                    Text("1. Keep r6x9 running after tapping Pair.\n2. Open Settings → Privacy & Security → Developer Mode.\n3. Under \"Other Devices\", tap \"\(pairing.advertisedHostName)\" → Pair.\n4. Enter the 6-digit PIN from the r6x9 notification banner.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 10))
+            }
 
             if pairing.localNetworkDenied {
                 Button {
