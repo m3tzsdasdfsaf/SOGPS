@@ -852,81 +852,182 @@ async fn run_session_actor(
                 return;
             }
 
-            let stream = match tokio::time::timeout(
-                Duration::from_secs(12),
-                TcpStream::connect((ip_addr, remote_pairing_port)),
-            )
-            .await
-            {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => {
-                    let _ = ready_tx.send(Err(format!(
-                        "Failed to reach iOS RemotePairing ({ip_addr}:{remote_pairing_port}): {e}. Check Wi-Fi and r6x9Tunnel."
-                    )));
-                    return;
-                }
-                Err(_) => {
-                    let _ = ready_tx.send(Err(
-                        "Timed out connecting to iOS RemotePairing service.".to_string(),
-                    ));
-                    return;
-                }
-            };
-
-            let socket = RpPairingSocket::new(stream);
-            let mut rpc = RemotePairingClient::new(socket, "r6x9-iOS");
-            if let Err(e) = tokio::time::timeout(
-                Duration::from_secs(12),
-                rpc.connect(&mut rpf, || async { String::new() }),
-            )
-            .await
-            .map_err(|_| "Timed out verifying RemotePairing record.".to_string())
-            .and_then(|r| r.map_err(|e| format!("RemotePairing pair-verify failed ({e}). Re-pair this iPhone.")))
-            {
-                let _ = ready_tx.send(Err(e));
-                return;
+            // Try 10.7.0.3 (r6x9Tunnel loopback reflection) first to bypass iOS en0 self-connect drops,
+            // then fall back to the Bonjour-resolved Wi-Fi IP (`ip_addr`, e.g. 192.168.x.x).
+            let mut candidates: Vec<IpAddr> = Vec::new();
+            if let Ok(loopback_peer) = "10.7.0.3".parse::<IpAddr>() {
+                candidates.push(loopback_peer);
+            }
+            if !candidates.contains(&ip_addr) {
+                candidates.push(ip_addr);
             }
 
-            let tunnel_port = match rpc.create_tcp_listener().await {
-                Ok(p) => p,
-                Err(e) => {
+            let mut connected_tunnel = None;
+            let mut rp_diagnostics: Vec<String> = Vec::new();
+
+            for cand_ip in &candidates {
+                for attempt in 0..2 {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+
+                    let stream = match tokio::time::timeout(
+                        Duration::from_secs(8),
+                        TcpStream::connect((*cand_ip, remote_pairing_port)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(e)) => {
+                            rp_diagnostics.push(format!(
+                                "{cand_ip}:{remote_pairing_port} [1/4 rp tcp: {}]",
+                                format_io_error(&e)
+                            ));
+                            break;
+                        }
+                        Err(_) => {
+                            rp_diagnostics.push(format!(
+                                "{cand_ip}:{remote_pairing_port} [1/4 rp tcp: timeout]"
+                            ));
+                            break;
+                        }
+                    };
+
+                    let socket = RpPairingSocket::new(stream);
+                    let mut rpc = RemotePairingClient::new(socket, "r6x9");
+                    match tokio::time::timeout(
+                        Duration::from_secs(12),
+                        rpc.connect(&mut rpf, || async { String::new() }),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            let detail = format_idevice_error(&e);
+                            let transient = detail.contains("BrokenPipe")
+                                || detail.contains("UnexpectedEof")
+                                || detail.contains("ConnectionReset");
+                            rp_diagnostics.push(format!(
+                                "{cand_ip}:{remote_pairing_port} [2/4 rp pair-verify: {detail}]"
+                            ));
+                            if transient && attempt == 0 {
+                                continue;
+                            }
+                            break;
+                        }
+                        Err(_) => {
+                            rp_diagnostics.push(format!(
+                                "{cand_ip}:{remote_pairing_port} [2/4 rp pair-verify: timeout]"
+                            ));
+                            break;
+                        }
+                    }
+
+                    let tunnel_port = match tokio::time::timeout(
+                        Duration::from_secs(8),
+                        rpc.create_tcp_listener(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(p)) => p,
+                        Ok(Err(e)) => {
+                            rp_diagnostics.push(format!(
+                                "{cand_ip}:{remote_pairing_port} [3/4 rp create_tcp_listener: {}]",
+                                format_idevice_error(&e)
+                            ));
+                            break;
+                        }
+                        Err(_) => {
+                            rp_diagnostics.push(format!(
+                                "{cand_ip}:{remote_pairing_port} [3/4 rp create_tcp_listener: timeout]"
+                            ));
+                            break;
+                        }
+                    };
+
+                    // Connect to the CDTunnel port using the same working IP (with fallback to ip_addr)
+                    let tunnel_stream = match tokio::time::timeout(
+                        Duration::from_secs(8),
+                        TcpStream::connect((*cand_ip, tunnel_port)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(s)) => s,
+                        _ if *cand_ip != ip_addr => {
+                            match tokio::time::timeout(
+                                Duration::from_secs(8),
+                                TcpStream::connect((ip_addr, tunnel_port)),
+                            )
+                            .await
+                            {
+                                Ok(Ok(s)) => s,
+                                Ok(Err(e)) => {
+                                    rp_diagnostics.push(format!(
+                                        "{ip_addr}:{tunnel_port} [4a/4 CDTunnel tcp: {}]",
+                                        format_io_error(&e)
+                                    ));
+                                    break;
+                                }
+                                Err(_) => {
+                                    rp_diagnostics.push(format!(
+                                        "{ip_addr}:{tunnel_port} [4a/4 CDTunnel tcp: timeout]"
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            rp_diagnostics.push(format!(
+                                "{cand_ip}:{tunnel_port} [4a/4 CDTunnel tcp: {}]",
+                                format_io_error(&e)
+                            ));
+                            break;
+                        }
+                        Err(_) => {
+                            rp_diagnostics.push(format!(
+                                "{cand_ip}:{tunnel_port} [4a/4 CDTunnel tcp: timeout]"
+                            ));
+                            break;
+                        }
+                    };
+
+                    match tokio::time::timeout(
+                        Duration::from_secs(12),
+                        connect_tls_psk_tunnel_native(tunnel_stream, rpc.encryption_key()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(t)) => {
+                            connected_tunnel = Some(t);
+                            break;
+                        }
+                        Ok(Err(e)) => {
+                            rp_diagnostics.push(format!(
+                                "{cand_ip}:{tunnel_port} [4b/4 TLS-PSK CDTunnel: {}]",
+                                format_idevice_error(&e)
+                            ));
+                            break;
+                        }
+                        Err(_) => {
+                            rp_diagnostics.push(format!(
+                                "{cand_ip}:{tunnel_port} [4b/4 TLS-PSK CDTunnel: timeout]"
+                            ));
+                            break;
+                        }
+                    }
+                }
+                if connected_tunnel.is_some() {
+                    break;
+                }
+            }
+
+            let tunnel = match connected_tunnel {
+                Some(t) => t,
+                None => {
+                    let detail = rp_diagnostics.join(" | ");
                     let _ = ready_tx.send(Err(format!(
-                        "Failed to request iOS CDTunnel listener ({e})."
+                        "RemotePairing connect failed: {detail}"
                     )));
-                    return;
-                }
-            };
-
-            let tunnel_stream = match tokio::time::timeout(
-                Duration::from_secs(10),
-                TcpStream::connect((ip_addr, tunnel_port)),
-            )
-            .await
-            {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => {
-                    let _ = ready_tx.send(Err(format!("CDTunnel TCP connect failed: {e}")));
-                    return;
-                }
-                Err(_) => {
-                    let _ = ready_tx.send(Err("Timed out connecting to CDTunnel port.".to_string()));
-                    return;
-                }
-            };
-
-            let tunnel = match tokio::time::timeout(
-                Duration::from_secs(12),
-                connect_tls_psk_tunnel_native(tunnel_stream, rpc.encryption_key()),
-            )
-            .await
-            {
-                Ok(Ok(t)) => t,
-                Ok(Err(e)) => {
-                    let _ = ready_tx.send(Err(format!("TLS-PSK CDTunnel handshake failed: {e}")));
-                    return;
-                }
-                Err(_) => {
-                    let _ = ready_tx.send(Err("Timed out during TLS-PSK CDTunnel handshake.".to_string()));
                     return;
                 }
             };

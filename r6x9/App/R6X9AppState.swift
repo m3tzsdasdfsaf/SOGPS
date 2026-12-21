@@ -224,12 +224,17 @@ public final class R6X9AppState: ObservableObject {
         backgroundAudio.start()
 
         if selectedEngine == .onDevicePairing {
+            let wasAlreadyConnected = (tunnelManager.connectionState == .connected)
             let tunnelReady = await tunnelManager.ensureConnected(timeoutSeconds: 4.0)
             guard tunnelReady else {
                 isSimulating = false
                 backgroundAudio.stop()
                 statusBannerMessage = tunnelManager.lastError ?? R6X9DeviceInteropError.tunnelNotRunning.localizedDescription
                 return
+            }
+            if !wasAlreadyConnected {
+                // Allow PacketTunnelProvider to finish applying utun routes & starting readLoop
+                try? await Task.sleep(nanoseconds: 400_000_000)
             }
         }
 
