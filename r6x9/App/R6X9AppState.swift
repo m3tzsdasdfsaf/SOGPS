@@ -46,6 +46,7 @@ public final class R6X9AppState: ObservableObject {
     public let randomMovement: R6X9RandomMovement
     public let scheduleManager: R6X9ScheduleManager
     public let savedLocations: R6X9SavedLocationsStore
+    public let bluetoothManager: R6X9BluetoothManager
 
     private var cancellables = Set<AnyCancellable>()
 
@@ -63,6 +64,7 @@ public final class R6X9AppState: ObservableObject {
         self.randomMovement = R6X9RandomMovement(anchor: initial)
         self.scheduleManager = R6X9ScheduleManager()
         self.savedLocations = R6X9SavedLocationsStore()
+        self.bluetoothManager = R6X9BluetoothManager()
 
         bindCoordinateSources()
         forwardChildPublishers()
@@ -341,6 +343,10 @@ public final class R6X9AppState: ObservableObject {
             .store(in: &cancellables)
 
         savedLocations.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+
+        bluetoothManager.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
     }

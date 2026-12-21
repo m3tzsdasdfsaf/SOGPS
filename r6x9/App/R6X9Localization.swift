@@ -176,6 +176,32 @@ public enum R6X9TextKey {
     case searchButtonLabel
     case coordinatesCopiedToast
     case connectingLabel
+
+    // Embedded Bluetooth & iBeacon Controls (tt.m)
+    case bluetoothTitle
+    case bluetoothShortLabel
+    case bluetoothOn
+    case bluetoothOff
+    case bluetoothToggleLabel
+    case bluetoothToggleSubtitle
+    case bluetoothScanTab
+    case bluetoothSavedTab
+    case bluetoothManualTab
+    case bluetoothStartScan
+    case bluetoothStopScan
+    case bluetoothScanningStatus
+    case bluetoothPoweredOffStatus
+    case bluetoothUnauthorizedStatus
+    case bluetoothEmptyScan
+    case bluetoothEmptySaved
+    case bluetoothActivateAction
+    case bluetoothActiveBadge
+    case bluetoothManualNamePlaceholder
+    case bluetoothManualUUIDPlaceholder
+    case bluetoothManualMajorPlaceholder
+    case bluetoothManualMinorPlaceholder
+    case bluetoothApplyManualButton
+    case bluetoothSettingsRowSubtitle
 }
 
 @MainActor
@@ -325,6 +351,30 @@ public final class R6X9Localization: ObservableObject {
         case .searchButtonLabel: return "بحث"
         case .coordinatesCopiedToast: return "تم نسخ الإحداثيات"
         case .connectingLabel: return "جارٍ الاتصال..."
+        case .bluetoothTitle: return "البلوتوث والبيكون"
+        case .bluetoothShortLabel: return "بلوتوث"
+        case .bluetoothOn: return "بلوتوث مفعّل"
+        case .bluetoothOff: return "بلوتوث متوقف"
+        case .bluetoothToggleLabel: return "تفعيل تزييف البلوتوث والبيكون"
+        case .bluetoothToggleSubtitle: return "يحاكي BLE / GATT / Eddystone / iBeacon ويحفظ الحالة تلقائياً"
+        case .bluetoothScanTab: return "صيد الأجهزة"
+        case .bluetoothSavedTab: return "المحفوظة"
+        case .bluetoothManualTab: return "إدخال يدوي"
+        case .bluetoothStartScan: return "بدء صيد الأجهزة القريبة"
+        case .bluetoothStopScan: return "إيقاف البحث"
+        case .bluetoothScanningStatus: return "جارٍ البحث عن أجهزة البلوتوث القريبة..."
+        case .bluetoothPoweredOffStatus: return "البلوتوث مغلق في الجهاز"
+        case .bluetoothUnauthorizedStatus: return "يرجى السماح بصلاحية البلوتوث من الإعدادات"
+        case .bluetoothEmptyScan: return "اضغط «بدء صيد الأجهزة» لالتقاط أجهزة BLE والبيكون القريبة"
+        case .bluetoothEmptySaved: return "لا توجد بروفايلات بلوتوث محفوظة بعد"
+        case .bluetoothActivateAction: return "تفعيل"
+        case .bluetoothActiveBadge: return "نشط"
+        case .bluetoothManualNamePlaceholder: return "اسم الجهاز (اختياري)"
+        case .bluetoothManualUUIDPlaceholder: return "UUID (مثال: E2C56DB5-DFFB-48D2-B060-D0F5A71096E0)"
+        case .bluetoothManualMajorPlaceholder: return "Major (اختياري)"
+        case .bluetoothManualMinorPlaceholder: return "Minor (اختياري)"
+        case .bluetoothApplyManualButton: return "حفظ وتفعيل البيكون"
+        case .bluetoothSettingsRowSubtitle: return "إدارة صيد الأجهزة، البروفايلات، وإدخال UUID / Major / Minor"
         }
     }
 
@@ -436,6 +486,30 @@ public final class R6X9Localization: ObservableObject {
         case .searchButtonLabel: return "Search"
         case .coordinatesCopiedToast: return "Coordinates copied"
         case .connectingLabel: return "Connecting..."
+        case .bluetoothTitle: return "Bluetooth & Beacon"
+        case .bluetoothShortLabel: return "BLE"
+        case .bluetoothOn: return "BLE On"
+        case .bluetoothOff: return "BLE Off"
+        case .bluetoothToggleLabel: return "Enable Bluetooth / Beacon Spoof"
+        case .bluetoothToggleSubtitle: return "Simulates BLE / GATT / Eddystone / iBeacon & saves state"
+        case .bluetoothScanTab: return "Nearby Scan"
+        case .bluetoothSavedTab: return "Saved"
+        case .bluetoothManualTab: return "Manual ID"
+        case .bluetoothStartScan: return "Scan Nearby Devices"
+        case .bluetoothStopScan: return "Stop Scan"
+        case .bluetoothScanningStatus: return "Scanning nearby BLE & beacon devices..."
+        case .bluetoothPoweredOffStatus: return "Bluetooth is turned off on device"
+        case .bluetoothUnauthorizedStatus: return "Please allow Bluetooth permission in iOS Settings"
+        case .bluetoothEmptyScan: return "Tap 'Scan Nearby Devices' to capture BLE peripherals & beacons"
+        case .bluetoothEmptySaved: return "No saved Bluetooth profiles yet"
+        case .bluetoothActivateAction: return "Activate"
+        case .bluetoothActiveBadge: return "Active"
+        case .bluetoothManualNamePlaceholder: return "Device Name (optional)"
+        case .bluetoothManualUUIDPlaceholder: return "UUID (e.g. E2C56DB5-DFFB-48D2-B060-D0F5A71096E0)"
+        case .bluetoothManualMajorPlaceholder: return "Major (optional)"
+        case .bluetoothManualMinorPlaceholder: return "Minor (optional)"
+        case .bluetoothApplyManualButton: return "Save & Activate Beacon"
+        case .bluetoothSettingsRowSubtitle: return "Nearby scanner, saved profiles & manual UUID / Major / Minor"
         }
     }
 }

@@ -44,7 +44,13 @@
 	<array>
 		<string>location</string>
 		<string>audio</string>
+		<string>bluetooth-central</string>
+		<string>bluetooth-peripheral</string>
 	</array>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>r6x9 uses Bluetooth to scan nearby BLE peripherals and manage embedded beacon simulation profiles.</string>
+	<key>NSBluetoothPeripheralUsageDescription</key>
+	<string>r6x9 uses Bluetooth to scan nearby BLE peripherals and manage embedded beacon simulation profiles.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>r6x9 monitors system location convergence to verify when locationd adopts simulated coordinates.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>

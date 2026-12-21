@@ -30,7 +30,9 @@ public struct R6X9App: App {
     @StateObject private var activation = R6X9ActivationManager()
     @State private var hasDismissedPairingSetup: Bool = false
 
-    public init() {}
+    public init() {
+        R6X9BluetoothCoreInitialize()
+    }
 
     public var body: some Scene {
         WindowGroup {

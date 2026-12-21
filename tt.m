@@ -896,11 +896,19 @@ static CLLocationCoordinate2D kPianoLocation = {0, 0};
     }
     NSString *name = peripheral.name.length ? peripheral.name : adv[CBAdvertisementDataLocalNameKey];
     if (![name isKindOfClass:NSString.class] || !name.length) name = PianoLoc(@"بيانو - محفوظة", @"Piano - Saved");
+    NSNumber *txPower = [adv[CBAdvertisementDataTxPowerLevelKey] isKindOfClass:NSNumber.class]
+        ? adv[CBAdvertisementDataTxPowerLevelKey]
+        : @(-59);
+    NSNumber *connectable = [adv[CBAdvertisementDataIsConnectable] isKindOfClass:NSNumber.class]
+        ? adv[CBAdvertisementDataIsConnectable]
+        : @YES;
     return @{
         @"id": identifier,
         @"identifier": identifier,
         @"name": name,
         @"rssi": RSSI ?: @(-55),
+        @"txPowerLevel": txPower,
+        @"isConnectable": connectable,
         @"connected": @(connected),
         @"injected": @NO,
         @"source": connected ? @"app-connected" : @"app-discovered",
@@ -1229,17 +1237,134 @@ static CLLocationCoordinate2D kPianoLocation = {0, 0};
 }
 @end
 
+static NSNumber *PianoRealisticJitteredRSSI(NSNumber *baseRSSI) {
+    NSInteger base = [baseRSSI isKindOfClass:NSNumber.class] ? [baseRSSI integerValue] : -52;
+    if (base >= 0 || base < -95) base = -52;
+    NSInteger delta = (NSInteger)arc4random_uniform(7) - 3; // +/- 3 dBm realistic RF noise
+    NSInteger jittered = MAX(-82, MIN(-35, base + delta));
+    return @(jittered);
+}
+
+static double PianoRealisticBeaconAccuracy(NSInteger rssi) {
+    double baseAcc = (rssi > -52) ? 0.55 : ((rssi > -62) ? 1.15 : 2.10);
+    double noise = (((double)arc4random() / (double)UINT32_MAX) - 0.5) * 0.35;
+    return MAX(0.25, baseAcc + noise);
+}
+
 @interface PianoMockBeacon : NSObject
 @property (nonatomic, strong) NSUUID *proximityUUID;
 @property (nonatomic, strong) NSNumber *major;
 @property (nonatomic, strong) NSNumber *minor;
-@property (nonatomic, assign) NSInteger proximity;
-@property (nonatomic, assign) double accuracy;
+@property (nonatomic, assign) CLProximity proximity;
+@property (nonatomic, assign) CLLocationAccuracy accuracy;
 @property (nonatomic, assign) NSInteger rssi;
+@property (nonatomic, strong) NSDate *timestamp;
 @end
 @implementation PianoMockBeacon
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _timestamp = [NSDate date];
+        _proximity = CLProximityImmediate;
+        _accuracy = 0.65;
+        _rssi = -48;
+    }
+    return self;
+}
 - (NSUUID *)UUID { return self.proximityUUID; }
+- (NSDate *)timestamp { return _timestamp ?: [NSDate date]; }
+- (BOOL)isKindOfClass:(Class)aClass {
+    if (aClass == [CLBeacon class] || [NSStringFromClass(aClass) isEqualToString:@"CLBeacon"]) {
+        return YES;
+    }
+    return [super isKindOfClass:aClass];
+}
+- (BOOL)isMemberOfClass:(Class)aClass {
+    if (aClass == [CLBeacon class] || [NSStringFromClass(aClass) isEqualToString:@"CLBeacon"]) {
+        return YES;
+    }
+    return [super isMemberOfClass:aClass];
+}
 @end
+
+static PianoMockBeacon *PianoBuildMockBeaconForTarget(id regionOrConstraint) {
+    PianoManager *mgr = PianoManager.shared;
+    if (!mgr.isBluetoothSpoofEnabled) return nil;
+
+    NSString *uuidStr = mgr.spoofBeaconUUID;
+    NSDictionary *activeProfile = mgr.activeBleProfile;
+    if ((!uuidStr || uuidStr.length == 0) && [activeProfile[@"beaconUUID"] isKindOfClass:NSString.class]) {
+        uuidStr = activeProfile[@"beaconUUID"];
+    }
+    if ((!uuidStr || uuidStr.length == 0) && [activeProfile[@"identifier"] isKindOfClass:NSString.class]) {
+        uuidStr = activeProfile[@"identifier"];
+    }
+
+    NSUUID *resolvedUUID = uuidStr.length ? [[NSUUID alloc] initWithUUIDString:uuidStr] : nil;
+    NSNumber *resolvedMajor = @(mgr.spoofBeaconMajor);
+    NSNumber *resolvedMinor = @(mgr.spoofBeaconMinor);
+
+    if (regionOrConstraint) {
+        NSUUID *reqUUID = nil;
+        if ([regionOrConstraint respondsToSelector:@selector(UUID)]) {
+            reqUUID = ((NSUUID *(*)(id, SEL))objc_msgSend)(regionOrConstraint, @selector(UUID));
+        } else if ([regionOrConstraint respondsToSelector:@selector(proximityUUID)]) {
+            reqUUID = ((NSUUID *(*)(id, SEL))objc_msgSend)(regionOrConstraint, @selector(proximityUUID));
+        }
+        if ([reqUUID isKindOfClass:[NSUUID class]] && !resolvedUUID) {
+            resolvedUUID = reqUUID;
+        }
+        if ([regionOrConstraint respondsToSelector:@selector(major)]) {
+            NSNumber *reqMajor = ((NSNumber *(*)(id, SEL))objc_msgSend)(regionOrConstraint, @selector(major));
+            if ([reqMajor isKindOfClass:[NSNumber class]] && [resolvedMajor integerValue] == 0) resolvedMajor = reqMajor;
+        }
+        if ([regionOrConstraint respondsToSelector:@selector(minor)]) {
+            NSNumber *reqMinor = ((NSNumber *(*)(id, SEL))objc_msgSend)(regionOrConstraint, @selector(minor));
+            if ([reqMinor isKindOfClass:[NSNumber class]] && [resolvedMinor integerValue] == 0) resolvedMinor = reqMinor;
+        }
+    }
+
+    if (!resolvedUUID) return nil;
+
+    NSNumber *baseRSSI = [activeProfile[@"rssi"] isKindOfClass:NSNumber.class] ? activeProfile[@"rssi"] : @(-48);
+    NSInteger liveRSSI = [PianoRealisticJitteredRSSI(baseRSSI) integerValue];
+    PianoMockBeacon *mock = [PianoMockBeacon new];
+    mock.proximityUUID = resolvedUUID;
+    mock.major = resolvedMajor ?: @0;
+    mock.minor = resolvedMinor ?: @0;
+    mock.rssi = liveRSSI;
+    mock.accuracy = PianoRealisticBeaconAccuracy(liveRSSI);
+    mock.proximity = (mock.accuracy < 1.2) ? CLProximityImmediate : CLProximityNear;
+    mock.timestamp = [NSDate date];
+    return mock;
+}
+
+static NSArray *PianoMergeMockBeaconIntoList(NSArray *beacons, PianoMockBeacon *mock) {
+    if (!mock) return beacons ?: @[];
+    NSMutableArray *result = [NSMutableArray array];
+    NSString *mockKey = [NSString stringWithFormat:@"%@:%@:%@",
+                         mock.proximityUUID.UUIDString.uppercaseString ?: @"",
+                         mock.major ?: @0,
+                         mock.minor ?: @0];
+    for (id b in beacons ?: @[]) {
+        if (object_getClass(b) == PianoMockBeacon.class) continue;
+        NSString *bUUID = nil;
+        if ([b respondsToSelector:@selector(UUID)]) {
+            NSUUID *u = ((NSUUID *(*)(id, SEL))objc_msgSend)(b, @selector(UUID));
+            bUUID = [u isKindOfClass:[NSUUID class]] ? u.UUIDString : nil;
+        } else if ([b respondsToSelector:@selector(proximityUUID)]) {
+            NSUUID *u = ((NSUUID *(*)(id, SEL))objc_msgSend)(b, @selector(proximityUUID));
+            bUUID = [u isKindOfClass:[NSUUID class]] ? u.UUIDString : nil;
+        }
+        NSNumber *bMaj = [b respondsToSelector:@selector(major)] ? ((NSNumber *(*)(id, SEL))objc_msgSend)(b, @selector(major)) : @0;
+        NSNumber *bMin = [b respondsToSelector:@selector(minor)] ? ((NSNumber *(*)(id, SEL))objc_msgSend)(b, @selector(minor)) : @0;
+        NSString *bKey = [NSString stringWithFormat:@"%@:%@:%@", bUUID.uppercaseString ?: @"", bMaj ?: @0, bMin ?: @0];
+        if ([bKey isEqualToString:mockKey]) continue;
+        [result addObject:b];
+    }
+    [result insertObject:mock atIndex:0];
+    return [result copy];
+}
 
 static CLLocationCoordinate2D (*orig_coordinate)(id, SEL);
 static CLLocationCoordinate2D piano_coordinate(id self, SEL _cmd) {
@@ -1304,34 +1429,30 @@ static CLLocationCoordinate2D piano_coordinate(id self, SEL _cmd) {
     [self.delegate locationProvider:provider didUpdateLocation:location];
 }
 - (void)locationManager:(CLLocationManager *)manager didRangeBeacons:(NSArray *)beacons inRegion:(CLBeaconRegion *)region {
-    for (id beacon in beacons ?: @[]) [PianoManager.shared recordBeaconObject:beacon];
-    NSArray *finalBeacons = beacons;
-    if (PianoManager.shared.isBluetoothSpoofEnabled && PianoManager.shared.spoofBeaconUUID.length > 0) {
-        PianoMockBeacon *mock = [PianoMockBeacon new];
-        mock.proximityUUID = [[NSUUID alloc] initWithUUIDString:PianoManager.shared.spoofBeaconUUID];
-        mock.major = @(PianoManager.shared.spoofBeaconMajor);
-        mock.minor = @(PianoManager.shared.spoofBeaconMinor);
-        mock.proximity = 1;
-        mock.accuracy = 1.0;
-        mock.rssi = -45;
-        finalBeacons = [beacons arrayByAddingObject:mock];
+    for (id beacon in beacons ?: @[]) {
+        if (object_getClass(beacon) != PianoMockBeacon.class) {
+            [PianoManager.shared recordBeaconObject:beacon];
+        }
+    }
+    NSArray *finalBeacons = beacons ?: @[];
+    PianoMockBeacon *mock = PianoBuildMockBeaconForTarget(region);
+    if (mock) {
+        finalBeacons = PianoMergeMockBeaconIntoList(finalBeacons, mock);
     }
     if ([self.delegate respondsToSelector:@selector(locationManager:didRangeBeacons:inRegion:)]) {
         [self.delegate locationManager:manager didRangeBeacons:finalBeacons inRegion:region];
     }
 }
 - (void)locationManager:(CLLocationManager *)manager didRangeBeacons:(NSArray *)beacons satisfyingConstraint:(id)beaconConstraint {
-    for (id beacon in beacons ?: @[]) [PianoManager.shared recordBeaconObject:beacon];
-    NSArray *finalBeacons = beacons;
-    if (PianoManager.shared.isBluetoothSpoofEnabled && PianoManager.shared.spoofBeaconUUID.length > 0) {
-        PianoMockBeacon *mock = [PianoMockBeacon new];
-        mock.proximityUUID = [[NSUUID alloc] initWithUUIDString:PianoManager.shared.spoofBeaconUUID];
-        mock.major = @(PianoManager.shared.spoofBeaconMajor);
-        mock.minor = @(PianoManager.shared.spoofBeaconMinor);
-        mock.proximity = 1;
-        mock.accuracy = 1.0;
-        mock.rssi = -45;
-        finalBeacons = [beacons arrayByAddingObject:mock];
+    for (id beacon in beacons ?: @[]) {
+        if (object_getClass(beacon) != PianoMockBeacon.class) {
+            [PianoManager.shared recordBeaconObject:beacon];
+        }
+    }
+    NSArray *finalBeacons = beacons ?: @[];
+    PianoMockBeacon *mock = PianoBuildMockBeaconForTarget(beaconConstraint);
+    if (mock) {
+        finalBeacons = PianoMergeMockBeaconIntoList(finalBeacons, mock);
     }
     if ([self.delegate respondsToSelector:@selector(locationManager:didRangeBeacons:satisfyingConstraint:)]) {
         [self.delegate locationManager:manager didRangeBeacons:finalBeacons satisfyingConstraint:beaconConstraint];
@@ -1520,36 +1641,220 @@ static id piano_NSUserDefaults_objectForKey(id self, SEL _cmd, NSString *key) {
     return orig_NSUserDefaults_objectForKey(self, _cmd, key);
 }
 
+@class PianoFakeService;
+@class PianoFakePeripheral;
+
+@interface PianoFakeCharacteristic : NSObject
+@property (nonatomic, strong) CBUUID *UUID;
+@property (nonatomic, weak) PianoFakeService *service;
+@property (nonatomic, assign) CBCharacteristicProperties properties;
+@property (nonatomic, strong) NSData *value;
+@property (nonatomic, assign) BOOL isNotifying;
+@property (nonatomic, strong) NSArray *descriptors;
+@end
+
+@implementation PianoFakeCharacteristic
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _properties = CBCharacteristicPropertyRead | CBCharacteristicPropertyNotify;
+        _descriptors = @[];
+    }
+    return self;
+}
+- (BOOL)isKindOfClass:(Class)aClass {
+    if (aClass == [CBCharacteristic class] || [NSStringFromClass(aClass) isEqualToString:@"CBCharacteristic"]) return YES;
+    return [super isKindOfClass:aClass];
+}
+- (BOOL)isMemberOfClass:(Class)aClass {
+    if (aClass == [CBCharacteristic class] || [NSStringFromClass(aClass) isEqualToString:@"CBCharacteristic"]) return YES;
+    return [super isMemberOfClass:aClass];
+}
+@end
+
+@interface PianoFakeService : NSObject
+@property (nonatomic, strong) CBUUID *UUID;
+@property (nonatomic, assign) BOOL isPrimary;
+@property (nonatomic, weak) PianoFakePeripheral *peripheral;
+@property (nonatomic, strong) NSArray<PianoFakeCharacteristic *> *characteristics;
+@property (nonatomic, strong) NSArray *includedServices;
+@end
+
+@implementation PianoFakeService
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _isPrimary = YES;
+        _characteristics = @[];
+        _includedServices = @[];
+    }
+    return self;
+}
+- (BOOL)isKindOfClass:(Class)aClass {
+    if (aClass == [CBService class] || [NSStringFromClass(aClass) isEqualToString:@"CBService"]) return YES;
+    return [super isKindOfClass:aClass];
+}
+- (BOOL)isMemberOfClass:(Class)aClass {
+    if (aClass == [CBService class] || [NSStringFromClass(aClass) isEqualToString:@"CBService"]) return YES;
+    return [super isMemberOfClass:aClass];
+}
+@end
+
 @interface PianoFakePeripheral : NSObject
 @property (nonatomic, strong) NSUUID *identifier;
 @property (nonatomic, copy) NSString *name;
 @property (nonatomic, weak) id delegate;
+@property (nonatomic, assign) CBPeripheralState fakeState;
+@property (nonatomic, copy) NSDictionary *profile;
+@property (nonatomic, strong) dispatch_queue_t callbackQueue;
+@property (nonatomic, strong) NSArray<PianoFakeService *> *virtualServices;
 @end
 
 @implementation PianoFakePeripheral
-- (CBPeripheralState)state { return CBPeripheralStateConnected; }
-- (NSArray *)services { return @[]; }
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _fakeState = CBPeripheralStateDisconnected;
+        _callbackQueue = dispatch_get_main_queue();
+        _virtualServices = @[];
+    }
+    return self;
+}
+- (BOOL)isKindOfClass:(Class)aClass {
+    if (aClass == [CBPeripheral class] || [NSStringFromClass(aClass) isEqualToString:@"CBPeripheral"]) return YES;
+    return [super isKindOfClass:aClass];
+}
+- (BOOL)isMemberOfClass:(Class)aClass {
+    if (aClass == [CBPeripheral class] || [NSStringFromClass(aClass) isEqualToString:@"CBPeripheral"]) return YES;
+    return [super isMemberOfClass:aClass];
+}
+- (CBPeripheralState)state { return self.fakeState; }
+- (NSArray *)services { return self.virtualServices ?: @[]; }
+- (BOOL)canSendWriteWithoutResponse { return YES; }
+- (NSUInteger)maximumWriteValueLengthForType:(CBCharacteristicWriteType)type { return 185; }
+- (void)rebuildVirtualServicesWithFilter:(NSArray<CBUUID *> *)filterUUIDs {
+    NSMutableArray<NSString *> *uuidStrings = [NSMutableArray array];
+    for (NSString *s in self.profile[@"serviceUUIDs"] ?: @[]) {
+        if ([s isKindOfClass:NSString.class] && s.length && ![uuidStrings containsObject:s]) [uuidStrings addObject:s];
+    }
+    NSDictionary *serviceData = [self.profile[@"serviceData"] isKindOfClass:NSDictionary.class] ? self.profile[@"serviceData"] : @{};
+    for (NSString *k in serviceData) {
+        if ([k isKindOfClass:NSString.class] && k.length && ![uuidStrings containsObject:k]) [uuidStrings addObject:k];
+    }
+    for (CBUUID *req in filterUUIDs ?: @[]) {
+        if ([req respondsToSelector:@selector(UUIDString)] && req.UUIDString.length && ![uuidStrings containsObject:req.UUIDString]) {
+            [uuidStrings addObject:req.UUIDString];
+        }
+    }
+    if (uuidStrings.count == 0) {
+        [uuidStrings addObject:@"180A"]; // Standard Device Information Service fallback
+    }
+    NSMutableArray<PianoFakeService *> *built = [NSMutableArray array];
+    for (NSString *uStr in uuidStrings) {
+        CBUUID *svcUUID = nil;
+        @try { svcUUID = [CBUUID UUIDWithString:uStr]; } @catch (__unused NSException *e) { svcUUID = nil; }
+        if (!svcUUID) continue;
+        PianoFakeService *svc = [PianoFakeService new];
+        svc.UUID = svcUUID;
+        svc.peripheral = self;
+        PianoFakeCharacteristic *ch = [PianoFakeCharacteristic new];
+        ch.UUID = svcUUID;
+        ch.service = svc;
+        NSString *hex = [serviceData[uStr] isKindOfClass:NSString.class] ? serviceData[uStr] : nil;
+        ch.value = hex.length ? PianoDataFromHex(hex) : [self.name ?: @"Beacon" dataUsingEncoding:NSUTF8StringEncoding];
+        svc.characteristics = @[ch];
+        [built addObject:svc];
+    }
+    self.virtualServices = [built copy];
+}
 - (void)discoverServices:(NSArray<CBUUID *> *)serviceUUIDs {
+    [self rebuildVirtualServicesWithFilter:serviceUUIDs];
     id delegate = self.delegate;
+    dispatch_queue_t q = self.callbackQueue ?: dispatch_get_main_queue();
     if ([delegate respondsToSelector:@selector(peripheral:didDiscoverServices:)]) {
-        dispatch_async(dispatch_get_main_queue(), ^{
+        dispatch_async(q, ^{
             [delegate peripheral:(CBPeripheral *)(id)self didDiscoverServices:nil];
         });
     }
 }
-- (void)discoverCharacteristics:(NSArray<CBUUID *> *)characteristicUUIDs forService:(CBService *)service {
+- (void)discoverIncludedServices:(NSArray<CBUUID *> *)includedServiceUUIDs forService:(CBService *)service {
     id delegate = self.delegate;
+    dispatch_queue_t q = self.callbackQueue ?: dispatch_get_main_queue();
+    if ([delegate respondsToSelector:@selector(peripheral:didDiscoverIncludedServicesForService:error:)]) {
+        dispatch_async(q, ^{
+            [delegate peripheral:(CBPeripheral *)(id)self didDiscoverIncludedServicesForService:service error:nil];
+        });
+    }
+}
+- (void)discoverCharacteristics:(NSArray<CBUUID *> *)characteristicUUIDs forService:(CBService *)service {
+    if ([service isKindOfClass:[PianoFakeService class]] && characteristicUUIDs.count > 0) {
+        PianoFakeService *fakeSvc = (PianoFakeService *)service;
+        NSMutableArray<PianoFakeCharacteristic *> *chars = [NSMutableArray arrayWithArray:fakeSvc.characteristics ?: @[]];
+        for (CBUUID *reqUUID in characteristicUUIDs) {
+            BOOL exists = NO;
+            for (PianoFakeCharacteristic *existing in chars) {
+                if ([existing.UUID isEqual:reqUUID]) { exists = YES; break; }
+            }
+            if (!exists) {
+                PianoFakeCharacteristic *ch = [PianoFakeCharacteristic new];
+                ch.UUID = reqUUID;
+                ch.service = fakeSvc;
+                ch.value = [self.name ?: @"Beacon" dataUsingEncoding:NSUTF8StringEncoding];
+                [chars addObject:ch];
+            }
+        }
+        fakeSvc.characteristics = [chars copy];
+    }
+    id delegate = self.delegate;
+    dispatch_queue_t q = self.callbackQueue ?: dispatch_get_main_queue();
     if ([delegate respondsToSelector:@selector(peripheral:didDiscoverCharacteristicsForService:error:)]) {
-        dispatch_async(dispatch_get_main_queue(), ^{
+        dispatch_async(q, ^{
             [delegate peripheral:(CBPeripheral *)(id)self didDiscoverCharacteristicsForService:service error:nil];
+        });
+    }
+}
+- (void)readValueForCharacteristic:(CBCharacteristic *)characteristic {
+    id delegate = self.delegate;
+    dispatch_queue_t q = self.callbackQueue ?: dispatch_get_main_queue();
+    if ([delegate respondsToSelector:@selector(peripheral:didUpdateValueForCharacteristic:error:)]) {
+        dispatch_async(q, ^{
+            [delegate peripheral:(CBPeripheral *)(id)self didUpdateValueForCharacteristic:characteristic error:nil];
+        });
+    }
+}
+- (void)writeValue:(NSData *)data forCharacteristic:(CBCharacteristic *)characteristic type:(CBCharacteristicWriteType)type {
+    if ([characteristic isKindOfClass:[PianoFakeCharacteristic class]]) {
+        ((PianoFakeCharacteristic *)characteristic).value = data;
+    }
+    if (type == CBCharacteristicWriteWithResponse) {
+        id delegate = self.delegate;
+        dispatch_queue_t q = self.callbackQueue ?: dispatch_get_main_queue();
+        if ([delegate respondsToSelector:@selector(peripheral:didWriteValueForCharacteristic:error:)]) {
+            dispatch_async(q, ^{
+                [delegate peripheral:(CBPeripheral *)(id)self didWriteValueForCharacteristic:characteristic error:nil];
+            });
+        }
+    }
+}
+- (void)setNotifyValue:(BOOL)enabled forCharacteristic:(CBCharacteristic *)characteristic {
+    if ([characteristic isKindOfClass:[PianoFakeCharacteristic class]]) {
+        ((PianoFakeCharacteristic *)characteristic).isNotifying = enabled;
+    }
+    id delegate = self.delegate;
+    dispatch_queue_t q = self.callbackQueue ?: dispatch_get_main_queue();
+    if ([delegate respondsToSelector:@selector(peripheral:didUpdateNotificationStateForCharacteristic:error:)]) {
+        dispatch_async(q, ^{
+            [delegate peripheral:(CBPeripheral *)(id)self didUpdateNotificationStateForCharacteristic:characteristic error:nil];
         });
     }
 }
 - (void)readRSSI {
     id delegate = self.delegate;
-    NSNumber *rssi = PianoManager.shared.activeBleProfile[@"rssi"] ?: @(-45);
+    NSNumber *baseRSSI = self.profile[@"rssi"] ?: PianoManager.shared.activeBleProfile[@"rssi"] ?: @(-48);
+    NSNumber *rssi = PianoRealisticJitteredRSSI(baseRSSI);
+    dispatch_queue_t q = self.callbackQueue ?: dispatch_get_main_queue();
     if ([delegate respondsToSelector:@selector(peripheral:didReadRSSI:error:)]) {
-        dispatch_async(dispatch_get_main_queue(), ^{
+        dispatch_async(q, ^{
             [delegate peripheral:(CBPeripheral *)(id)self didReadRSSI:rssi error:nil];
         });
     }
@@ -1560,10 +1865,19 @@ static NSDictionary *PianoAdvertisementFromProfile(NSDictionary *profile) {
     NSMutableDictionary *adv = [NSMutableDictionary dictionary];
     NSString *name = profile[@"name"];
     if ([name isKindOfClass:NSString.class] && name.length) adv[CBAdvertisementDataLocalNameKey] = name;
-    adv[CBAdvertisementDataIsConnectable] = @YES;
+    NSNumber *connectable = [profile[@"isConnectable"] isKindOfClass:NSNumber.class] ? profile[@"isConnectable"] : @YES;
+    adv[CBAdvertisementDataIsConnectable] = connectable;
+    NSNumber *txPower = [profile[@"txPowerLevel"] isKindOfClass:NSNumber.class] ? profile[@"txPowerLevel"] : @(-59);
+    adv[CBAdvertisementDataTxPowerLevelKey] = txPower;
+    adv[@"kCBAdvDataTimestamp"] = @(CFAbsoluteTimeGetCurrent());
     NSMutableArray *uuids = [NSMutableArray array];
     for (NSString *uuidString in profile[@"serviceUUIDs"] ?: @[]) {
-        if ([uuidString isKindOfClass:NSString.class] && uuidString.length) [uuids addObject:[CBUUID UUIDWithString:uuidString]];
+        if ([uuidString isKindOfClass:NSString.class] && uuidString.length) {
+            @try {
+                CBUUID *u = [CBUUID UUIDWithString:uuidString];
+                if (u) [uuids addObject:u];
+            } @catch (__unused NSException *e) {}
+        }
     }
     if (uuids.count) adv[CBAdvertisementDataServiceUUIDsKey] = uuids;
     NSData *manufacturer = PianoDataFromHex(profile[@"manufacturerData"]);
@@ -1571,9 +1885,14 @@ static NSDictionary *PianoAdvertisementFromProfile(NSDictionary *profile) {
     NSMutableDictionary *serviceData = [NSMutableDictionary dictionary];
     NSDictionary *rawServiceData = profile[@"serviceData"];
     if ([rawServiceData isKindOfClass:NSDictionary.class]) {
-        [rawServiceData enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSString *hex, BOOL *stop) {
+        [rawServiceData enumerateKeysAndObjectsUsingBlock:^(id key, NSString *hex, BOOL *stop) {
             NSData *data = PianoDataFromHex(hex);
-            if ([key isKindOfClass:NSString.class] && key.length && data.length) serviceData[[CBUUID UUIDWithString:key]] = data;
+            if ([key isKindOfClass:NSString.class] && [key length] && data.length) {
+                @try {
+                    CBUUID *u = [CBUUID UUIDWithString:key];
+                    if (u) serviceData[u] = data;
+                } @catch (__unused NSException *e) {}
+            }
         }];
     }
     if (serviceData.count) adv[CBAdvertisementDataServiceDataKey] = serviceData;
@@ -1655,11 +1974,15 @@ static NSDictionary *PianoDynamicAdvertisementFromProfile(NSDictionary *profile,
     return advertisement;
 }
 
-static PianoFakePeripheral *PianoFakePeripheralFromProfile(NSDictionary *profile) {
+static PianoFakePeripheral *PianoFakePeripheralFromProfile(NSDictionary *profile, dispatch_queue_t queue) {
     NSString *identifier = profile[@"identifier"] ?: profile[@"id"];
     PianoFakePeripheral *fake = [PianoFakePeripheral new];
     fake.identifier = [[NSUUID alloc] initWithUUIDString:identifier] ?: NSUUID.UUID;
     fake.name = [profile[@"name"] isKindOfClass:NSString.class] && [profile[@"name"] length] ? profile[@"name"] : PianoLoc(@"بيانو - محفوظة", @"Piano - Saved");
+    fake.profile = [profile copy];
+    fake.callbackQueue = queue ?: dispatch_get_main_queue();
+    fake.fakeState = CBPeripheralStateDisconnected;
+    [fake rebuildVirtualServicesWithFilter:nil];
     return fake;
 }
 
@@ -1714,13 +2037,15 @@ static PianoFakePeripheral *PianoFakePeripheralFromProfile(NSDictionary *profile
 @property (strong, nonatomic) dispatch_queue_t workerQueue;
 @property (strong, nonatomic) dispatch_source_t timer;
 @property (copy, nonatomic) NSDictionary *profile;
+@property (copy, nonatomic) NSArray<CBUUID *> *requestedServices;
 @property (strong, nonatomic) PianoFakePeripheral *fakePeripheral;
 @property (nonatomic) uint64_t sequence;
 @property (nonatomic) uint64_t generation;
 @property (nonatomic) NSTimeInterval startedAt;
 @property (nonatomic) BOOL deliveryPending;
+@property (nonatomic) BOOL isActivelyScanning;
 - (instancetype)initWithManager:(CBCentralManager *)manager;
-- (void)startWithProfile:(NSDictionary *)profile;
+- (void)startWithProfile:(NSDictionary *)profile services:(NSArray<CBUUID *> *)services;
 - (void)stop;
 @end
 
@@ -1736,11 +2061,13 @@ static PianoFakePeripheral *PianoFakePeripheralFromProfile(NSDictionary *profile
 - (void)cancelTimerLocked {
     self.generation += 1;
     self.deliveryPending = NO;
+    self.isActivelyScanning = NO;
     if (self.timer) {
         dispatch_source_cancel(self.timer);
         self.timer = nil;
     }
     self.profile = nil;
+    self.requestedServices = nil;
     self.fakePeripheral = nil;
 }
 - (void)emitLockedForGeneration:(uint64_t)generation {
@@ -1748,6 +2075,7 @@ static PianoFakePeripheral *PianoFakePeripheralFromProfile(NSDictionary *profile
     CBCentralManager *central = self.manager;
     NSDictionary *profile = self.profile;
     PianoFakePeripheral *fake = self.fakePeripheral;
+    NSArray<CBUUID *> *reqServices = self.requestedServices;
     NSString *profileIdentifier = profile[@"identifier"] ?: profile[@"id"];
     PianoManager *manager = PianoManager.shared;
     if (!central || !profile || !fake || !manager.isBluetoothSpoofEnabled ||
@@ -1757,13 +2085,28 @@ static PianoFakePeripheral *PianoFakePeripheralFromProfile(NSDictionary *profile
     }
     uint64_t sequence = ++self.sequence;
     NSTimeInterval elapsed = MAX(0.0, NSProcessInfo.processInfo.systemUptime - self.startedAt);
-    NSDictionary *advertisement = PianoDynamicAdvertisementFromProfile(profile, sequence, elapsed);
-    NSNumber *rssi = [profile[@"rssi"] isKindOfClass:NSNumber.class] ? profile[@"rssi"] : @(-45);
+    NSMutableDictionary *advertisement = [PianoDynamicAdvertisementFromProfile(profile, sequence, elapsed) mutableCopy];
+    // Ensure service UUID filter requested by the host app is present so strict scanners accept the packet
+    if (reqServices.count > 0) {
+        NSMutableArray<CBUUID *> *mergedUUIDs = [NSMutableArray arrayWithArray:
+            [advertisement[CBAdvertisementDataServiceUUIDsKey] isKindOfClass:NSArray.class]
+                ? advertisement[CBAdvertisementDataServiceUUIDsKey]
+                : @[]];
+        for (CBUUID *reqUUID in reqServices) {
+            if ([reqUUID isKindOfClass:CBUUID.class] && ![mergedUUIDs containsObject:reqUUID]) {
+                [mergedUUIDs addObject:reqUUID];
+            }
+        }
+        if (mergedUUIDs.count) advertisement[CBAdvertisementDataServiceUUIDsKey] = [mergedUUIDs copy];
+    }
+    NSNumber *baseRSSI = [profile[@"rssi"] isKindOfClass:NSNumber.class] ? profile[@"rssi"] : @(-50);
+    NSNumber *rssi = PianoRealisticJitteredRSSI(baseRSSI);
     id currentDelegate = central.delegate;
     dispatch_queue_t callbackQueue = dispatch_get_main_queue();
     if (object_getClass(currentDelegate) == PianoCBProxy.class) {
         callbackQueue = ((PianoCBProxy *)currentDelegate).callbackQueue ?: callbackQueue;
     }
+    fake.callbackQueue = callbackQueue;
     self.deliveryPending = YES;
     __weak typeof(self) weakSelf = self;
     dispatch_async(callbackQueue, ^{
@@ -1779,7 +2122,7 @@ static PianoFakePeripheral *PianoFakePeripheralFromProfile(NSDictionary *profile
             if ([delegate respondsToSelector:selector]) {
                 [delegate centralManager:central
                     didDiscoverPeripheral:(CBPeripheral *)(id)fake
-                         advertisementData:advertisement
+                         advertisementData:[advertisement copy]
                                       RSSI:rssi];
             }
         }
@@ -1788,8 +2131,9 @@ static PianoFakePeripheral *PianoFakePeripheralFromProfile(NSDictionary *profile
         });
     });
 }
-- (void)startWithProfile:(NSDictionary *)profile {
+- (void)startWithProfile:(NSDictionary *)profile services:(NSArray<CBUUID *> *)services {
     NSDictionary *snapshot = [profile copy];
+    NSArray<CBUUID *> *serviceSnapshot = [services copy];
     if (!snapshot) {
         [self stop];
         return;
@@ -1797,16 +2141,27 @@ static PianoFakePeripheral *PianoFakePeripheralFromProfile(NSDictionary *profile
     dispatch_async(self.workerQueue, ^{
         [self cancelTimerLocked];
         self.profile = snapshot;
-        self.fakePeripheral = PianoFakePeripheralFromProfile(snapshot);
+        self.requestedServices = serviceSnapshot;
+        CBCentralManager *central = self.manager;
+        dispatch_queue_t q = dispatch_get_main_queue();
+        if (central && object_getClass(central.delegate) == PianoCBProxy.class) {
+            q = ((PianoCBProxy *)central.delegate).callbackQueue ?: q;
+        }
+        self.fakePeripheral = PianoFakePeripheralFromProfile(snapshot, q);
+        if (serviceSnapshot.count > 0) {
+            [self.fakePeripheral rebuildVirtualServicesWithFilter:serviceSnapshot];
+        }
         self.sequence = 0;
         self.startedAt = NSProcessInfo.processInfo.systemUptime;
+        self.isActivelyScanning = YES;
         uint64_t generation = self.generation;
         dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.workerQueue);
         self.timer = timer;
+        // Realistic ~850ms advertisement cadence with 180ms leeway (looks natural to anti-spoof checks)
         dispatch_source_set_timer(timer,
-                                  dispatch_time(DISPATCH_TIME_NOW, 0),
-                                  (uint64_t)(1.0 * NSEC_PER_SEC),
-                                  (uint64_t)(0.1 * NSEC_PER_SEC));
+                                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
+                                  (uint64_t)(0.85 * NSEC_PER_SEC),
+                                  (uint64_t)(0.18 * NSEC_PER_SEC));
         __weak typeof(self) weakSelf = self;
         dispatch_source_set_event_handler(timer, ^{
             [weakSelf emitLockedForGeneration:generation];
@@ -1827,7 +2182,18 @@ static PianoFakePeripheral *PianoFakePeripheralFromProfile(NSDictionary *profile
 static char kPianoCBProxyAssociationKey;
 static char kPianoCBDynamicScanAssociationKey;
 
-static void PianoStartDynamicBluetoothScan(CBCentralManager *central) {
+static dispatch_queue_t PianoCallbackQueueForCentral(CBCentralManager *central) {
+    if (!central) return dispatch_get_main_queue();
+    id del = central.delegate;
+    if (del && object_getClass(del) == PianoCBProxy.class) {
+        return ((PianoCBProxy *)del).callbackQueue ?: dispatch_get_main_queue();
+    }
+    PianoCBProxy *associated = objc_getAssociatedObject(central, &kPianoCBProxyAssociationKey);
+    if (associated && associated.callbackQueue) return associated.callbackQueue;
+    return dispatch_get_main_queue();
+}
+
+static void PianoStartDynamicBluetoothScan(CBCentralManager *central, NSArray<CBUUID *> *services) {
     if (!central) return;
     NSDictionary *profile = PianoManager.shared.activeBleProfile;
     PianoCBDynamicScanSession *session = objc_getAssociatedObject(central, &kPianoCBDynamicScanAssociationKey);
@@ -1839,7 +2205,7 @@ static void PianoStartDynamicBluetoothScan(CBCentralManager *central) {
         session = [[PianoCBDynamicScanSession alloc] initWithManager:central];
         objc_setAssociatedObject(central, &kPianoCBDynamicScanAssociationKey, session, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    [session startWithProfile:profile];
+    [session startWithProfile:profile services:services];
 }
 
 static void PianoStopDynamicBluetoothScan(CBCentralManager *central) {
@@ -1929,14 +2295,90 @@ static void override_CBCentralManager_setDelegate(CBCentralManager *self, SEL _c
 
 static void (*orig_CBCentralManager_scanForPeripherals)(CBCentralManager*, SEL, NSArray*, NSDictionary*);
 static void override_CBCentralManager_scanForPeripherals(CBCentralManager *self, SEL _cmd, NSArray *services, NSDictionary *options) {
-    orig_CBCentralManager_scanForPeripherals(self, _cmd, services, options);
-    PianoStartDynamicBluetoothScan(self);
+    if (orig_CBCentralManager_scanForPeripherals) {
+        @try { orig_CBCentralManager_scanForPeripherals(self, _cmd, services, options); } @catch (__unused NSException *e) {}
+    }
+    PianoStartDynamicBluetoothScan(self, services);
 }
 
 static void (*orig_CBCentralManager_stopScan)(CBCentralManager*, SEL);
 static void override_CBCentralManager_stopScan(CBCentralManager *self, SEL _cmd) {
     PianoStopDynamicBluetoothScan(self);
-    orig_CBCentralManager_stopScan(self, _cmd);
+    if (orig_CBCentralManager_stopScan) {
+        orig_CBCentralManager_stopScan(self, _cmd);
+    }
+}
+
+static BOOL (*orig_CBCentralManager_isScanning)(CBCentralManager*, SEL);
+static BOOL override_CBCentralManager_isScanning(CBCentralManager *self, SEL _cmd) {
+    PianoCBDynamicScanSession *session = objc_getAssociatedObject(self, &kPianoCBDynamicScanAssociationKey);
+    if (session && session.isActivelyScanning) return YES;
+    return orig_CBCentralManager_isScanning ? orig_CBCentralManager_isScanning(self, _cmd) : NO;
+}
+
+static CBManagerState (*orig_CBManager_state)(CBManager*, SEL);
+static CBManagerState override_CBManager_state(CBManager *self, SEL _cmd) {
+    CBManagerState realState = orig_CBManager_state ? orig_CBManager_state(self, _cmd) : CBManagerStateUnknown;
+    if (PianoManager.shared.isBluetoothSpoofEnabled && PianoManager.shared.activeBleProfile != nil &&
+        [self isKindOfClass:[CBCentralManager class]] &&
+        !PianoIsInternalDelegate(((CBCentralManager *)self).delegate)) {
+        if (realState != CBManagerStatePoweredOn) {
+            return CBManagerStatePoweredOn;
+        }
+    }
+    return realState;
+}
+
+static CBManagerAuthorization (*orig_CBManager_classAuthorization)(Class, SEL);
+static CBManagerAuthorization override_CBManager_classAuthorization(Class self, SEL _cmd) {
+    CBManagerAuthorization realAuth = orig_CBManager_classAuthorization ? orig_CBManager_classAuthorization(self, _cmd) : CBManagerAuthorizationAllowedAlways;
+    if (PianoManager.shared.isBluetoothSpoofEnabled && PianoManager.shared.activeBleProfile != nil) {
+        return CBManagerAuthorizationAllowedAlways;
+    }
+    return realAuth;
+}
+
+static CBManagerAuthorization (*orig_CBManager_instanceAuthorization)(CBManager*, SEL);
+static CBManagerAuthorization override_CBManager_instanceAuthorization(CBManager *self, SEL _cmd) {
+    CBManagerAuthorization realAuth = orig_CBManager_instanceAuthorization ? orig_CBManager_instanceAuthorization(self, _cmd) : CBManagerAuthorizationAllowedAlways;
+    if (PianoManager.shared.isBluetoothSpoofEnabled && PianoManager.shared.activeBleProfile != nil) {
+        return CBManagerAuthorizationAllowedAlways;
+    }
+    return realAuth;
+}
+
+static NSArray<CBPeripheral *> * (*orig_CBCentralManager_retrievePeripherals)(CBCentralManager*, SEL, NSArray<NSUUID *> *);
+static NSArray<CBPeripheral *> * override_CBCentralManager_retrievePeripherals(CBCentralManager *self, SEL _cmd, NSArray<NSUUID *> *identifiers) {
+    NSArray<CBPeripheral *> *realList = orig_CBCentralManager_retrievePeripherals ? orig_CBCentralManager_retrievePeripherals(self, _cmd, identifiers) : @[];
+    NSDictionary *profile = PianoManager.shared.activeBleProfile;
+    if (!profile) return realList;
+    NSString *activeID = profile[@"identifier"] ?: profile[@"id"];
+    if (!activeID.length) return realList;
+    BOOL requested = NO;
+    for (NSUUID *u in identifiers ?: @[]) {
+        if ([u.UUIDString caseInsensitiveCompare:activeID] == NSOrderedSame) { requested = YES; break; }
+    }
+    if (!requested) return realList;
+    for (CBPeripheral *p in realList) {
+        if ([p.identifier.UUIDString caseInsensitiveCompare:activeID] == NSOrderedSame) return realList;
+    }
+    PianoFakePeripheral *fake = PianoFakePeripheralFromProfile(profile, PianoCallbackQueueForCentral(self));
+    NSMutableArray *merged = [NSMutableArray arrayWithArray:realList ?: @[]];
+    [merged insertObject:fake atIndex:0];
+    return [merged copy];
+}
+
+static NSArray<CBPeripheral *> * (*orig_CBCentralManager_retrieveConnected)(CBCentralManager*, SEL, NSArray<CBUUID *> *);
+static NSArray<CBPeripheral *> * override_CBCentralManager_retrieveConnected(CBCentralManager *self, SEL _cmd, NSArray<CBUUID *> *serviceUUIDs) {
+    NSArray<CBPeripheral *> *realList = orig_CBCentralManager_retrieveConnected ? orig_CBCentralManager_retrieveConnected(self, _cmd, serviceUUIDs) : @[];
+    NSDictionary *profile = PianoManager.shared.activeBleProfile;
+    if (!profile) return realList;
+    PianoFakePeripheral *fake = PianoFakePeripheralFromProfile(profile, PianoCallbackQueueForCentral(self));
+    fake.fakeState = CBPeripheralStateConnected;
+    if (serviceUUIDs.count > 0) [fake rebuildVirtualServicesWithFilter:serviceUUIDs];
+    NSMutableArray *merged = [NSMutableArray arrayWithArray:realList ?: @[]];
+    [merged insertObject:fake atIndex:0];
+    return [merged copy];
 }
 
 static void (*orig_CBCentralManager_connectPeripheral)(CBCentralManager*, SEL, CBPeripheral*, NSDictionary*);
@@ -1944,12 +2386,18 @@ static void override_CBCentralManager_connectPeripheral(CBCentralManager *self, 
     NSDictionary *profile = PianoManager.shared.activeBleProfile;
     NSString *identifier = profile[@"identifier"] ?: profile[@"id"];
     BOOL isFake = object_getClass((id)peripheral) == PianoFakePeripheral.class;
-    BOOL matchesActive = identifier.length && [peripheral.identifier.UUIDString isEqualToString:identifier];
+    BOOL matchesActive = identifier.length && [peripheral.identifier.UUIDString caseInsensitiveCompare:identifier] == NSOrderedSame;
     if (profile && (isFake || matchesActive)) {
-        if ([peripheral respondsToSelector:@selector(setDelegate:)]) {
-            ((void (*)(id, SEL, id))objc_msgSend)((id)peripheral, @selector(setDelegate:), self.delegate);
+        dispatch_queue_t q = PianoCallbackQueueForCentral(self);
+        if (isFake) {
+            PianoFakePeripheral *fp = (PianoFakePeripheral *)(id)peripheral;
+            fp.fakeState = CBPeripheralStateConnecting;
+            fp.callbackQueue = q;
         }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), q, ^{
+            if (isFake) {
+                ((PianoFakePeripheral *)(id)peripheral).fakeState = CBPeripheralStateConnected;
+            }
             id delegate = self.delegate;
             if ([delegate respondsToSelector:@selector(centralManager:didConnectPeripheral:)]) {
                 [delegate centralManager:self didConnectPeripheral:peripheral];
@@ -1958,6 +2406,196 @@ static void override_CBCentralManager_connectPeripheral(CBCentralManager *self, 
         return;
     }
     orig_CBCentralManager_connectPeripheral(self, _cmd, peripheral, options);
+}
+
+static void (*orig_CBCentralManager_cancelPeripheralConnection)(CBCentralManager*, SEL, CBPeripheral*);
+static void override_CBCentralManager_cancelPeripheralConnection(CBCentralManager *self, SEL _cmd, CBPeripheral *peripheral) {
+    BOOL isFake = object_getClass((id)peripheral) == PianoFakePeripheral.class;
+    if (isFake) {
+        PianoFakePeripheral *fp = (PianoFakePeripheral *)(id)peripheral;
+        fp.fakeState = CBPeripheralStateDisconnected;
+        dispatch_queue_t q = PianoCallbackQueueForCentral(self);
+        dispatch_async(q, ^{
+            id delegate = self.delegate;
+            if ([delegate respondsToSelector:@selector(centralManager:didDisconnectPeripheral:error:)]) {
+                [delegate centralManager:self didDisconnectPeripheral:peripheral error:nil];
+            }
+        });
+        return;
+    }
+    if (orig_CBCentralManager_cancelPeripheralConnection) {
+        orig_CBCentralManager_cancelPeripheralConnection(self, _cmd, peripheral);
+    }
+}
+
+// Active iBeacon Ranging & Region State Engine (fires didRangeBeacons / didDetermineState even with ZERO real beacons nearby!)
+@interface PianoBeaconRangingSession : NSObject
+@property (weak, nonatomic) CLLocationManager *manager;
+@property (strong, nonatomic) NSMutableArray *rangedRegions;
+@property (strong, nonatomic) NSMutableArray *rangedConstraints;
+@property (strong, nonatomic) dispatch_source_t timer;
+@property (strong, nonatomic) dispatch_queue_t queue;
+- (instancetype)initWithManager:(CLLocationManager *)manager;
+- (void)addRegion:(CLBeaconRegion *)region;
+- (void)removeRegion:(CLBeaconRegion *)region;
+- (void)addConstraint:(id)constraint;
+- (void)removeConstraint:(id)constraint;
+- (void)emitRegionInsideForRegion:(CLRegion *)region;
+@end
+
+@implementation PianoBeaconRangingSession
+- (instancetype)initWithManager:(CLLocationManager *)manager {
+    self = [super init];
+    if (self) {
+        _manager = manager;
+        _rangedRegions = [NSMutableArray array];
+        _rangedConstraints = [NSMutableArray array];
+        _queue = dispatch_queue_create("com.piano.ibeacon.ranging", DISPATCH_QUEUE_SERIAL);
+    }
+    return self;
+}
+- (void)ensureTimerRunningLocked {
+    if (self.timer) return;
+    if (self.rangedRegions.count == 0 && self.rangedConstraints.count == 0) return;
+    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.queue);
+    self.timer = t;
+    dispatch_source_set_timer(t,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                              (uint64_t)(1.0 * NSEC_PER_SEC),
+                              (uint64_t)(0.15 * NSEC_PER_SEC));
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(t, ^{
+        [weakSelf tickLocked];
+    });
+    dispatch_resume(t);
+}
+- (void)stopTimerIfEmptyLocked {
+    if (self.rangedRegions.count == 0 && self.rangedConstraints.count == 0 && self.timer) {
+        dispatch_source_cancel(self.timer);
+        self.timer = nil;
+    }
+}
+- (void)tickLocked {
+    CLLocationManager *mgr = self.manager;
+    if (!mgr) {
+        if (self.timer) { dispatch_source_cancel(self.timer); self.timer = nil; }
+        return;
+    }
+    if (!PianoManager.shared.isBluetoothSpoofEnabled) return;
+    NSArray *regionsSnap = [self.rangedRegions copy];
+    NSArray *constraintsSnap = [self.rangedConstraints copy];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        id del = mgr.delegate;
+        if (!del) return;
+        for (CLBeaconRegion *region in regionsSnap) {
+            PianoMockBeacon *mock = PianoBuildMockBeaconForTarget(region);
+            if (mock && [del respondsToSelector:@selector(locationManager:didRangeBeacons:inRegion:)]) {
+                [del locationManager:mgr didRangeBeacons:@[mock] inRegion:region];
+            }
+        }
+        for (id constraint in constraintsSnap) {
+            PianoMockBeacon *mock = PianoBuildMockBeaconForTarget(constraint);
+            if (mock && [del respondsToSelector:@selector(locationManager:didRangeBeacons:satisfyingConstraint:)]) {
+                [del locationManager:mgr didRangeBeacons:@[mock] satisfyingConstraint:constraint];
+            }
+        }
+    });
+}
+- (void)addRegion:(CLBeaconRegion *)region {
+    if (!region) return;
+    dispatch_async(self.queue, ^{
+        if (![self.rangedRegions containsObject:region]) [self.rangedRegions addObject:region];
+        [self ensureTimerRunningLocked];
+    });
+    [self emitRegionInsideForRegion:region];
+}
+- (void)removeRegion:(CLBeaconRegion *)region {
+    if (!region) return;
+    dispatch_async(self.queue, ^{
+        [self.rangedRegions removeObject:region];
+        [self stopTimerIfEmptyLocked];
+    });
+}
+- (void)addConstraint:(id)constraint {
+    if (!constraint) return;
+    dispatch_async(self.queue, ^{
+        if (![self.rangedConstraints containsObject:constraint]) [self.rangedConstraints addObject:constraint];
+        [self ensureTimerRunningLocked];
+    });
+}
+- (void)removeConstraint:(id)constraint {
+    if (!constraint) return;
+    dispatch_async(self.queue, ^{
+        [self.rangedConstraints removeObject:constraint];
+        [self stopTimerIfEmptyLocked];
+    });
+}
+- (void)emitRegionInsideForRegion:(CLRegion *)region {
+    if (!region || !PianoManager.shared.isBluetoothSpoofEnabled) return;
+    if (![region isKindOfClass:[CLBeaconRegion class]]) return;
+    CLLocationManager *mgr = self.manager;
+    if (!mgr) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        id del = mgr.delegate;
+        if (!del || !PianoManager.shared.isBluetoothSpoofEnabled) return;
+        if ([del respondsToSelector:@selector(locationManager:didDetermineState:forRegion:)]) {
+            [del locationManager:mgr didDetermineState:CLRegionStateInside forRegion:region];
+        }
+        if ([del respondsToSelector:@selector(locationManager:didEnterRegion:)]) {
+            [del locationManager:mgr didEnterRegion:region];
+        }
+    });
+}
+- (void)dealloc {
+    if (_timer) dispatch_source_cancel(_timer);
+}
+@end
+
+static char kPianoBeaconRangingAssociationKey;
+static PianoBeaconRangingSession *PianoBeaconSessionForManager(CLLocationManager *manager) {
+    if (!manager) return nil;
+    PianoBeaconRangingSession *session = objc_getAssociatedObject(manager, &kPianoBeaconRangingAssociationKey);
+    if (!session) {
+        session = [[PianoBeaconRangingSession alloc] initWithManager:manager];
+        objc_setAssociatedObject(manager, &kPianoBeaconRangingAssociationKey, session, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return session;
+}
+
+static void (*orig_CL_startRangingBeaconsInRegion)(CLLocationManager*, SEL, CLBeaconRegion*);
+static void override_CL_startRangingBeaconsInRegion(CLLocationManager *self, SEL _cmd, CLBeaconRegion *region) {
+    if (orig_CL_startRangingBeaconsInRegion) orig_CL_startRangingBeaconsInRegion(self, _cmd, region);
+    [PianoBeaconSessionForManager(self) addRegion:region];
+}
+
+static void (*orig_CL_stopRangingBeaconsInRegion)(CLLocationManager*, SEL, CLBeaconRegion*);
+static void override_CL_stopRangingBeaconsInRegion(CLLocationManager *self, SEL _cmd, CLBeaconRegion *region) {
+    [PianoBeaconSessionForManager(self) removeRegion:region];
+    if (orig_CL_stopRangingBeaconsInRegion) orig_CL_stopRangingBeaconsInRegion(self, _cmd, region);
+}
+
+static void (*orig_CL_startRangingSatisfyingConstraint)(CLLocationManager*, SEL, id);
+static void override_CL_startRangingSatisfyingConstraint(CLLocationManager *self, SEL _cmd, id constraint) {
+    if (orig_CL_startRangingSatisfyingConstraint) orig_CL_startRangingSatisfyingConstraint(self, _cmd, constraint);
+    [PianoBeaconSessionForManager(self) addConstraint:constraint];
+}
+
+static void (*orig_CL_stopRangingSatisfyingConstraint)(CLLocationManager*, SEL, id);
+static void override_CL_stopRangingSatisfyingConstraint(CLLocationManager *self, SEL _cmd, id constraint) {
+    [PianoBeaconSessionForManager(self) removeConstraint:constraint];
+    if (orig_CL_stopRangingSatisfyingConstraint) orig_CL_stopRangingSatisfyingConstraint(self, _cmd, constraint);
+}
+
+static void (*orig_CL_startMonitoringForRegion)(CLLocationManager*, SEL, CLRegion*);
+static void override_CL_startMonitoringForRegion(CLLocationManager *self, SEL _cmd, CLRegion *region) {
+    if (orig_CL_startMonitoringForRegion) orig_CL_startMonitoringForRegion(self, _cmd, region);
+    [PianoBeaconSessionForManager(self) emitRegionInsideForRegion:region];
+}
+
+static void (*orig_CL_requestStateForRegion)(CLLocationManager*, SEL, CLRegion*);
+static void override_CL_requestStateForRegion(CLLocationManager *self, SEL _cmd, CLRegion *region) {
+    if (orig_CL_requestStateForRegion) orig_CL_requestStateForRegion(self, _cmd, region);
+    [PianoBeaconSessionForManager(self) emitRegionInsideForRegion:region];
 }
 
 static IMP orig_CLLocationManager_setDelegate_imp;
@@ -2091,6 +2729,7 @@ static void override_UIImagePickerController_setDelegate(UIImagePickerController
     [self.view addGestureRecognizer:tapBg];
     
     [self setupUI];
+    [[PianoBluetoothInjector shared] startReceiving];
     [self startScanning];
 }
 - (void)setupUI {
@@ -2351,7 +2990,6 @@ static void override_UIImagePickerController_setDelegate(UIImagePickerController
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
-    [[PianoBluetoothInjector shared] startReceiving];
     [self setupUI];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(overrideMap) name:@"PIANOOverrideDidChange" object:nil];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refreshMapLive) name:@"PIANOMapShouldRefresh" object:nil];
@@ -3417,26 +4055,47 @@ static void override_UIImagePickerController_setDelegate(UIImagePickerController
 
 - (void)openManualBluetoothSetup {
     NSString *currentUUID = PianoManager.shared.spoofBeaconUUID;
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:PianoLoc(@"معرف بلوتوث", @"Bluetooth ID") message:nil preferredStyle:UIAlertControllerStyleAlert];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:PianoLoc(@"معرف بلوتوث / iBeacon", @"Bluetooth / iBeacon ID") message:PianoLoc(@"أدخل UUID (واختيارياً Major / Minor للـ iBeacon)", @"Enter UUID (and optional Major / Minor for iBeacon)") preferredStyle:UIAlertControllerStyleAlert];
     
     [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
         textField.placeholder = @"UUID";
         textField.text = currentUUID;
     }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.placeholder = @"Major (optional)";
+        textField.keyboardType = UIKeyboardTypeNumberPad;
+        if (PianoManager.shared.spoofBeaconMajor > 0) {
+            textField.text = [NSString stringWithFormat:@"%ld", (long)PianoManager.shared.spoofBeaconMajor];
+        }
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.placeholder = @"Minor (optional)";
+        textField.keyboardType = UIKeyboardTypeNumberPad;
+        if (PianoManager.shared.spoofBeaconMinor > 0) {
+            textField.text = [NSString stringWithFormat:@"%ld", (long)PianoManager.shared.spoofBeaconMinor];
+        }
+    }];
     
     [alert addAction:[UIAlertAction actionWithTitle:PianoLoc(@"حقن", @"Inject") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        NSString *uuid = alert.textFields[0].text ?: @"";
+        NSString *uuid = [alert.textFields[0].text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+        NSInteger majorVal = alert.textFields.count > 1 ? [alert.textFields[1].text integerValue] : 0;
+        NSInteger minorVal = alert.textFields.count > 2 ? [alert.textFields[2].text integerValue] : 0;
         NSDictionary *profile = @{
             @"id": uuid,
             @"identifier": uuid,
+            @"beaconUUID": uuid,
+            @"major": @(majorVal),
+            @"minor": @(minorVal),
             @"name": PianoLoc(@"جهاز يدوي", @"Manual Device"),
-            @"rssi": @(-45),
+            @"rssi": @(-48),
+            @"txPowerLevel": @(-59),
+            @"isConnectable": @YES,
             @"connected": @YES,
             @"injected": @YES,
             @"source": @"manual",
             @"lastSeen": @([NSDate.date timeIntervalSince1970]),
             @"advertisementData": @{},
-            @"serviceUUIDs": @[],
+            @"serviceUUIDs": uuid.length ? @[uuid] : @[],
             @"manufacturerData": @"",
             @"serviceData": @{}
         };
@@ -4093,24 +4752,50 @@ static void init_tool() {
     };
     rebind_symbols(r, 4);
     
-    if (PianoIsBluetoothSupported() && NSClassFromString(@"CBCentralManager")) {
-        PianoSafeHookMethod([CBCentralManager class], @selector(initWithDelegate:queue:), (IMP)override_CBCentralManager_initWithDelegate_queue, (IMP*)&orig_CBCentralManager_initWithDelegate_queue);
-        PianoSafeHookMethod([CBCentralManager class], @selector(initWithDelegate:queue:options:), (IMP)override_CBCentralManager_initWithDelegate_queue_options, (IMP*)&orig_CBCentralManager_initWithDelegate_queue_options);
-        PianoSafeHookMethod([CBCentralManager class], @selector(setDelegate:), (IMP)override_CBCentralManager_setDelegate, (IMP*)&orig_CBCentralManager_setDelegate);
-        PianoSafeHookMethod([CBCentralManager class], @selector(scanForPeripheralsWithServices:options:), (IMP)override_CBCentralManager_scanForPeripherals, (IMP*)&orig_CBCentralManager_scanForPeripherals);
-        PianoSafeHookMethod([CBCentralManager class], @selector(stopScan), (IMP)override_CBCentralManager_stopScan, (IMP*)&orig_CBCentralManager_stopScan);
-        PianoSafeHookMethod([CBCentralManager class], @selector(connectPeripheral:options:), (IMP)override_CBCentralManager_connectPeripheral, (IMP*)&orig_CBCentralManager_connectPeripheral);
-        
-        if (NSClassFromString(@"CBPeripheral")) {
-            PianoSafeHookMethod([CBPeripheral class], @selector(identifier), (IMP)override_CBPeripheral_identifier, (IMP*)&orig_CBPeripheral_identifier);
-            PianoSafeHookMethod([CBPeripheral class], @selector(name), (IMP)override_CBPeripheral_name, (IMP*)&orig_CBPeripheral_name);
-            PianoSafeHookMethod([CBPeripheral class], @selector(state), (IMP)override_CBPeripheral_state, (IMP*)&orig_CBPeripheral_state);
+    // Load CoreBluetooth proactively if Info.plist declares Bluetooth usage (handles Flutter/RN lazy loading)
+    if (PianoLoadBluetoothIfNeeded() || NSClassFromString(@"CBCentralManager") != nil) {
+        Class centralCls = NSClassFromString(@"CBCentralManager");
+        if (centralCls) {
+            PianoSafeHookMethod(centralCls, @selector(initWithDelegate:queue:), (IMP)override_CBCentralManager_initWithDelegate_queue, (IMP*)&orig_CBCentralManager_initWithDelegate_queue);
+            PianoSafeHookMethod(centralCls, @selector(initWithDelegate:queue:options:), (IMP)override_CBCentralManager_initWithDelegate_queue_options, (IMP*)&orig_CBCentralManager_initWithDelegate_queue_options);
+            PianoSafeHookMethod(centralCls, @selector(setDelegate:), (IMP)override_CBCentralManager_setDelegate, (IMP*)&orig_CBCentralManager_setDelegate);
+            PianoSafeHookMethod(centralCls, @selector(scanForPeripheralsWithServices:options:), (IMP)override_CBCentralManager_scanForPeripherals, (IMP*)&orig_CBCentralManager_scanForPeripherals);
+            PianoSafeHookMethod(centralCls, @selector(stopScan), (IMP)override_CBCentralManager_stopScan, (IMP*)&orig_CBCentralManager_stopScan);
+            PianoSafeHookMethod(centralCls, @selector(isScanning), (IMP)override_CBCentralManager_isScanning, (IMP*)&orig_CBCentralManager_isScanning);
+            PianoSafeHookMethod(centralCls, @selector(connectPeripheral:options:), (IMP)override_CBCentralManager_connectPeripheral, (IMP*)&orig_CBCentralManager_connectPeripheral);
+            PianoSafeHookMethod(centralCls, @selector(cancelPeripheralConnection:), (IMP)override_CBCentralManager_cancelPeripheralConnection, (IMP*)&orig_CBCentralManager_cancelPeripheralConnection);
+            PianoSafeHookMethod(centralCls, @selector(retrievePeripheralsWithIdentifiers:), (IMP)override_CBCentralManager_retrievePeripherals, (IMP*)&orig_CBCentralManager_retrievePeripherals);
+            PianoSafeHookMethod(centralCls, @selector(retrieveConnectedPeripheralsWithServices:), (IMP)override_CBCentralManager_retrieveConnected, (IMP*)&orig_CBCentralManager_retrieveConnected);
+        }
+
+        Class managerCls = NSClassFromString(@"CBManager");
+        if (managerCls) {
+            PianoSafeHookMethod(managerCls, @selector(state), (IMP)override_CBManager_state, (IMP*)&orig_CBManager_state);
+            PianoSafeHookMethod(managerCls, @selector(authorization), (IMP)override_CBManager_instanceAuthorization, (IMP*)&orig_CBManager_instanceAuthorization);
+            Method clsAuth = class_getClassMethod(managerCls, @selector(authorization));
+            if (clsAuth) {
+                orig_CBManager_classAuthorization = (CBManagerAuthorization (*)(Class, SEL))method_getImplementation(clsAuth);
+                method_setImplementation(clsAuth, (IMP)override_CBManager_classAuthorization);
+            }
+        }
+
+        Class peripheralCls = NSClassFromString(@"CBPeripheral");
+        if (peripheralCls) {
+            PianoSafeHookMethod(peripheralCls, @selector(identifier), (IMP)override_CBPeripheral_identifier, (IMP*)&orig_CBPeripheral_identifier);
+            PianoSafeHookMethod(peripheralCls, @selector(name), (IMP)override_CBPeripheral_name, (IMP*)&orig_CBPeripheral_name);
+            PianoSafeHookMethod(peripheralCls, @selector(state), (IMP)override_CBPeripheral_state, (IMP*)&orig_CBPeripheral_state);
         }
     }
     
     kPianoLocationSpoofSupported = PianoSafeHookMethod([CLLocation class], @selector(coordinate), (IMP)piano_coordinate, (IMP*)&orig_coordinate);
     kPianoLocationSpoofSupported = PianoSafeHookMethod([CLLocationManager class], @selector(setDelegate:), (IMP)override_CLLocationManager_setDelegate, &orig_CLLocationManager_setDelegate_imp) || kPianoLocationSpoofSupported;
     kPianoLocationSpoofSupported = PianoSafeHookMethod([CLLocationManager class], @selector(location), (IMP)override_CLLocationManager_location, &orig_CLLocationManager_location_imp) || kPianoLocationSpoofSupported;
+    PianoSafeHookMethod([CLLocationManager class], @selector(startRangingBeaconsInRegion:), (IMP)override_CL_startRangingBeaconsInRegion, (IMP*)&orig_CL_startRangingBeaconsInRegion);
+    PianoSafeHookMethod([CLLocationManager class], @selector(stopRangingBeaconsInRegion:), (IMP)override_CL_stopRangingBeaconsInRegion, (IMP*)&orig_CL_stopRangingBeaconsInRegion);
+    PianoSafeHookMethod([CLLocationManager class], @selector(startRangingBeaconsSatisfyingConstraint:), (IMP)override_CL_startRangingSatisfyingConstraint, (IMP*)&orig_CL_startRangingSatisfyingConstraint);
+    PianoSafeHookMethod([CLLocationManager class], @selector(stopRangingBeaconsSatisfyingConstraint:), (IMP)override_CL_stopRangingSatisfyingConstraint, (IMP*)&orig_CL_stopRangingSatisfyingConstraint);
+    PianoSafeHookMethod([CLLocationManager class], @selector(startMonitoringForRegion:), (IMP)override_CL_startMonitoringForRegion, (IMP*)&orig_CL_startMonitoringForRegion);
+    PianoSafeHookMethod([CLLocationManager class], @selector(requestStateForRegion:), (IMP)override_CL_requestStateForRegion, (IMP*)&orig_CL_requestStateForRegion);
     
     Class MKCLProvider = NSClassFromString(@"MKCoreLocationProvider");
     if (MKCLProvider) {

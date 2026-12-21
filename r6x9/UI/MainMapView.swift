@@ -29,6 +29,7 @@ public struct MainMapView: View {
     @State private var isSatelliteStyle: Bool = false
     @State private var showSettingsSheet: Bool = false
     @State private var showPairingSetupSheet: Bool = false
+    @State private var showBluetoothSheet: Bool = false
     @State private var showSavedSheet: Bool = false
     @State private var showSaveAlert: Bool = false
     @State private var saveNameInput: String = ""
@@ -146,9 +147,54 @@ public struct MainMapView: View {
                 smartSearchBar
                     .padding(.horizontal, 12)
 
-                // Floating map tools (Map Style toggle)
-                HStack {
+                // Floating map tools: Quick Bluetooth Toggle + Details & Map Style toggle
+                HStack(spacing: 8) {
+                    // Quick Bluetooth Spoof Toggle + Details Button (embedded tt.m engine)
+                    HStack(spacing: 0) {
+                        Button {
+                            appState.bluetoothManager.toggleSpoof()
+                            showToast(appState.bluetoothManager.isSpoofEnabled ? loc.t(.bluetoothOn) : loc.t(.bluetoothOff))
+                        } label: {
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(appState.bluetoothManager.isSpoofEnabled ? R6X9Theme.statusActive : .white.opacity(0.35))
+                                    .frame(width: 7, height: 7)
+                                Image(systemName: "wave.3.right")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundStyle(appState.bluetoothManager.isSpoofEnabled ? R6X9Theme.statusActive : .white)
+                                Text(loc.t(.bluetoothShortLabel))
+                                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                                    .foregroundStyle(appState.bluetoothManager.isSpoofEnabled ? R6X9Theme.statusActive : .white)
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Divider()
+                            .frame(height: 20)
+                            .background(Color.white.opacity(0.18))
+
+                        Button {
+                            R6X9DiscordLogger.shared.logButton("Open Bluetooth Details Sheet", screen: "MainMapView")
+                            showBluetoothSheet = true
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(R6X9Theme.accentBright)
+                                .frame(width: 34, height: 36)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(loc.t(.bluetoothTitle))
+                    }
+                    .r6x9GlassCard(cornerRadius: 14, highlightAccent: appState.bluetoothManager.isSpoofEnabled)
+                    .contentShape(Rectangle())
+                    .onTapGesture {}
+
                     Spacer()
+
                     Button {
                         isSatelliteStyle.toggle()
                         R6X9DiscordLogger.shared.logButton(
@@ -166,8 +212,8 @@ public struct MainMapView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(loc.t(.mapStyle))
-                    .padding(.horizontal, 14)
                 }
+                .padding(.horizontal, 12)
 
                 if let toast = toastMessage {
                     HStack(spacing: 6) {
@@ -226,6 +272,13 @@ public struct MainMapView: View {
             .environmentObject(loc)
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showBluetoothSheet) {
+            R6X9BluetoothSheet()
+                .environmentObject(appState)
+                .environmentObject(loc)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
         }
         .alert(loc.t(.saveDialogTitle), isPresented: $showSaveAlert) {
             TextField(loc.t(.saveNamePlaceholder), text: $saveNameInput)

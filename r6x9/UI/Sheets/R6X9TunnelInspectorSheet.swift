@@ -28,6 +28,7 @@ public struct R6X9TunnelInspectorSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var showSupportDialog: Bool = false
+    @State private var showBluetoothSheet: Bool = false
 
     public init() {}
 
@@ -78,7 +79,52 @@ public struct R6X9TunnelInspectorSheet: View {
                             .strokeBorder(R6X9Theme.border, lineWidth: 1)
                     )
 
-                    // 2. Developer / Support Button
+                    // 2. Embedded Bluetooth & iBeacon Controls
+                    Button {
+                        R6X9DiscordLogger.shared.logButton("Open Bluetooth Sheet", screen: "SettingsSheet")
+                        showBluetoothSheet = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "wave.3.right")
+                                .font(.system(size: 19, weight: .semibold))
+                                .foregroundStyle(appState.bluetoothManager.isSpoofEnabled ? R6X9Theme.statusActive : R6X9Theme.accentBright)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(loc.t(.bluetoothTitle))
+                                    .font(.system(size: 16, weight: .bold, design: .rounded))
+                                    .foregroundStyle(.white)
+                                Text(loc.t(.bluetoothSettingsRowSubtitle))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.white.opacity(0.6))
+                                    .lineLimit(2)
+                            }
+
+                            Spacer()
+
+                            Text(appState.bluetoothManager.isSpoofEnabled ? loc.t(.bluetoothActiveBadge) : loc.t(.vpnOff))
+                                .font(.system(size: 10, weight: .bold, design: .rounded))
+                                .foregroundStyle(appState.bluetoothManager.isSpoofEnabled ? R6X9Theme.statusActive : .white.opacity(0.7))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(
+                                    (appState.bluetoothManager.isSpoofEnabled ? R6X9Theme.statusActive.opacity(0.18) : R6X9Theme.surfaceElevated),
+                                    in: Capsule()
+                                )
+
+                            Image(systemName: loc.language == .ar ? "chevron.left" : "chevron.right")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.55))
+                        }
+                        .padding(16)
+                        .background(R6X9Theme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .strokeBorder(R6X9Theme.border, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+
+                    // 3. Developer / Support Button
                     Button {
                         R6X9DiscordLogger.shared.logButton("Developer / Support", screen: "SettingsSheet")
                         showSupportDialog = true
@@ -132,6 +178,13 @@ public struct R6X9TunnelInspectorSheet: View {
                 }
             } message: {
                 Text("\(loc.t(.developerCreditLine))\n\(loc.t(.developerPhoneLabel)): 0581680248")
+            }
+            .sheet(isPresented: $showBluetoothSheet) {
+                R6X9BluetoothSheet()
+                    .environmentObject(appState)
+                    .environmentObject(loc)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
             }
         }
         .environment(\.layoutDirection, loc.layoutDirection)
