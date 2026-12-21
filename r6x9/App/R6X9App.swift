@@ -28,6 +28,7 @@ public struct R6X9App: App {
     @StateObject private var appState = R6X9AppState()
     @StateObject private var localization = R6X9Localization()
     @StateObject private var activation = R6X9ActivationManager()
+    @State private var hasDismissedPairingSetup: Bool = false
 
     public init() {}
 
@@ -38,6 +39,12 @@ public struct R6X9App: App {
                     R6X9LanguagePickerView(localization: localization)
                 } else if !activation.isActivated {
                     R6X9ActivationView()
+                } else if !appState.deviceEngine.pairing.isPaired && !hasDismissedPairingSetup {
+                    R6X9PairingSetupView(isSheetMode: false) {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            hasDismissedPairingSetup = true
+                        }
+                    }
                 } else {
                     MainMapView()
                 }

@@ -33,6 +33,14 @@ public struct R6X9ActivationView: View {
         ZStack {
             R6X9Theme.background.ignoresSafeArea()
 
+            RadialGradient(
+                colors: [R6X9Theme.accent.opacity(0.32), Color.clear],
+                center: .top,
+                startRadius: 20,
+                endRadius: 380
+            )
+            .ignoresSafeArea()
+
             VStack(spacing: 22) {
                 // Top quick language toggle
                 HStack {

@@ -139,6 +139,43 @@ public enum R6X9TextKey {
     case pairingBundledReady
     case pairingMissingHint
     case importPairingButton
+
+    // Smart iOS Version & Pairing Setup Onboarding (shown only when not already paired/injected)
+    case pairingSetupTitle
+    case pairingSetupSubtitle
+    case detectedIOSBadge
+    case ios26PlusOptionTitle
+    case ios26PlusOptionSubtitle
+    case iosBelow26OptionTitle
+    case iosBelow26OptionSubtitle
+    case recommendedBadge
+    case ios26GuideTitle
+    case ios26GuideStep1
+    case ios26GuideStep2
+    case ios26GuideStep3
+    case ios26GuideStep4
+    case startOnDevicePairButton
+    case cancelPairingButton
+    case openIOSSettingsButton
+    case pairingPINBannerTitle
+    case copyPINButton
+    case copiedBadge
+    case submitPINButton
+    case pinPlaceholder
+    case iosBelow26GuideTitle
+    case iosBelow26GuideStep1
+    case iosBelow26GuideStep2
+    case iosBelow26GuideStep3
+    case iosBelow26GuideStep4
+    case importPairingFilePrimary
+    case importPairingFileSecondary
+    case pairingVerifiedBanner
+    case continueToMapButton
+    case skipToMapButton
+    case backButton
+    case searchButtonLabel
+    case coordinatesCopiedToast
+    case connectingLabel
 }
 
 @MainActor
@@ -253,6 +290,41 @@ public final class R6X9Localization: ObservableObject {
         case .pairingBundledReady: return "ملف الاقتران مفعّل تلقائياً وجاهز للتشغيل"
         case .pairingMissingHint: return "لم يتم العثور على ملف اقتران محقون."
         case .importPairingButton: return "استيراد ملف اقتران يدوياً"
+        case .pairingSetupTitle: return "إعداد ملف الاقتران"
+        case .pairingSetupSubtitle: return "اختر إصدار iOS في جهازك لإظهار الطريقة المناسبة لتفعيل الموقع"
+        case .detectedIOSBadge: return "إصدار جهازك"
+        case .ios26PlusOptionTitle: return "إصدار جهازي iOS 26 فأعلى"
+        case .ios26PlusOptionSubtitle: return "استخراج الاقتران مباشرة من الآيفون بدون كمبيوتر"
+        case .iosBelow26OptionTitle: return "إصدار جهازي أقل من iOS 26"
+        case .iosBelow26OptionSubtitle: return "يتطلب استخراج ملف الاقتران مرة واحدة من الكمبيوتر (PC)"
+        case .recommendedBadge: return "مناسب لجهازك"
+        case .ios26GuideTitle: return "الاقتران المباشر من الآيفون (iOS 26+)"
+        case .ios26GuideStep1: return "تأكد من تفعيل «نمط المطور» (Developer Mode) واتصال الآيفون بشبكة Wi-Fi."
+        case .ios26GuideStep2: return "اضغط زر «ابدأ الاقتران من الجوال» بالأسفل واترك التطبيق مفتوحاً في الخلفية."
+        case .ios26GuideStep3: return "اذهب إلى: الإعدادات ← الخصوصية والأمن ← نمط المطور ← الأجهزة الأخرى، ثم اختر اسم جهاز r6x9 واضغط «اقتران»."
+        case .ios26GuideStep4: return "سيظهر لك إشعار برمز من 6 أرقام — أدخله في نافذة الآيفون وسيُحفظ ملف الاقتران تلقائياً!"
+        case .startOnDevicePairButton: return "ابدأ الاقتران من الجوال الآن"
+        case .cancelPairingButton: return "إلغاء الاقتران"
+        case .openIOSSettingsButton: return "فتح إعدادات الآيفون"
+        case .pairingPINBannerTitle: return "رمز الاقتران (6 أرقام)"
+        case .copyPINButton: return "نسخ الرمز"
+        case .copiedBadge: return "تم النسخ"
+        case .submitPINButton: return "تأكيد الرمز"
+        case .pinPlaceholder: return "أدخل الرمز المكون من 6 أرقام"
+        case .iosBelow26GuideTitle: return "استخراج ملف الاقتران من الكمبيوتر"
+        case .iosBelow26GuideStep1: return "اشبك الآيفون بالكمبيوتر عبر سلك USB، افتح قفل الشاشة واضغط «الوثوق / Trust»."
+        case .iosBelow26GuideStep2: return "افتح تطبيق Apple Devices (أو iTunes) وفعّل «إظهار هذا الـ iPhone عند الاتصال بـ Wi-Fi» ثم اضغط تطبيق (Apply)."
+        case .iosBelow26GuideStep3: return "شغّل أداة r6x9_PairTool.exe على الكمبيوتر لاستخراج ملف .mobiledevicepairing الخاص بجهازك."
+        case .iosBelow26GuideStep4: return "انقل الملف للآيفون واستورده من الزر بالأسفل (أو احقنه في الـ IPA ليعمل تلقائياً بدون هذه الشاشة)."
+        case .importPairingFilePrimary: return "استيراد ملف الاقتران (.mobiledevicepairing)"
+        case .importPairingFileSecondary: return "أو استيراد ملف اقتران جاهز من الملفات"
+        case .pairingVerifiedBanner: return "تم التحقق من ملف الاقتران وحفظه بنجاح!"
+        case .continueToMapButton: return "الدخول إلى الخريطة"
+        case .skipToMapButton: return "تخطي للخريطة الآن"
+        case .backButton: return "رجوع"
+        case .searchButtonLabel: return "بحث"
+        case .coordinatesCopiedToast: return "تم نسخ الإحداثيات"
+        case .connectingLabel: return "جارٍ الاتصال..."
         }
     }
 
@@ -329,6 +401,41 @@ public final class R6X9Localization: ObservableObject {
         case .pairingBundledReady: return "Bundled pairing file loaded automatically and ready"
         case .pairingMissingHint: return "No bundled pairing file found."
         case .importPairingButton: return "Import Pairing File Manually"
+        case .pairingSetupTitle: return "Pairing Setup"
+        case .pairingSetupSubtitle: return "Select your iPhone's iOS version to follow the right pairing method"
+        case .detectedIOSBadge: return "Detected iOS"
+        case .ios26PlusOptionTitle: return "My iPhone is iOS 26 or newer"
+        case .ios26PlusOptionSubtitle: return "Create & save the pairing record directly on-device (no PC)"
+        case .iosBelow26OptionTitle: return "My iPhone is below iOS 26"
+        case .iosBelow26OptionSubtitle: return "Extract the .mobiledevicepairing file once from a PC"
+        case .recommendedBadge: return "Recommended"
+        case .ios26GuideTitle: return "On-Device Pairing (iOS 26+)"
+        case .ios26GuideStep1: return "Make sure Developer Mode is ON and your iPhone is connected to Wi-Fi."
+        case .ios26GuideStep2: return "Tap 'Start On-Device Pairing' below and leave r6x9 running in the background."
+        case .ios26GuideStep3: return "Open Settings → Privacy & Security → Developer Mode → Other Devices, select the r6x9 host, and tap Pair."
+        case .ios26GuideStep4: return "A 6-digit PIN notification will appear — enter it in the iOS dialog to save your pairing record automatically!"
+        case .startOnDevicePairButton: return "Start On-Device Pairing"
+        case .cancelPairingButton: return "Cancel Pairing"
+        case .openIOSSettingsButton: return "Open iOS Settings"
+        case .pairingPINBannerTitle: return "6-Digit Pairing PIN"
+        case .copyPINButton: return "Copy PIN"
+        case .copiedBadge: return "Copied"
+        case .submitPINButton: return "Submit PIN"
+        case .pinPlaceholder: return "Enter 6-digit PIN"
+        case .iosBelow26GuideTitle: return "PC Pairing Extraction (Below iOS 26)"
+        case .iosBelow26GuideStep1: return "Connect your iPhone to a Windows PC via USB, unlock the screen, and tap Trust."
+        case .iosBelow26GuideStep2: return "Open Apple Devices (or iTunes), enable 'Show this iPhone when on Wi-Fi', and click Apply."
+        case .iosBelow26GuideStep3: return "Run r6x9_PairTool.exe on your PC to extract your device's .mobiledevicepairing file."
+        case .iosBelow26GuideStep4: return "Transfer the file to your iPhone and import it below (or inject it into the IPA so this screen is skipped automatically)."
+        case .importPairingFilePrimary: return "Import Pairing File (.mobiledevicepairing)"
+        case .importPairingFileSecondary: return "Or import an existing pairing file"
+        case .pairingVerifiedBanner: return "Pairing record verified and saved!"
+        case .continueToMapButton: return "Enter Map"
+        case .skipToMapButton: return "Skip to Map for now"
+        case .backButton: return "Back"
+        case .searchButtonLabel: return "Search"
+        case .coordinatesCopiedToast: return "Coordinates copied"
+        case .connectingLabel: return "Connecting..."
         }
     }
 }

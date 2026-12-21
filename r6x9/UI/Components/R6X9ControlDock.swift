@@ -15,13 +15,13 @@
 //
 
 import SwiftUI
+import UIKit
 
-/// Clean dark-mode control dock with:
-/// - Coordinate readout & Center button
+/// Polished dark-mode control dock with:
+/// - Tap-to-copy coordinate readout & Center pin action
 /// - Save, Saved, and Set 2nd Point (A -> B) actions
 /// - Sleek Realistic Travel panel (Bicycle / Motorcycle / Car, Roads / Direct, 10–220 km/h)
-///   automatically revealed when Point B is set
-/// - Primary Start / Stop Location CTA
+/// - Debounced Primary Start / Stop Location CTA with live connecting state
 public struct R6X9ControlDock: View {
     @EnvironmentObject private var appState: R6X9AppState
     @EnvironmentObject private var loc: R6X9Localization
@@ -29,93 +29,134 @@ public struct R6X9ControlDock: View {
     public let onTapSave: () -> Void
     public let onTapSaved: () -> Void
     public let onCenterTarget: () -> Void
+    public let onCopyCoordinate: (() -> Void)?
 
     public init(
         onTapSave: @escaping () -> Void,
         onTapSaved: @escaping () -> Void,
-        onCenterTarget: @escaping () -> Void
+        onCenterTarget: @escaping () -> Void,
+        onCopyCoordinate: (() -> Void)? = nil
     ) {
         self.onTapSave = onTapSave
         self.onTapSaved = onTapSaved
         self.onCenterTarget = onCenterTarget
+        self.onCopyCoordinate = onCopyCoordinate
+    }
+
+    private var isConnecting: Bool {
+        appState.deviceEngine.status == .connecting || appState.accessoryManager.status == .connecting
     }
 
     public var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 11) {
+            // Contextual status / guidance banner
             if let message = appState.statusBannerMessage {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 13))
                         .foregroundStyle(R6X9Theme.statusWarning)
                     Text(message)
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.92))
+                        .foregroundStyle(.white.opacity(0.94))
                         .lineLimit(3)
-                    Spacer()
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 4)
                     Button {
                         appState.statusBannerMessage = nil
                     } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.7))
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 14))
+                            .foregroundStyle(.white.opacity(0.55))
                     }
+                    .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(R6X9Theme.surfaceElevated.opacity(0.92), in: RoundedRectangle(cornerRadius: 10))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(R6X9Theme.surfaceElevated.opacity(0.95), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(R6X9Theme.statusWarning.opacity(0.4), lineWidth: 1)
+                )
             } else if appState.isPickingDestination {
                 HStack(spacing: 8) {
                     Image(systemName: "flag.checkered.circle.fill")
+                        .font(.system(size: 15))
                         .foregroundStyle(R6X9Theme.accentBright)
                     Text(loc.t(.pickDestinationHint))
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .foregroundStyle(.white)
-                    Spacer()
+                    Spacer(minLength: 4)
                     Button {
                         appState.cancelPickingDestination()
                     } label: {
                         Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 15))
                             .foregroundStyle(.white.opacity(0.75))
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(R6X9Theme.accent.opacity(0.32), in: RoundedRectangle(cornerRadius: 10))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(R6X9Theme.accent.opacity(0.32), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(R6X9Theme.accentBright.opacity(0.7), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(R6X9Theme.accentBright.opacity(0.75), lineWidth: 1)
                 )
             } else if !appState.isSimulating && appState.tunnelManager.connectionState != .connected {
-                HStack(spacing: 6) {
+                HStack(spacing: 7) {
                     Image(systemName: "shield.lefthalf.filled")
-                        .font(.system(size: 11))
+                        .font(.system(size: 12))
                         .foregroundStyle(R6X9Theme.accentBright)
                     Text(loc.t(.vpnRequiredHint))
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.78))
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.8))
                     Spacer()
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(R6X9Theme.surface.opacity(0.75), in: RoundedRectangle(cornerRadius: 10))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7)
+                .background(R6X9Theme.surfaceElevated.opacity(0.65), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
             }
 
-            // Realistic Two-Point Travel Panel (shown automatically when Point B is set)
+            // Realistic Two-Point Travel Panel (auto-revealed when Point B is set)
             if appState.destinationCoordinate != nil {
                 twoPointTripPanel
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
-            // Coordinate readout + Center pin button
+            // Coordinate readout (tap to copy) + Center pin button
             HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(appState.isSimulating ? loc.t(.activeLocation) : loc.t(.targetPin))
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
-                        .foregroundStyle(appState.isSimulating ? R6X9Theme.statusActive : R6X9Theme.accentBright)
-                    Text(appState.activeCoordinate.formattedString)
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.white)
-                        .environment(\.layoutDirection, .leftToRight)
+                Button {
+                    UIPasteboard.general.string = appState.activeCoordinate.formattedString
+                    onCopyCoordinate?()
+                } label: {
+                    HStack(spacing: 9) {
+                        ZStack {
+                            Circle()
+                                .fill((appState.isSimulating ? R6X9Theme.statusActive : R6X9Theme.accentBright).opacity(0.18))
+                                .frame(width: 32, height: 32)
+                            Image(systemName: appState.isSimulating ? "dot.radiowaves.left.and.right" : "mappin.circle.fill")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(appState.isSimulating ? R6X9Theme.statusActive : R6X9Theme.accentBright)
+                        }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(appState.isSimulating ? loc.t(.activeLocation) : loc.t(.targetPin))
+                                .font(.system(size: 10, weight: .bold, design: .rounded))
+                                .foregroundStyle(appState.isSimulating ? R6X9Theme.statusActive : R6X9Theme.accentBright)
+                            HStack(spacing: 5) {
+                                Text(appState.activeCoordinate.formattedString)
+                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.white)
+                                    .environment(\.layoutDirection, .leftToRight)
+                                Image(systemName: "doc.on.doc")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.white.opacity(0.45))
+                            }
+                        }
+                    }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
 
                 Spacer()
 
@@ -126,107 +167,57 @@ public struct R6X9ControlDock: View {
                     Image(systemName: "location.viewfinder")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.white)
-                        .frame(width: 34, height: 34)
+                        .frame(width: 36, height: 36)
                         .background(R6X9Theme.surfaceElevated, in: Circle())
+                        .overlay(Circle().strokeBorder(R6X9Theme.border, lineWidth: 1))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(loc.t(.centerOnPin))
             }
 
             // Action row: Save | Saved | 2nd Point (A -> B)
-            HStack(spacing: 6) {
-                Button {
+            HStack(spacing: 7) {
+                dockPillButton(
+                    icon: "bookmark.fill",
+                    iconColor: .white.opacity(0.9),
+                    title: loc.t(.saveLocation),
+                    badge: nil,
+                    highlighted: false
+                ) {
                     R6X9DiscordLogger.shared.logButton("Save Location", screen: "ControlDock")
                     onTapSave()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "bookmark.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(loc.t(.saveLocation))
-                            .font(.system(size: 12, weight: .semibold, design: .rounded))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9)
-                    .background(R6X9Theme.surfaceElevated, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .strokeBorder(R6X9Theme.border, lineWidth: 1)
-                    )
                 }
-                .buttonStyle(.plain)
 
-                Button {
+                dockPillButton(
+                    icon: "star.fill",
+                    iconColor: R6X9Theme.accentBright,
+                    title: loc.t(.savedLocations),
+                    badge: appState.savedLocations.items.isEmpty ? nil : "\(appState.savedLocations.items.count)",
+                    highlighted: false
+                ) {
                     R6X9DiscordLogger.shared.logButton("Saved Locations", screen: "ControlDock")
                     onTapSaved()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "star.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(R6X9Theme.accentBright)
-                        Text(loc.t(.savedLocations))
-                            .font(.system(size: 12, weight: .semibold, design: .rounded))
-                            .lineLimit(1)
-                        if !appState.savedLocations.items.isEmpty {
-                            Text("\(appState.savedLocations.items.count)")
-                                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(R6X9Theme.accent.opacity(0.65), in: Capsule())
-                        }
-                    }
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9)
-                    .background(R6X9Theme.surfaceElevated, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .strokeBorder(R6X9Theme.border, lineWidth: 1)
-                    )
                 }
-                .buttonStyle(.plain)
 
-                Button {
+                dockPillButton(
+                    icon: "point.topleft.down.curvedto.point.bottomright.up",
+                    iconColor: (appState.destinationCoordinate != nil || appState.isPickingDestination) ? .white : R6X9Theme.accentBright,
+                    title: loc.t(.setSecondPoint),
+                    badge: nil,
+                    highlighted: appState.destinationCoordinate != nil || appState.isPickingDestination
+                ) {
                     R6X9DiscordLogger.shared.logButton("Set Second Point", screen: "ControlDock")
                     if appState.isPickingDestination {
                         appState.cancelPickingDestination()
                     } else {
                         appState.beginPickingDestination()
                     }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "point.topleft.down.curvedto.point.bottomright.up")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(appState.destinationCoordinate != nil || appState.isPickingDestination ? .white : R6X9Theme.accentBright)
-                        Text(loc.t(.setSecondPoint))
-                            .font(.system(size: 12, weight: .semibold, design: .rounded))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9)
-                    .background(
-                        (appState.destinationCoordinate != nil || appState.isPickingDestination)
-                            ? R6X9Theme.accent
-                            : R6X9Theme.surfaceElevated,
-                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .strokeBorder(
-                                (appState.destinationCoordinate != nil || appState.isPickingDestination)
-                                    ? R6X9Theme.accentBright
-                                    : R6X9Theme.border,
-                                lineWidth: 1
-                            )
-                    )
                 }
-                .buttonStyle(.plain)
             }
 
             // Primary Start / Stop Location CTA
             Button {
+                guard !isConnecting else { return }
                 R6X9DiscordLogger.shared.logButton(
                     appState.isSimulating ? "Stop Simulation" : "Start Simulation",
                     screen: "ControlDock",
@@ -235,35 +226,83 @@ public struct R6X9ControlDock: View {
                 Task { await appState.toggleSimulation() }
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: appState.isSimulating ? "stop.fill" : "play.fill")
-                        .font(.system(size: 14, weight: .bold))
-                    Text(appState.isSimulating ? loc.t(.stopSimulation) : loc.t(.startSimulation))
-                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                    if isConnecting {
+                        ProgressView()
+                            .tint(.white)
+                            .scaleEffect(0.85)
+                        Text(loc.t(.connectingLabel))
+                            .font(.system(size: 15, weight: .bold, design: .rounded))
+                    } else {
+                        Image(systemName: appState.isSimulating ? "stop.fill" : "play.fill")
+                            .font(.system(size: 14, weight: .bold))
+                        Text(appState.isSimulating ? loc.t(.stopSimulation) : loc.t(.startSimulation))
+                            .font(.system(size: 15, weight: .bold, design: .rounded))
+                    }
                 }
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 13)
+                .padding(.vertical, 14)
                 .background(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(
-                            appState.isSimulating
-                                ? LinearGradient(
-                                    colors: [R6X9Theme.statusDanger, R6X9Theme.statusDanger.opacity(0.82)],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                )
-                                : LinearGradient(
-                                    colors: [R6X9Theme.accent, R6X9Theme.accentBright],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                )
-                        )
+                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        .fill(appState.isSimulating ? R6X9Theme.dangerGradient : R6X9Theme.primaryGradient)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
+                )
+                .shadow(
+                    color: (appState.isSimulating ? R6X9Theme.statusDanger : R6X9Theme.accent).opacity(0.45),
+                    radius: 12,
+                    y: 4
                 )
             }
             .buttonStyle(.plain)
+            .disabled(isConnecting)
         }
         .padding(14)
-        .r6x9GlassCard(cornerRadius: 22)
+        .r6x9GlassCard(cornerRadius: 24, highlightAccent: appState.isSimulating || appState.isPickingDestination)
+        .contentShape(Rectangle())
+        .onTapGesture {} // Absorb stray taps on dock so they never leak to the Map
+    }
+
+    private func dockPillButton(
+        icon: String,
+        iconColor: Color,
+        title: String,
+        badge: String?,
+        highlighted: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(iconColor)
+                Text(title)
+                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .lineLimit(1)
+                if let badge {
+                    Text(badge)
+                        .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(R6X9Theme.accent.opacity(0.75), in: Capsule())
+                }
+            }
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(highlighted ? R6X9Theme.accent : R6X9Theme.surfaceElevated)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(highlighted ? R6X9Theme.accentBright : R6X9Theme.border, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Two-Point Travel Panel (Bicycle / Motorcycle / Car + Roads / Direct + 10–220 km/h)
@@ -275,8 +314,8 @@ public struct R6X9ControlDock: View {
             set: { appState.updateSpeedKmh($0) }
         )
 
-        return VStack(spacing: 8) {
-            // Trip status header (distance, ETA, live speed / arrived, clear button)
+        return VStack(spacing: 9) {
+            // Trip status header
             HStack(spacing: 8) {
                 if route.isCalculatingRoadRoute {
                     ProgressView()
@@ -284,7 +323,7 @@ public struct R6X9ControlDock: View {
                         .scaleEffect(0.75)
                     Text(loc.t(.calculatingRoute))
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.85))
+                        .foregroundStyle(.white.opacity(0.88))
                 } else if route.hasArrived {
                     Image(systemName: "checkmark.seal.fill")
                         .foregroundStyle(R6X9Theme.statusActive)
@@ -302,8 +341,8 @@ public struct R6X9ControlDock: View {
                                 .foregroundStyle(R6X9Theme.statusActive)
                         }
                     }
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.88))
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.9))
                 }
 
                 Spacer()
@@ -315,17 +354,17 @@ public struct R6X9ControlDock: View {
                         Image(systemName: "xmark")
                             .font(.system(size: 9, weight: .bold))
                         Text(loc.t(.clearTrip))
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: 10, weight: .bold))
                     }
                     .foregroundStyle(R6X9Theme.statusDanger)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(R6X9Theme.statusDanger.opacity(0.14), in: Capsule())
+                    .background(R6X9Theme.statusDanger.opacity(0.16), in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
 
-            // 3 Vehicle selector buttons (Bicycle / Motorcycle / Car)
+            // 3 Vehicle selector buttons
             HStack(spacing: 6) {
                 ForEach(R6X9VehicleType.allCases) { vehicle in
                     let selected = route.vehicleType == vehicle
@@ -340,13 +379,13 @@ public struct R6X9ControlDock: View {
                         }
                         .foregroundStyle(.white)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
+                        .padding(.vertical, 8)
                         .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
                                 .fill(selected ? R6X9Theme.accent : R6X9Theme.surface)
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
                                 .strokeBorder(selected ? R6X9Theme.accentBright : R6X9Theme.border, lineWidth: 1)
                         )
                     }
@@ -369,13 +408,13 @@ public struct R6X9ControlDock: View {
                         }
                         .foregroundStyle(.white)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 7)
                         .background(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                .fill(selected ? R6X9Theme.accent.opacity(0.85) : R6X9Theme.surface)
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(selected ? R6X9Theme.accent.opacity(0.88) : R6X9Theme.surface)
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .strokeBorder(selected ? R6X9Theme.accentBright : R6X9Theme.border, lineWidth: 1)
                         )
                     }
@@ -384,21 +423,24 @@ public struct R6X9ControlDock: View {
             }
 
             // Speed Slider (10 km/h — 220 km/h)
-            VStack(spacing: 2) {
+            VStack(spacing: 3) {
                 HStack {
                     Text(loc.t(.speedLabel))
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.75))
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.78))
                     Spacer()
                     Text("\(Int(route.targetSpeedKmh.rounded())) \(loc.t(.speedUnitKmh))")
-                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .font(.system(size: 12, weight: .heavy, design: .monospaced))
                         .foregroundStyle(R6X9Theme.accentBright)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(R6X9Theme.accent.opacity(0.22), in: Capsule())
                 }
 
                 HStack(spacing: 6) {
                     Text("10")
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.5))
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.55))
                     Slider(
                         value: speedBinding,
                         in: R6X9RouteEngine.minSpeedKmh...R6X9RouteEngine.maxSpeedKmh,
@@ -406,17 +448,17 @@ public struct R6X9ControlDock: View {
                     )
                     .tint(R6X9Theme.accentBright)
                     Text("220")
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.5))
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.55))
                 }
                 .environment(\.layoutDirection, .leftToRight)
             }
         }
-        .padding(10)
-        .background(R6X9Theme.surfaceElevated.opacity(0.88), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(11)
+        .background(R6X9Theme.surfaceElevated.opacity(0.88), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(R6X9Theme.accentBright.opacity(0.45), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(R6X9Theme.accentBright.opacity(0.5), lineWidth: 1)
         )
     }
 

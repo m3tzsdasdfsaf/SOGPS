@@ -28,10 +28,11 @@ public struct MainMapView: View {
     @State private var cameraPosition: MapCameraPosition
     @State private var isSatelliteStyle: Bool = false
     @State private var showSettingsSheet: Bool = false
+    @State private var showPairingSetupSheet: Bool = false
     @State private var showSavedSheet: Bool = false
     @State private var showSaveAlert: Bool = false
     @State private var saveNameInput: String = ""
-    @State private var savedToastVisible: Bool = false
+    @State private var toastMessage: String?
 
     public init() {
         let initial = R6X9SharedDefaults.shared.lastCoordinate
@@ -43,6 +44,10 @@ public struct MainMapView: View {
                 )
             )
         )
+    }
+
+    private var hasActiveSearchOverlay: Bool {
+        isSearchFocused || !smartSearch.results.isEmpty || smartSearch.errorMessage != nil || smartSearch.noResultsFound
     }
 
     public var body: some View {
@@ -108,8 +113,10 @@ public struct MainMapView: View {
                 }
                 .ignoresSafeArea()
                 .onTapGesture { (screenPoint: CGPoint) in
-                    if isSearchFocused || !smartSearch.results.isEmpty {
+                    // If the user was searching or keyboard is open, ONLY dismiss search — never drop an accidental pin!
+                    if hasActiveSearchOverlay {
                         dismissSearchOverlay()
+                        return
                     }
                     if let coordinate = proxy.convert(screenPoint, from: .local) {
                         appState.selectCoordinate(coordinate, triggerBurst: true)
@@ -119,9 +126,9 @@ public struct MainMapView: View {
                     LongPressGesture(minimumDuration: 0.45)
                         .sequenced(before: DragGesture(minimumDistance: 0))
                         .onChanged { value in
+                            guard !hasActiveSearchOverlay else { return }
                             if case .second(true, let drag?) = value,
                                let coordinate = proxy.convert(drag.startLocation, from: .local) {
-                                dismissSearchOverlay()
                                 appState.selectCoordinate(coordinate, triggerBurst: true)
                             }
                         }
@@ -129,13 +136,17 @@ public struct MainMapView: View {
             }
 
             VStack(spacing: 8) {
-                R6X9TopStatusBar(showSettingsSheet: $showSettingsSheet)
-                    .padding(.horizontal, 12)
-                    .padding(.top, 6)
+                R6X9TopStatusBar(
+                    showSettingsSheet: $showSettingsSheet,
+                    showPairingSetupSheet: $showPairingSetupSheet
+                )
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
 
                 smartSearchBar
                     .padding(.horizontal, 12)
 
+                // Floating map tools (Map Style toggle)
                 HStack {
                     Spacer()
                     Button {
@@ -147,27 +158,28 @@ public struct MainMapView: View {
                         )
                     } label: {
                         Image(systemName: isSatelliteStyle ? "map.fill" : "globe.americas.fill")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(.white)
-                            .frame(width: 38, height: 38)
-                            .r6x9GlassCard(cornerRadius: 12)
+                            .frame(width: 40, height: 40)
+                            .r6x9GlassCard(cornerRadius: 13)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(loc.t(.mapStyle))
                     .padding(.horizontal, 14)
                 }
 
-                if savedToastVisible {
+                if let toast = toastMessage {
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark.circle.fill")
                             .foregroundStyle(R6X9Theme.statusActive)
-                        Text(loc.t(.locationSavedBanner))
-                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        Text(toast)
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
                             .foregroundStyle(.white)
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .r6x9GlassCard(cornerRadius: 14)
+                    .r6x9GlassCard(cornerRadius: 16, highlightAccent: true)
                     .transition(.opacity.combined(with: .scale))
                 }
 
@@ -181,7 +193,10 @@ public struct MainMapView: View {
                     onTapSaved: {
                         showSavedSheet = true
                     },
-                    onCenterTarget: centerOnActiveCoordinate
+                    onCenterTarget: centerOnActiveCoordinate,
+                    onCopyCoordinate: {
+                        showToast(loc.t(.coordinatesCopiedToast))
+                    }
                 )
                 .padding(.horizontal, 12)
                 .padding(.bottom, 8)
@@ -203,12 +218,21 @@ public struct MainMapView: View {
                 .presentationDetents([.medium])
                 .presentationDragIndicator(.visible)
         }
+        .sheet(isPresented: $showPairingSetupSheet) {
+            R6X9PairingSetupView(isSheetMode: true) {
+                showPairingSetupSheet = false
+            }
+            .environmentObject(appState)
+            .environmentObject(loc)
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+        }
         .alert(loc.t(.saveDialogTitle), isPresented: $showSaveAlert) {
             TextField(loc.t(.saveNamePlaceholder), text: $saveNameInput)
             Button(loc.t(.saveAction)) {
                 appState.savedLocations.save(name: saveNameInput, coordinate: appState.activeCoordinate)
                 saveNameInput = ""
-                showSavedToast()
+                showToast(loc.t(.locationSavedBanner))
             }
             Button(loc.t(.cancelAction), role: .cancel) {
                 saveNameInput = ""
@@ -218,14 +242,27 @@ public struct MainMapView: View {
         }
     }
 
-    // MARK: - Smart Search Bar & Dropdown
+    // MARK: - Smart Search Bar & Dropdown (100% Tap-Isolated from Map)
 
     private var smartSearchBar: some View {
         VStack(spacing: 6) {
             HStack(spacing: 8) {
-                Image(systemName: appState.isPickingDestination ? "flag.checkered" : "magnifyingglass")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(R6X9Theme.accentBright)
+                // Interactive Search Icon Button (fixes tap-through bug!)
+                Button {
+                    if smartSearch.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        isSearchFocused = true
+                    } else {
+                        submitSmartSearch()
+                    }
+                } label: {
+                    Image(systemName: appState.isPickingDestination ? "flag.checkered" : "magnifyingglass")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(R6X9Theme.accentBright)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(loc.t(.searchButtonLabel))
 
                 TextField(
                     appState.isPickingDestination ? loc.t(.pickDestinationHint) : loc.t(.searchPlaceholder),
@@ -248,22 +285,44 @@ public struct MainMapView: View {
                     ProgressView()
                         .tint(R6X9Theme.accentBright)
                         .scaleEffect(0.8)
+                        .padding(.horizontal, 4)
                 } else if !smartSearch.query.isEmpty {
+                    // Explicit Clear button
                     Button {
                         smartSearch.clear()
                         isSearchFocused = false
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 15))
-                            .foregroundStyle(.white.opacity(0.6))
+                            .font(.system(size: 16))
+                            .foregroundStyle(.white.opacity(0.55))
+                            .frame(width: 26, height: 26)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(loc.t(.clearSearch))
+
+                    // Explicit Search Submit CTA Pill
+                    Button {
+                        submitSmartSearch()
+                    } label: {
+                        Text(loc.t(.searchButtonLabel))
+                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(R6X9Theme.primaryGradient, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .r6x9GlassCard(cornerRadius: 14)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .r6x9GlassCard(cornerRadius: 16, highlightAccent: isSearchFocused)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                // Tapping anywhere inside the search bar focuses the field instead of dropping a map pin
+                isSearchFocused = true
+            }
 
             if smartSearch.errorMessage != nil {
                 HStack(spacing: 6) {
@@ -271,12 +330,28 @@ public struct MainMapView: View {
                         .foregroundStyle(R6X9Theme.statusWarning)
                     Text(loc.t(.googleLinkError))
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.88))
+                        .foregroundStyle(.white.opacity(0.9))
                     Spacer()
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .r6x9GlassCard(cornerRadius: 12)
+                .padding(.vertical, 9)
+                .r6x9GlassCard(cornerRadius: 13)
+                .contentShape(Rectangle())
+                .onTapGesture {}
+            } else if smartSearch.noResultsFound && !smartSearch.isSearching {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.white.opacity(0.6))
+                    Text(loc.t(.noSearchResults))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.8))
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .r6x9GlassCard(cornerRadius: 13)
+                .contentShape(Rectangle())
+                .onTapGesture {}
             } else if !smartSearch.results.isEmpty {
                 ScrollView {
                     VStack(spacing: 0) {
@@ -292,13 +367,18 @@ public struct MainMapView: View {
                                 isSearchFocused = false
                             } label: {
                                 HStack(spacing: 10) {
-                                    Image(systemName: result.isDirectCoordinate ? "location.north.circle.fill" : "mappin.and.ellipse")
-                                        .font(.system(size: 15))
-                                        .foregroundStyle(R6X9Theme.accentBright)
+                                    ZStack {
+                                        Circle()
+                                            .fill(R6X9Theme.accent.opacity(0.25))
+                                            .frame(width: 30, height: 30)
+                                        Image(systemName: result.isDirectCoordinate ? "location.north.circle.fill" : "mappin.and.ellipse")
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundStyle(R6X9Theme.accentBright)
+                                    }
 
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(result.isDirectCoordinate ? loc.t(.coordinatesDetected) : result.title)
-                                            .font(.system(size: 13, weight: .semibold, design: .rounded))
+                                            .font(.system(size: 13, weight: .bold, design: .rounded))
                                             .foregroundStyle(.white)
                                             .lineLimit(1)
                                         Text(result.isDirectCoordinate ? result.title : result.subtitle)
@@ -315,18 +395,22 @@ public struct MainMapView: View {
                                 }
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 10)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
 
                             if result.id != smartSearch.results.last?.id {
                                 Divider()
                                     .background(Color.white.opacity(0.1))
+                                    .padding(.horizontal, 12)
                             }
                         }
                     }
                 }
-                .frame(maxHeight: 220)
-                .r6x9GlassCard(cornerRadius: 14)
+                .frame(maxHeight: 230)
+                .r6x9GlassCard(cornerRadius: 16)
+                .contentShape(Rectangle())
+                .onTapGesture {}
             }
         }
     }
@@ -334,12 +418,12 @@ public struct MainMapView: View {
     // MARK: - Actions
 
     private func submitSmartSearch() {
+        isSearchFocused = false
         Task {
             if let coordinate = await smartSearch.submitSearch() {
                 R6X9DiscordLogger.shared.logButton("Submit Smart Search", screen: "MainMapView", detail: coordinate.formattedString)
                 jumpTo(coordinate)
                 smartSearch.clear()
-                isSearchFocused = false
             }
         }
     }
@@ -356,19 +440,21 @@ public struct MainMapView: View {
 
     private func dismissSearchOverlay() {
         isSearchFocused = false
-        if !smartSearch.results.isEmpty {
+        if !smartSearch.results.isEmpty || smartSearch.errorMessage != nil || smartSearch.noResultsFound {
             smartSearch.clear()
         }
     }
 
-    private func showSavedToast() {
-        withAnimation(.easeInOut(duration: 0.25)) {
-            savedToastVisible = true
+    private func showToast(_ text: String) {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            toastMessage = text
         }
         Task {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             withAnimation(.easeInOut(duration: 0.25)) {
-                savedToastVisible = false
+                if toastMessage == text {
+                    toastMessage = nil
+                }
             }
         }
     }
@@ -404,11 +490,11 @@ private struct R6X9EndpointBadge: View {
         ZStack {
             Circle()
                 .fill(color)
-                .frame(width: 26, height: 26)
-                .shadow(color: color.opacity(0.65), radius: 6)
+                .frame(width: 28, height: 28)
+                .shadow(color: color.opacity(0.65), radius: 7)
             Circle()
                 .strokeBorder(.white, lineWidth: 2)
-                .frame(width: 26, height: 26)
+                .frame(width: 28, height: 28)
             Text(letter)
                 .font(.system(size: 12, weight: .heavy, design: .rounded))
                 .foregroundStyle(.white)
@@ -426,7 +512,7 @@ private struct R6X9AnimatedPin: View {
             if isActive {
                 Circle()
                     .fill(R6X9Theme.accentBright.opacity(0.32))
-                    .frame(width: pulse ? 54 : 26, height: pulse ? 54 : 26)
+                    .frame(width: pulse ? 58 : 26, height: pulse ? 58 : 26)
                     .opacity(pulse ? 0.0 : 0.85)
                     .animation(.easeOut(duration: 1.4).repeatForever(autoreverses: false), value: pulse)
             }
@@ -435,11 +521,11 @@ private struct R6X9AnimatedPin: View {
                 ZStack {
                     Circle()
                         .fill(R6X9Theme.background)
-                        .frame(width: 32, height: 32)
-                        .shadow(color: (isActive ? R6X9Theme.statusActive : R6X9Theme.accentBright).opacity(0.8), radius: 8)
+                        .frame(width: 34, height: 34)
+                        .shadow(color: (isActive ? R6X9Theme.statusActive : R6X9Theme.accentBright).opacity(0.85), radius: 8)
                     Circle()
                         .strokeBorder(isActive ? R6X9Theme.statusActive : R6X9Theme.accentBright, lineWidth: 2.2)
-                        .frame(width: 32, height: 32)
+                        .frame(width: 34, height: 34)
                     Image(systemName: vehicleIcon)
                         .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(.white)
@@ -447,16 +533,16 @@ private struct R6X9AnimatedPin: View {
             } else {
                 Circle()
                     .fill(R6X9Theme.background)
-                    .frame(width: 24, height: 24)
-                    .shadow(color: R6X9Theme.accentBright.opacity(0.8), radius: 8)
+                    .frame(width: 26, height: 26)
+                    .shadow(color: R6X9Theme.accentBright.opacity(0.85), radius: 8)
 
                 Circle()
                     .fill(isActive ? R6X9Theme.statusActive : R6X9Theme.accentBright)
-                    .frame(width: 14, height: 14)
+                    .frame(width: 15, height: 15)
 
                 Circle()
                     .strokeBorder(.white, lineWidth: 2)
-                    .frame(width: 22, height: 22)
+                    .frame(width: 24, height: 24)
             }
         }
         .onAppear { pulse = true }

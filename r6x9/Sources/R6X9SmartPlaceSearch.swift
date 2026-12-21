@@ -44,6 +44,7 @@ public final class R6X9SmartPlaceSearch: ObservableObject {
     @Published public private(set) var results: [R6X9SearchPlaceResult] = []
     @Published public private(set) var isSearching: Bool = false
     @Published public private(set) var errorMessage: String?
+    @Published public private(set) var noResultsFound: Bool = false
 
     private var activeSearch: MKLocalSearch?
     private var debounceTask: Task<Void, Never>?
@@ -57,10 +58,12 @@ public final class R6X9SmartPlaceSearch: ObservableObject {
         results = []
         isSearching = false
         errorMessage = nil
+        noResultsFound = false
     }
 
     public func onQueryChanged(_ newValue: String) {
         errorMessage = nil
+        noResultsFound = false
         debounceTask?.cancel()
         let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -187,9 +190,11 @@ public final class R6X9SmartPlaceSearch: ObservableObject {
                 )
             }
             results = mapped
+            noResultsFound = mapped.isEmpty
         } catch {
             if !Task.isCancelled {
                 results = []
+                noResultsFound = true
             }
         }
         isSearching = false

@@ -10,38 +10,54 @@
 import SwiftUI
 import UIKit
 
-/// Minimal, clean dark-mode top bar: brand + pairing status, one-tap VPN toggle,
-/// quick language switcher (AR/EN), and Settings/VPN button.
+/// Sleek dark-mode top bar: brand + interactive pairing badge, one-tap VPN toggle,
+/// quick language switcher (AR/EN), and Settings button.
 public struct R6X9TopStatusBar: View {
     @EnvironmentObject private var appState: R6X9AppState
     @EnvironmentObject private var loc: R6X9Localization
     @Binding public var showSettingsSheet: Bool
+    @Binding public var showPairingSetupSheet: Bool
 
-    public init(showSettingsSheet: Binding<Bool>) {
+    public init(
+        showSettingsSheet: Binding<Bool>,
+        showPairingSetupSheet: Binding<Bool> = .constant(false)
+    ) {
         self._showSettingsSheet = showSettingsSheet
+        self._showPairingSetupSheet = showPairingSetupSheet
     }
 
     public var body: some View {
         HStack(spacing: 8) {
-            // Brand + bundled r6x9.jpg logo + Pairing indicator
-            HStack(spacing: 8) {
-                brandBadge
+            // Brand + bundled r6x9 logo + Interactive Pairing Status
+            Button {
+                R6X9DiscordLogger.shared.logButton("Pairing Status Badge", screen: "TopStatusBar", detail: appState.deviceEngine.pairing.isPaired ? "Paired" : "Unpaired")
+                showPairingSetupSheet = true
+            } label: {
+                HStack(spacing: 8) {
+                    brandBadge
 
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("r6x9")
-                        .font(.system(size: 16, weight: .bold, design: .rounded))
-                        .foregroundStyle(.white)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("r6x9")
+                            .font(.system(size: 16, weight: .heavy, design: .rounded))
+                            .foregroundStyle(.white)
 
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(appState.deviceEngine.pairing.isPaired ? R6X9Theme.statusActive : R6X9Theme.statusWarning)
-                            .frame(width: 6, height: 6)
-                        Text(appState.deviceEngine.pairing.isPaired ? loc.t(.paired) : loc.t(.unpaired))
-                            .font(.system(size: 10, weight: .semibold, design: .rounded))
-                            .foregroundStyle(appState.deviceEngine.pairing.isPaired ? R6X9Theme.statusActive : R6X9Theme.statusWarning)
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(appState.deviceEngine.pairing.isPaired ? R6X9Theme.statusActive : R6X9Theme.statusWarning)
+                                .frame(width: 6, height: 6)
+                                .shadow(
+                                    color: (appState.deviceEngine.pairing.isPaired ? R6X9Theme.statusActive : R6X9Theme.statusWarning).opacity(0.8),
+                                    radius: 3
+                                )
+                            Text(appState.deviceEngine.pairing.isPaired ? loc.t(.paired) : loc.t(.unpaired))
+                                .font(.system(size: 10, weight: .bold, design: .rounded))
+                                .foregroundStyle(appState.deviceEngine.pairing.isPaired ? R6X9Theme.statusActive : R6X9Theme.statusWarning)
+                        }
                     }
                 }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
 
             Spacer(minLength: 4)
 
@@ -62,12 +78,16 @@ public struct R6X9TopStatusBar: View {
                         .lineLimit(1)
                 }
                 .foregroundStyle(vpnTextColor)
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 11)
                 .padding(.vertical, 7)
                 .background(vpnBackgroundColor, in: Capsule())
                 .overlay(
                     Capsule()
                         .strokeBorder(vpnBorderColor, lineWidth: 1)
+                )
+                .shadow(
+                    color: appState.tunnelManager.connectionState == .connected ? R6X9Theme.statusActive.opacity(0.25) : .clear,
+                    radius: 6
                 )
             }
             .buttonStyle(.plain)
@@ -80,13 +100,14 @@ public struct R6X9TopStatusBar: View {
                 Text(loc.t(.languageToggle))
                     .font(.system(size: 11, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 9)
+                    .padding(.horizontal, 10)
                     .padding(.vertical, 7)
                     .background(R6X9Theme.surfaceElevated, in: Capsule())
+                    .overlay(Capsule().strokeBorder(R6X9Theme.border, lineWidth: 1))
             }
             .buttonStyle(.plain)
 
-            // Settings & Tunnel info button
+            // Settings button
             Button {
                 R6X9DiscordLogger.shared.logButton("Settings & VPN Sheet", screen: "TopStatusBar")
                 showSettingsSheet = true
@@ -94,15 +115,18 @@ public struct R6X9TopStatusBar: View {
                 Image(systemName: "gearshape.fill")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 34, height: 34)
                     .background(R6X9Theme.surfaceElevated, in: Circle())
+                    .overlay(Circle().strokeBorder(R6X9Theme.border, lineWidth: 1))
             }
             .buttonStyle(.plain)
             .accessibilityLabel(loc.t(.settingsTitle))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .r6x9GlassCard(cornerRadius: 18)
+        .r6x9GlassCard(cornerRadius: 20, highlightAccent: appState.isSimulating)
+        .contentShape(Rectangle())
+        .onTapGesture {} // Absorb stray taps so they never drop pins on the Map
     }
 
     @ViewBuilder
@@ -111,23 +135,28 @@ public struct R6X9TopStatusBar: View {
             Image(uiImage: img)
                 .resizable()
                 .scaledToFill()
-                .frame(width: 30, height: 30)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .frame(width: 34, height: 34)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .strokeBorder(
-                            appState.isSimulating ? R6X9Theme.statusActive : R6X9Theme.accentBright.opacity(0.7),
+                            appState.isSimulating ? R6X9Theme.statusActive : R6X9Theme.accentBright.opacity(0.75),
                             lineWidth: 1.5
                         )
                 )
-        } else {
-            Circle()
-                .fill(appState.isSimulating ? R6X9Theme.statusActive : R6X9Theme.accentBright)
-                .frame(width: 10, height: 10)
                 .shadow(
-                    color: (appState.isSimulating ? R6X9Theme.statusActive : R6X9Theme.accentBright).opacity(0.8),
-                    radius: 5
+                    color: (appState.isSimulating ? R6X9Theme.statusActive : R6X9Theme.accent).opacity(0.45),
+                    radius: 6
                 )
+        } else {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(R6X9Theme.primaryGradient)
+                    .frame(width: 34, height: 34)
+                Image(systemName: "location.fill")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(.white)
+            }
         }
     }
 
@@ -151,7 +180,7 @@ public struct R6X9TopStatusBar: View {
         switch appState.tunnelManager.connectionState {
         case .connected: return R6X9Theme.statusActive
         case .connecting, .disconnecting: return R6X9Theme.statusWarning
-        case .disconnected, .invalid: return .white.opacity(0.85)
+        case .disconnected, .invalid: return .white.opacity(0.88)
         }
     }
 
@@ -165,8 +194,8 @@ public struct R6X9TopStatusBar: View {
 
     private var vpnBorderColor: Color {
         switch appState.tunnelManager.connectionState {
-        case .connected: return R6X9Theme.statusActive.opacity(0.45)
-        case .connecting, .disconnecting: return R6X9Theme.statusWarning.opacity(0.45)
+        case .connected: return R6X9Theme.statusActive.opacity(0.55)
+        case .connecting, .disconnecting: return R6X9Theme.statusWarning.opacity(0.5)
         case .disconnected, .invalid: return R6X9Theme.border
         }
     }

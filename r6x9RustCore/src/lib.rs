@@ -965,29 +965,6 @@ async fn run_session_actor(
             let mut diagnostics: Vec<String> = Vec::new();
 
             for cand_ip in candidates {
-                // Step 0: Raw TCP pre-probe so we capture exact OS errno / ErrorKind
-                match tokio::time::timeout(
-                    Duration::from_secs(3),
-                    TcpStream::connect((cand_ip, 62078)),
-                )
-                .await
-                {
-                    Ok(Ok(probe_stream)) => {
-                        drop(probe_stream);
-                    }
-                    Ok(Err(io_err)) => {
-                        diagnostics.push(format!(
-                            "{cand_ip}:62078 [0/5 tcp: {}]",
-                            format_io_error(&io_err)
-                        ));
-                        continue;
-                    }
-                    Err(_) => {
-                        diagnostics.push(format!("{cand_ip}:62078 [0/5 tcp: timeout 3s]"));
-                        continue;
-                    }
-                }
-
                 let pf = match PairingFile::from_bytes(&pairing_bytes) {
                     Ok(pf) => pf,
                     Err(e) => {
@@ -1003,56 +980,83 @@ async fn run_session_actor(
                     label: "r6x9".to_string(),
                 };
 
-                // Step 1: Connect to lockdownd (plaintext)
-                let mut lockdown = match tokio::time::timeout(
-                    Duration::from_secs(6),
-                    LockdownClient::connect(&provider),
-                )
-                .await
-                {
-                    Ok(Ok(lc)) => lc,
-                    Ok(Err(e)) => {
-                        diagnostics.push(format!(
-                            "{cand_ip}:62078 [1/5 lockdown.connect: {}]",
-                            format_idevice_error(&e)
-                        ));
-                        continue;
+                // Steps 1 & 2: Connect directly to lockdownd and start TLS session BEFORE any
+                // plaintext GetValue query (iOS 26+/27+ lockdownd drops unauthenticated GetValue
+                // on port 62078 with early eof / BrokenPipe). Retry once cleanly on transient drop.
+                let mut lockdown_session = None;
+                let mut last_stage_err: Option<String> = None;
+
+                for attempt in 0..2 {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_millis(180)).await;
                     }
-                    Err(_) => {
-                        diagnostics.push(format!("{cand_ip}:62078 [1/5 lockdown.connect: timeout]"));
+
+                    let mut lc = match tokio::time::timeout(
+                        Duration::from_secs(6),
+                        LockdownClient::connect(&provider),
+                    )
+                    .await
+                    {
+                        Ok(Ok(lc)) => lc,
+                        Ok(Err(e)) => {
+                            last_stage_err = Some(format!(
+                                "{cand_ip}:62078 [1/5 lockdown.connect: {}]",
+                                format_idevice_error(&e)
+                            ));
+                            break;
+                        }
+                        Err(_) => {
+                            last_stage_err = Some(format!("{cand_ip}:62078 [1/5 lockdown.connect: timeout]"));
+                            break;
+                        }
+                    };
+
+                    match tokio::time::timeout(
+                        Duration::from_secs(8),
+                        lc.start_session(&pf),
+                    )
+                    .await
+                    {
+                        Ok(Ok(legacy)) => {
+                            lockdown_session = Some((lc, legacy));
+                            break;
+                        }
+                        Ok(Err(e)) => {
+                            let err_str = format_idevice_error(&e);
+                            let transient = err_str.contains("BrokenPipe") || err_str.contains("UnexpectedEof");
+                            last_stage_err = Some(format!(
+                                "{cand_ip}:62078 [2/5 lockdown.start_session: {err_str}]"
+                            ));
+                            if !transient {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            last_stage_err = Some(format!(
+                                "{cand_ip}:62078 [2/5 lockdown.start_session: timeout]"
+                            ));
+                            break;
+                        }
+                    }
+                }
+
+                let (mut lockdown, legacy) = match lockdown_session {
+                    Some(pair) => pair,
+                    None => {
+                        if let Some(msg) = last_stage_err {
+                            diagnostics.push(msg);
+                        }
                         continue;
                     }
                 };
 
+                // Query ProductVersion AFTER encrypted session is established
                 let ios_ver = lockdown
                     .get_value(Some("ProductVersion"), None)
                     .await
                     .ok()
                     .and_then(|v| v.as_string().map(|s| s.to_string()))
                     .unwrap_or_else(|| "unknown".to_string());
-
-                // Step 2: Start TLS session with lockdownd using the pairing record
-                let legacy = match tokio::time::timeout(
-                    Duration::from_secs(8),
-                    lockdown.start_session(&pf),
-                )
-                .await
-                {
-                    Ok(Ok(l)) => l,
-                    Ok(Err(e)) => {
-                        diagnostics.push(format!(
-                            "{cand_ip}:62078 (iOS {ios_ver}) [2/5 lockdown.start_session: {}]",
-                            format_idevice_error(&e)
-                        ));
-                        continue;
-                    }
-                    Err(_) => {
-                        diagnostics.push(format!(
-                            "{cand_ip}:62078 (iOS {ios_ver}) [2/5 lockdown.start_session: timeout]"
-                        ));
-                        continue;
-                    }
-                };
 
                 // Step 3: Start com.apple.mobile.heartbeat (Marco-Polo keepalive).
                 // iOS closes network lockdown/CoreDeviceProxy services abruptly with TLS UnexpectedEof
