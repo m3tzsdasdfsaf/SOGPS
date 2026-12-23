@@ -21,17 +21,17 @@ public struct R6X9StepTransitionProgress: Equatable, Sendable {
     }
 }
 
-/// Thread-safe Great-Circle SLERP interpolator engineered specifically for iOS `CLNmeaScreener`:
+/// Thread-safe Great-Circle SLERP interpolator engineered for iOS `CLNmeaScreener`:
 ///
 /// - **Local / Regional jumps (`<= 150 km`)**: Steps strictly in `<= 10 km` hops (default 5 km)
 ///   so no single hop exceeds `CLNmeaScreener`'s 15 km plausibility threshold.
-/// - **Long-distance / Intercontinental jumps (`> 150 km`, e.g. 6,920 km)**:
-///   1. **Safe Breakout Stage**: First emits 4 sub-10 km hops (`+2.5 km`, `+6.5 km`, `+12.0 km`,
-///      `+19.5 km`) along the Great Circle to cleanly detach `locationd` from local Wi-Fi/Cell
-///      BSSIDs and establish external MFi GPS trust.
-///   2. **Geodesic Bridge + Soft Landing**: Bridges smoothly along the Great Circle in progressive
-///      S-curve steps and finishes with decelerated landing hops (`-12 km`, `-4 km`, `destination`
-///      at `0.0 knots`) so the Kalman velocity vector settles cleanly without snapback.
+/// - **Long-distance / Intercontinental jumps (`> 150 km`)**:
+///   1. **Safe Breakout Stage**: 4 sub-10 km hops (`+2.5`, `+6.5`, `+12.0`, `+19.5 km`) along the
+///      Great Circle to detach `locationd` cleanly from local Wi-Fi/Cell BSSIDs.
+///   2. **Geodesic Bridge + Soft Landing**: Smooth S-curve Great-Circle steps ending with
+///      decelerated landing hops (`-12 km`, `-4 km`, `destination` at `0.0 knots`).
+/// - **Forward-Only Resume**: `resumeForward(from:to:...)` only advances from the last accepted
+///   step toward the destination and never rewinds coordinates back to the distant real origin.
 public final class R6X9StepTransitionDriver: @unchecked Sendable {
     private let lock = NSLock()
     private var waypoints: [R6X9AccessoryTarget] = []
@@ -42,14 +42,24 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
     private var destination: R6X9Coordinate = R6X9Coordinate(latitude: 0, longitude: 0)
     private var active: Bool = false
 
-    /// Maximum single hop allowed for local/regional stepping (`<= 150 km`) so every hop stays safely under 15 km.
     private static let safeLocalMaxHopMeters: Double = 10_000.0
-    /// Threshold above which two-stage (Breakout + Geodesic Bridge + Soft Landing) stepping activates.
     private static let longHaulThresholdMeters: Double = 150_000.0
-    /// Number of smooth geodesic bridge hops between the breakout stage and soft landing stage.
     private static let longHaulBridgeSteps: Int = 24
 
     public init() {}
+
+    /// `true` while a multi-step transition is actively walking toward `destination`.
+    public var isTransitioning: Bool {
+        isActive()
+    }
+
+    /// Returns the coordinate of the currently active step (or `nil` if no transition is active).
+    public func currentStepCoordinate() -> R6X9Coordinate? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard active, waypoints.indices.contains(currentIndex) else { return nil }
+        return waypoints[currentIndex].r6x9Coordinate
+    }
 
     @discardableResult
     public func configure(
@@ -100,7 +110,6 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
             let nextCoord = R6X9Coordinate(latitude: coord.latitude, longitude: coord.longitude, altitude: alt)
             let bearing = prev.bearing(to: nextCoord)
 
-            // Keep NMEA reported speed plausible (15–55 kn in transit, decelerating softly to 0.0 kn on landing)
             let speedKnots: Double
             if isFinal {
                 speedKnots = 0.0
@@ -136,20 +145,38 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
         return true
     }
 
+    /// Resumes strictly forward from `lastAcceptedCoordinate` toward `destination`.
+    /// Never restarts if a transition is already active or if `lastAcceptedCoordinate` is already near `destination`.
+    @discardableResult
+    public func resumeForward(
+        from lastAcceptedCoordinate: R6X9Coordinate,
+        to destination: R6X9Coordinate,
+        stepDistanceMeters: Double,
+        stepIntervalSeconds: TimeInterval
+    ) -> Bool {
+        guard !isActive() else { return false }
+        let remaining = lastAcceptedCoordinate.distance(to: destination)
+        let clampedStep = min(Self.safeLocalMaxHopMeters, max(1_500.0, stepDistanceMeters))
+        guard remaining.isFinite, remaining > clampedStep else {
+            return false
+        }
+        return configure(
+            from: lastAcceptedCoordinate,
+            to: destination,
+            stepDistanceMeters: stepDistanceMeters,
+            stepIntervalSeconds: stepIntervalSeconds
+        )
+    }
+
     private func buildGreatCircleFractions(
         totalDistanceMeters: Double,
         preferredStepMeters: Double
     ) -> [Double] {
-        // 1. Local & Regional (<= 150 km): strictly uniform hops <= 10 km (safely below CLNmeaScreener 15 km gate)
         if totalDistanceMeters <= Self.longHaulThresholdMeters {
             let stepCount = max(2, min(30, Int(ceil(totalDistanceMeters / preferredStepMeters))))
             return (1...stepCount).map { Double($0) / Double(stepCount) }
         }
 
-        // 2. Long-Haul (> 150 km, e.g. 500 km to 20,000 km):
-        //    Stage A: 4 mandatory sub-10 km breakout hops (+2.5, +6.5, +12.0, +19.5 km)
-        //    Stage B: 24 smooth S-curve geodesic bridge hops
-        //    Stage C: Decelerated soft-landing hops (-12 km, -4 km, destination)
         var distances: [Double] = [2_500.0, 6_500.0, 12_000.0, 19_500.0]
 
         let bridgeStart = 19_500.0
@@ -160,7 +187,6 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
         if bridgeSpan > 1_000.0 {
             for i in 1...Self.longHaulBridgeSteps {
                 let u = Double(i) / Double(Self.longHaulBridgeSteps)
-                // Smoothstep S-curve: slow breakout, smooth cruise, gentle deceleration into landing
                 let smooth = u * u * (3.0 - 2.0 * u)
                 let d = bridgeStart + bridgeSpan * smooth
                 if let last = distances.last, d > last + 100.0, d < landingOuter {
