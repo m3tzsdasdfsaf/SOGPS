@@ -339,12 +339,28 @@ public struct R6X9TunnelLogEntry: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+public enum R6X9AccessoryConnectionState: String, Equatable, Sendable {
+    case unavailable
+    case connecting
+    case connected
+    case disconnected
+    case error
+}
+
+public enum R6X9LocationSourceState: String, Equatable, Sendable {
+    case noValidSource
+    case accessoryAccepted
+    case systemFallback
+    case simulatedSoftware
+}
+
 public enum R6X9HoldRecoveryState: Equatable, Sendable {
     case idle
     case gracePeriod(remainingSeconds: Int)
     case monitoring(falseCount: Int, required: Int)
     case recovering(attempt: Int, maxAttempts: Int)
     case exhausted(attempts: Int)
+    case noValidSource(reason: String)
 
     public var summaryLabel: String {
         switch self {
@@ -358,6 +374,8 @@ public enum R6X9HoldRecoveryState: Equatable, Sendable {
             return "Recovering (\(attempt)/\(maxAttempts))"
         case .exhausted(let attempts):
             return "Exhausted (\(attempts))"
+        case .noValidSource(let reason):
+            return "NoValidSource (\(reason))"
         }
     }
 }
@@ -376,6 +394,7 @@ public struct R6X9TunnelStats: Codable, Sendable {
     public var readLoopIterations: UInt64
     public var startTunnelCount: Int
     public var isFallbackDefault: Bool
+    public var ipcMessagesHandled: UInt64
 
     enum CodingKeys: String, CodingKey {
         case isRunning
@@ -391,6 +410,7 @@ public struct R6X9TunnelStats: Codable, Sendable {
         case readLoopIterations
         case startTunnelCount
         case isFallbackDefault
+        case ipcMessagesHandled
     }
 
     public init(
@@ -406,7 +426,8 @@ public struct R6X9TunnelStats: Codable, Sendable {
         readLoopActive: Bool = false,
         readLoopIterations: UInt64 = 0,
         startTunnelCount: Int = 0,
-        isFallbackDefault: Bool = false
+        isFallbackDefault: Bool = false,
+        ipcMessagesHandled: UInt64 = 0
     ) {
         self.isRunning = isRunning
         self.dnsBlockedCount = dnsBlockedCount
@@ -421,6 +442,7 @@ public struct R6X9TunnelStats: Codable, Sendable {
         self.readLoopIterations = readLoopIterations
         self.startTunnelCount = startTunnelCount
         self.isFallbackDefault = isFallbackDefault
+        self.ipcMessagesHandled = ipcMessagesHandled
     }
 
     public init(from decoder: Decoder) throws {
@@ -438,6 +460,7 @@ public struct R6X9TunnelStats: Codable, Sendable {
         self.readLoopIterations = try container.decodeIfPresent(UInt64.self, forKey: .readLoopIterations) ?? 0
         self.startTunnelCount = try container.decodeIfPresent(Int.self, forKey: .startTunnelCount) ?? 0
         self.isFallbackDefault = try container.decodeIfPresent(Bool.self, forKey: .isFallbackDefault) ?? false
+        self.ipcMessagesHandled = try container.decodeIfPresent(UInt64.self, forKey: .ipcMessagesHandled) ?? 0
     }
 }
 
@@ -449,6 +472,7 @@ public struct R6X9TunnelIPCSnapshot: Codable, Sendable {
     public let extensionBundleID: String
     public let uptimeSeconds: Double
     public let lastStartError: String?
+    public let extensionAppGroupAvailable: Bool
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion
@@ -457,6 +481,7 @@ public struct R6X9TunnelIPCSnapshot: Codable, Sendable {
         case extensionBundleID
         case uptimeSeconds
         case lastStartError
+        case extensionAppGroupAvailable
     }
 
     public init(
@@ -465,7 +490,8 @@ public struct R6X9TunnelIPCSnapshot: Codable, Sendable {
         logs: [R6X9TunnelLogEntry],
         extensionBundleID: String = "",
         uptimeSeconds: Double = 0,
-        lastStartError: String? = nil
+        lastStartError: String? = nil,
+        extensionAppGroupAvailable: Bool = false
     ) {
         self.schemaVersion = schemaVersion
         self.stats = stats
@@ -473,6 +499,7 @@ public struct R6X9TunnelIPCSnapshot: Codable, Sendable {
         self.extensionBundleID = extensionBundleID
         self.uptimeSeconds = uptimeSeconds
         self.lastStartError = lastStartError
+        self.extensionAppGroupAvailable = extensionAppGroupAvailable
     }
 
     public init(from decoder: Decoder) throws {
@@ -483,6 +510,18 @@ public struct R6X9TunnelIPCSnapshot: Codable, Sendable {
         self.extensionBundleID = try container.decodeIfPresent(String.self, forKey: .extensionBundleID) ?? ""
         self.uptimeSeconds = try container.decodeIfPresent(Double.self, forKey: .uptimeSeconds) ?? 0
         self.lastStartError = try container.decodeIfPresent(String.self, forKey: .lastStartError)
+        self.extensionAppGroupAvailable = try container.decodeIfPresent(Bool.self, forKey: .extensionAppGroupAvailable) ?? false
+    }
+
+    public func isValid() -> Bool {
+        schemaVersion >= 1
+            && !extensionBundleID.isEmpty
+            && !stats.isFallbackDefault
+            && uptimeSeconds.isFinite
+            && uptimeSeconds >= 0
+            && stats.dnsBlockedCount >= 0
+            && stats.ipBlockedCount >= 0
+            && stats.dnsForwardedCount >= 0
     }
 
     public static func makeEncoder() -> JSONEncoder {
@@ -495,5 +534,111 @@ public struct R6X9TunnelIPCSnapshot: Codable, Sendable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
         return decoder
+    }
+}
+
+public enum R6X9TunnelIPCCommand: String, Codable, Sendable {
+    case ping = "PING"
+    case getStats = "GET_STATS"
+    case reloadRules = "RELOAD_RULES"
+    case clearLogs = "CLEAR_LOGS"
+}
+
+public enum R6X9TunnelIPCState: String, Equatable, Sendable {
+    case idle = "IDLE"
+    case connected = "CONNECTED"
+    case unavailable = "IPC_UNAVAILABLE"
+    case decodeError = "IPC_DECODE_ERROR"
+    case validationError = "IPC_VALIDATION_ERROR"
+}
+
+public enum R6X9TunnelIPCValidationError: LocalizedError, Equatable, Sendable {
+    case unsupportedVersion(Int)
+    case messageIDMismatch(expected: UUID, actual: UUID)
+    case remoteError(String)
+    case missingSnapshot
+    case invalidSnapshot
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsupportedVersion(let v):
+            return "Unsupported IPC schema version: \(v)"
+        case .messageIDMismatch(let expected, let actual):
+            return "IPC messageID mismatch (expected=\(expected.uuidString.prefix(8)), actual=\(actual.uuidString.prefix(8)))"
+        case .remoteError(let detail):
+            return "Extension IPC error: \(detail)"
+        case .missingSnapshot:
+            return "IPC response missing snapshot payload"
+        case .invalidSnapshot:
+            return "IPC snapshot failed sanity validation"
+        }
+    }
+}
+
+public struct R6X9TunnelIPCRequest: Codable, Sendable {
+    public let version: Int
+    public let messageID: UUID
+    public let command: R6X9TunnelIPCCommand
+    public let sentAt: Date
+
+    public init(
+        version: Int = 2,
+        messageID: UUID = UUID(),
+        command: R6X9TunnelIPCCommand,
+        sentAt: Date = Date()
+    ) {
+        self.version = version
+        self.messageID = messageID
+        self.command = command
+        self.sentAt = sentAt
+    }
+}
+
+public struct R6X9TunnelIPCResponse: Codable, Sendable {
+    public let version: Int
+    public let messageID: UUID
+    public let ok: Bool
+    public let errorDetail: String?
+    public let pong: String?
+    public let snapshot: R6X9TunnelIPCSnapshot?
+    public let respondedAt: Date
+
+    public init(
+        version: Int = 2,
+        messageID: UUID,
+        ok: Bool,
+        errorDetail: String? = nil,
+        pong: String? = nil,
+        snapshot: R6X9TunnelIPCSnapshot? = nil,
+        respondedAt: Date = Date()
+    ) {
+        self.version = version
+        self.messageID = messageID
+        self.ok = ok
+        self.errorDetail = errorDetail
+        self.pong = pong
+        self.snapshot = snapshot
+        self.respondedAt = respondedAt
+    }
+
+    public func validate(expectedMessageID: UUID, requireSnapshot: Bool = false) -> Result<Void, R6X9TunnelIPCValidationError> {
+        guard version >= 1 && version <= 2 else {
+            return .failure(.unsupportedVersion(version))
+        }
+        guard messageID == expectedMessageID else {
+            return .failure(.messageIDMismatch(expected: expectedMessageID, actual: messageID))
+        }
+        guard ok else {
+            return .failure(.remoteError(errorDetail ?? "unknown"))
+        }
+        if requireSnapshot {
+            guard let snapshot else {
+                return .failure(.missingSnapshot)
+            }
+            guard snapshot.isValid() else {
+                return .failure(.invalidSnapshot)
+            }
+        }
+        return .success(())
     }
 }

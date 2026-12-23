@@ -14,6 +14,7 @@ import Foundation
 public final class R6X9SharedDefaults: @unchecked Sendable {
     public static let shared = R6X9SharedDefaults()
 
+    public let resolvedAppGroupIdentifier: String?
     public let isAppGroupContainerAvailable: Bool
     private let defaults: UserDefaults
     private let lock = NSLock()
@@ -26,11 +27,20 @@ public final class R6X9SharedDefaults: @unchecked Sendable {
     }
 
     private init() {
-        let hasContainer = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: R6X9Constants.appGroupIdentifier
-        ) != nil
-        self.isAppGroupContainerAvailable = hasContainer
-        if hasContainer, let groupDefaults = UserDefaults(suiteName: R6X9Constants.appGroupIdentifier) {
+        let candidates = [
+            R6X9Constants.appGroupIdentifier,
+            "group.\(R6X9Constants.resolvedAppBundleIdentifier)",
+        ]
+        var matchedGroup: String?
+        for candidate in candidates {
+            if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: candidate) != nil {
+                matchedGroup = candidate
+                break
+            }
+        }
+        self.resolvedAppGroupIdentifier = matchedGroup
+        self.isAppGroupContainerAvailable = (matchedGroup != nil)
+        if let matchedGroup, let groupDefaults = UserDefaults(suiteName: matchedGroup) {
             self.defaults = groupDefaults
         } else {
             self.defaults = .standard
@@ -63,6 +73,20 @@ public final class R6X9SharedDefaults: @unchecked Sendable {
                 .filter { !$0.isEmpty && !$0.hasPrefix("map") && !$0.hasPrefix("tile") }
             defaults.set(filtered.isEmpty ? R6X9Constants.defaultBlockedDomains : filtered, forKey: Keys.blockedDomains)
         }
+    }
+
+    /// Returns real persisted tunnel stats ONLY when a shared App Group container is verified accessible;
+    /// otherwise returns `nil` so local main-app defaults are never mistaken for extension telemetry.
+    public var verifiedSharedTunnelStats: R6X9TunnelStats? {
+        guard isAppGroupContainerAvailable else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = defaults.data(forKey: Keys.tunnelStats),
+              let decoded = try? JSONDecoder().decode(R6X9TunnelStats.self, from: data),
+              !decoded.isFallbackDefault else {
+            return nil
+        }
+        return decoded
     }
 
     public var tunnelStats: R6X9TunnelStats {

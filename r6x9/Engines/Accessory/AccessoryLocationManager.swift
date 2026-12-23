@@ -5,6 +5,7 @@
 
 import Combine
 import CoreLocation
+import ExternalAccessory
 import Foundation
 import UIKit
 import os
@@ -559,6 +560,11 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     @Published public private(set) var mfiStatusSummary: String = ""
     @Published public private(set) var isAuthenticated: Bool = false
     @Published public private(set) var isSubscribedByLocationd: Bool = false
+    @Published public private(set) var accessoryConnectionState: R6X9AccessoryConnectionState = .unavailable
+    @Published public private(set) var locationSourceState: R6X9LocationSourceState = .noValidSource
+    @Published public private(set) var lastTransmittedCoordinate: R6X9Coordinate? = nil
+    @Published public private(set) var lastReceivedCoordinate: R6X9Coordinate? = nil
+    @Published public private(set) var officialEAAccessoryCount: Int = 0
     @Published public private(set) var accessorySessionState: String = "idle"
     @Published public private(set) var lastSuccessfulTransmissionAt: Date? = nil
     @Published public private(set) var accessoryReconnectCount: Int = 0
@@ -587,9 +593,14 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
 
     public var isSimulating: Bool { status == .active }
     public var isTransitioning: Bool { stepTransitionProgress?.isActive == true }
-    /// Strict lock check: Green ONLY when `isProducedByAccessory && Δ < 100m`.
+    /// Strict lock check: Green ONLY when session is connected AND CoreLocation reports `isProducedByAccessory && Δ < 100m`.
     public var isVerifiedLocked: Bool {
-        isSimulating && !isTransitioning && isProducedByAccessory && (convergenceDistanceMeters ?? .infinity) < 100.0
+        isSimulating
+            && accessoryConnectionState == .connected
+            && !isTransitioning
+            && locationSourceState == .accessoryAccepted
+            && isProducedByAccessory
+            && (convergenceDistanceMeters ?? .infinity) < 100.0
     }
     public var transportBackendName: String { "CoreAccessories iAP2 / MFi-v3" }
 
@@ -629,8 +640,27 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     private var lastLocationCallbackAt: TimeInterval = 0
     private var recoveryAttemptsForCurrentTarget: Int = 0
     private var loggedHoldRecoveryExhausted: Bool = false
+    private var loggedRecoveryHaltedNoAccessory: Bool = false
     private var pendingAttemptOutcomeCheck: Int? = nil
+    private var isRecoveryAttemptInFlight: Bool = false
+    private var isLocationMonitorActive: Bool = false
+    private let sessionGenerationLock = NSLock()
+    private var _sessionGeneration: UInt64 = 0
     private var consecutiveSnapbackReadings: Int = 0
+
+    private nonisolated func currentSessionGeneration() -> UInt64 {
+        sessionGenerationLock.lock()
+        defer { sessionGenerationLock.unlock() }
+        return _sessionGeneration
+    }
+
+    @discardableResult
+    private func advanceSessionGeneration() -> UInt64 {
+        sessionGenerationLock.lock()
+        defer { sessionGenerationLock.unlock() }
+        _sessionGeneration &+= 1
+        return _sessionGeneration
+    }
     private var lastLoggedCLProduced: Bool? = nil
     private var lastLoggedCLSimulated: Bool? = nil
     private var lastLoggedCLCallbackAt: TimeInterval = 0
@@ -648,9 +678,11 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         self.mfiLoader = loader
         self.isMFiReady = loader.isReady
         self.mfiStatusSummary = loader.statusSummary
+        self.accessoryConnectionState = loader.isReady ? .disconnected : .unavailable
         super.init()
         configureLocationMonitor()
         locationAuthStatus = clManager.authorizationStatus
+        officialEAAccessoryCount = EAAccessoryManager.shared().connectedAccessories.count
     }
 
     public func startRealLocationPreview() {
@@ -720,6 +752,13 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         let origin = lastKnownRealLocation ?? cachedCLCoord
         let jumpMeters = origin?.distance(to: coordinate) ?? 0.0
         let needsSevenStep = steppedTransitionEnabled && (origin != nil) && jumpMeters > R6X9StepTransitionDriver.longJumpThresholdMeters
+        _ = advanceSessionGeneration()
+        officialEAAccessoryCount = EAAccessoryManager.shared().connectedAccessories.count
+        accessoryConnectionState = .connecting
+        locationSourceState = .noValidSource
+        lastTransmittedCoordinate = nil
+        isRecoveryAttemptInFlight = false
+        loggedRecoveryHaltedNoAccessory = false
         lastLoggedCLProduced = nil
         lastLoggedCLSimulated = nil
         lastLoggedCLCallbackAt = 0
@@ -730,8 +769,9 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         R6X9DiscordLogger.shared.log(
             .iap2,
             String(
-                format: "startSimulation | auth=%d | origin=%@ | target=%@ | dist=%.1fkm | sevenStep=%@",
+                format: "startSimulation | auth=%d | eaConnectedAccessories=%d | origin=%@ | target=%@ | dist=%.1fkm | sevenStep=%@",
                 clManager.authorizationStatus.rawValue,
+                officialEAAccessoryCount,
                 origin?.formattedString ?? "none",
                 coordinate.formattedString,
                 jumpMeters / 1000.0,
@@ -774,6 +814,24 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                     self.lastSuccessfulTransmissionAt = txAt
                 }
 
+                // Strict honest AccessoryConnectionState transitions
+                if snap.sessionState == "fatal" || (!snap.isRunning && snap.lastError != nil) {
+                    self.accessoryConnectionState = .error
+                } else if !snap.isRunning || snap.sessionState == "location_stopped" || snap.sessionState == "reconnecting" {
+                    self.accessoryConnectionState = .disconnected
+                    if self.isRecoveryAttemptInFlight {
+                        self.isRecoveryAttemptInFlight = false
+                        self.pendingAttemptOutcomeCheck = nil
+                        self.nudgeTask?.cancel()
+                        self.nudgeTask = nil
+                    }
+                } else if snap.authenticated && snap.identified && !snap.activeSentences.isEmpty {
+                    self.accessoryConnectionState = .connected
+                    self.loggedRecoveryHaltedNoAccessory = false
+                } else {
+                    self.accessoryConnectionState = .connecting
+                }
+
                 if snap.authenticated {
                     self.linkState = snap.activeSentences.isEmpty ? .identifying : .streaming
                     self.authTimeoutTask?.cancel()
@@ -790,6 +848,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                     self.status = .error
                     self.statusDetail = err
                     self.linkState = .disconnected
+                    self.accessoryConnectionState = .error
                     self.authTimeoutTask?.cancel()
                     self.authTimeoutTask = nil
                     if let cont = self.pendingAuthContinuation {
@@ -807,6 +866,8 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                 self.isFastBursting = isBurst
                 self.framesSent = totalAck
                 self.lastSuccessfulTransmissionAt = txDate
+                // Track last transmitted coordinate strictly separate from CoreLocation's lastReceivedCoordinate
+                self.lastTransmittedCoordinate = self.activeSession?.currentEmittedCoordinate()
                 R6X9DiscordLogger.shared.recordNMEAFrame(
                     totalFrames: totalAck,
                     isProducedByAccessory: self.isProducedByAccessory,
@@ -838,12 +899,19 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                 guard let self, self.activeSession?.sessionID == session.sessionID else { return }
                 R6X9DiscordLogger.shared.log(
                     .iap2,
-                    "AccessoryLocationManager: received 0xFFFC StopLocationInformation while active | framesSent=\(self.framesSent)",
+                    "AccessoryLocationManager: received 0xFFFC StopLocationInformation while active | framesSent=\(self.framesSent) — halting HoldRecovery",
                     urgent: true
                 )
+                self.accessoryConnectionState = .disconnected
+                self.isSubscribedByLocationd = false
                 self.isAdoptedByLocationd = false
+                self.nudgeTask?.cancel()
+                self.nudgeTask = nil
+                self.isRecoveryAttemptInFlight = false
+                self.pendingAttemptOutcomeCheck = nil
+                self.consecutiveSnapbackReadings = 0
+                self.holdRecoveryState = .noValidSource(reason: "accessory_location_stopped")
                 self.activeSession?.markCoreLocationConfirmed(false)
-                self.nudgeCoreLocation(renewSession: true)
             }
         }
 
@@ -1055,8 +1123,12 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         status = .idle
         linkState = .disconnected
         statusDetail = "Virtual MFi/iAP2 Standby"
+        _ = advanceSessionGeneration()
         isAuthenticated = false
         isSubscribedByLocationd = false
+        accessoryConnectionState = isMFiReady ? .disconnected : .unavailable
+        locationSourceState = .noValidSource
+        lastTransmittedCoordinate = nil
         accessorySessionState = "idle"
         lastSuccessfulTransmissionAt = nil
         accessoryReconnectCount = 0
@@ -1065,6 +1137,8 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         convergenceDistanceMeters = nil
         holdRecoveryState = .idle
         loggedHoldRecoveryExhausted = false
+        loggedRecoveryHaltedNoAccessory = false
+        isRecoveryAttemptInFlight = false
         pendingAttemptOutcomeCheck = nil
         resetDeadReckoningTracker()
         R6X9DiscordLogger.shared.log(.iap2, "Virtual MFi GPS STOPPED | frames=\(framesSent)")
@@ -1147,6 +1221,8 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             clManager.requestAlwaysAuthorization()
         }
         if auth == .authorizedAlways || auth == .authorizedWhenInUse {
+            guard !isLocationMonitorActive else { return }
+            isLocationMonitorActive = true
             clManager.allowsBackgroundLocationUpdates = true
             clManager.pausesLocationUpdatesAutomatically = false
             clManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
@@ -1163,7 +1239,10 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             startLocationMonitoring()
             return
         }
-        guard !isTransitioning else { return }
+        guard !isTransitioning, accessoryConnectionState == .connected else {
+            isRecoveryAttemptInFlight = false
+            return
+        }
         if renewSession, !isProducedByAccessory, #available(iOS 17.0, *), UIApplication.shared.applicationState != .background {
             (backgroundActivitySession as? CLBackgroundActivitySession)?.invalidate()
             backgroundActivitySession = CLBackgroundActivitySession()
@@ -1171,6 +1250,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         clManager.desiredAccuracy = kCLLocationAccuracyBest
         nudgeTask?.cancel()
         nudgeTask = Task { @MainActor [weak self] in
+            defer { self?.isRecoveryAttemptInFlight = false }
             try? await Task.sleep(nanoseconds: 120_000_000)
             guard !Task.isCancelled, let self, self.isSimulating else { return }
             self.clManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
@@ -1181,6 +1261,8 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     private func resetRecoveryBudgetForNewTarget() {
         recoveryAttemptsForCurrentTarget = 0
         loggedHoldRecoveryExhausted = false
+        loggedRecoveryHaltedNoAccessory = false
+        isRecoveryAttemptInFlight = false
         pendingAttemptOutcomeCheck = nil
         holdRecoveryState = .idle
         lastSnapbackRecoveryAt = 0
@@ -1191,6 +1273,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     }
 
     private func stopLocationMonitoring() {
+        isLocationMonitorActive = false
         clManager.stopUpdatingLocation()
         clManager.allowsBackgroundLocationUpdates = false
         if #available(iOS 17.0, *) {
@@ -1216,7 +1299,10 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         lastAccessoryReportedCoord = nil
     }
 
-    private func evaluateConvergence(with location: CLLocation, batchCount: Int = 1) {
+    private func evaluateConvergence(with location: CLLocation, batchCount: Int = 1, generation: UInt64? = nil) {
+        if let generation, isSimulating && generation != currentSessionGeneration() {
+            return
+        }
         let now = ProcessInfo.processInfo.systemUptime
         lastLocationCallbackAt = now
         lastLocationCallbackTimestamp = location.timestamp
@@ -1224,10 +1310,30 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         lastLocationVerticalAccuracy = location.verticalAccuracy
         locationCallbackCount &+= 1
         systemReportedLocation = location
+
+        // Reject invalid or severely stale CoreLocation fixes — never drive HoldRecovery off bad data.
+        let fixAgeSeconds = abs(location.timestamp.timeIntervalSinceNow)
+        if location.horizontalAccuracy < 0 || fixAgeSeconds > 15.0 {
+            locationSourceState = .noValidSource
+            isAdoptedByLocationd = false
+            isProducedByAccessory = false
+            isSimulatedBySoftware = false
+            activeSession?.markCoreLocationConfirmed(false)
+            if isSimulating {
+                holdRecoveryState = .noValidSource(reason: location.horizontalAccuracy < 0 ? "invalid_hAcc" : "stale_fix")
+                R6X9DiscordLogger.shared.logCoreLocationCallback(
+                    String(format: "CL callback #%llu INVALID/STALE ignored | hAcc=%.1fm age=%.1fs", locationCallbackCount, location.horizontalAccuracy, fixAgeSeconds)
+                )
+            }
+            return
+        }
+
         let produced = location.sourceInformation?.isProducedByAccessory ?? false
         let simulated = location.sourceInformation?.isSimulatedBySoftware ?? false
         isProducedByAccessory = produced
         isSimulatedBySoftware = simulated
+        lastReceivedCoordinate = R6X9Coordinate(location.coordinate, altitude: location.altitude)
+        locationSourceState = produced ? .accessoryAccepted : (simulated ? .simulatedSoftware : .systemFallback)
 
         if !produced && !simulated {
             let real = R6X9Coordinate(location.coordinate, altitude: location.altitude)
@@ -1388,6 +1494,29 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         now: TimeInterval,
         sampleOrigin: String
     ) {
+        // 0. Never run HoldRecovery if accessory session is disconnected/unavailable/error.
+        guard accessoryConnectionState == .connected && isSubscribedByLocationd else {
+            consecutiveSnapbackReadings = 0
+            isRecoveryAttemptInFlight = false
+            pendingAttemptOutcomeCheck = nil
+            let reason = "accessory_\(accessoryConnectionState.rawValue)"
+            holdRecoveryState = .noValidSource(reason: reason)
+            if !loggedRecoveryHaltedNoAccessory {
+                loggedRecoveryHaltedNoAccessory = true
+                R6X9DiscordLogger.shared.log(
+                    .iap2,
+                    "HoldRecovery HALTED | reason=\(reason) | sub=\(isSubscribedByLocationd) (no active accessory session)"
+                )
+            }
+            return
+        }
+        loggedRecoveryHaltedNoAccessory = false
+
+        // 1. Prevent overlapping HoldRecovery attempts.
+        guard !isRecoveryAttemptInFlight else {
+            return
+        }
+
         // 2. Disable Anti-Snapback for 12s after 7-step Task finishes
         if lastStepCompletedAt > 0 {
             let elapsed = now - lastStepCompletedAt
@@ -1434,10 +1563,11 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             R6X9DiscordLogger.shared.log(
                 .iap2,
                 String(
-                    format: "HoldRecovery sample %d/%d | origin=%@ | Δ=%.1fm",
+                    format: "HoldRecovery sample %d/%d | origin=%@ | src=%@ | Δ=%.1fm",
                     consecutiveSnapbackReadings,
                     Self.requiredConsecutiveSnapbackReadings,
                     sampleOrigin,
+                    locationSourceState.rawValue,
                     deltaToFinal
                 )
             )
@@ -1459,19 +1589,20 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         lastSnapbackRecoveryAt = now
         recoveryAttemptsForCurrentTarget = nextAttempt
         pendingAttemptOutcomeCheck = recoveryAttemptsForCurrentTarget
+        isRecoveryAttemptInFlight = true
         holdRecoveryState = .recovering(
             attempt: recoveryAttemptsForCurrentTarget,
             maxAttempts: Self.maxRecoveryAttemptsPerTarget
         )
 
+        let attemptReason = "\(triggerCount)/\(Self.requiredConsecutiveSnapbackReadings)_consecutive_\(locationSourceState.rawValue)_delta_\(Int(deltaToFinal))m"
         R6X9DiscordLogger.shared.log(
             .iap2,
             String(
-                format: "Anti-Snapback HoldRecovery (attempt %d/%d | %d/%d false | origin=%@ | cooldown=%.0fs | delta=%.1fm) | holding target=%@",
+                format: "Anti-Snapback HoldRecovery (attempt %d/%d | reason=%@ | origin=%@ | cooldown=%.0fs | delta=%.1fm) | holding target=%@",
                 recoveryAttemptsForCurrentTarget,
                 Self.maxRecoveryAttemptsPerTarget,
-                triggerCount,
-                Self.requiredConsecutiveSnapbackReadings,
+                attemptReason,
                 sampleOrigin,
                 cooldown,
                 deltaToFinal,
@@ -1503,7 +1634,10 @@ extension AccessoryLocationManager: CLLocationManagerDelegate {
             let flags = locations.map { ($0.sourceInformation?.isProducedByAccessory ?? false) ? "acc" : "sys" }.joined(separator: ",")
             R6X9DiscordLogger.shared.logCoreLocationCallback("CL batch (\(batchCount)) mixed sources: [\(flags)]", urgent: true)
         }
-        Task { @MainActor [weak self] in self?.evaluateConvergence(with: latest, batchCount: batchCount) }
+        let capturedGeneration = currentSessionGeneration()
+        Task { @MainActor [weak self] in
+            self?.evaluateConvergence(with: latest, batchCount: batchCount, generation: capturedGeneration)
+        }
     }
 
     public nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {

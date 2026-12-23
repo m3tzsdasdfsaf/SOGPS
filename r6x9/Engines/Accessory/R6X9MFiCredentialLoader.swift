@@ -30,7 +30,7 @@ public final class R6X9MFiCredentialLoader: @unchecked Sendable {
             let keyData = try Data(contentsOf: keyURL)
             let created = try RLMFiSigner(certificateData: certData, privateKeyData: keyData)
             self.signer = created
-            self.statusSummary = "MFi-v3 Ready (\(created.leafSubjectSummary))"
+            self.statusSummary = "Local MFi identity loaded (\(created.leafSubjectSummary)) — unverified until iOS session auth"
         } catch {
             self.signer = nil
             self.statusSummary = "MFi load error: \(error.localizedDescription)"

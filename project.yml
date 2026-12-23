@@ -48,6 +48,7 @@ targets:
       - target: r6x9Tunnel
         embed: true
       - sdk: CoreBluetooth.framework
+      - sdk: ExternalAccessory.framework
       - sdk: MapKit.framework
       - sdk: CoreLocation.framework
       - sdk: Network.framework
