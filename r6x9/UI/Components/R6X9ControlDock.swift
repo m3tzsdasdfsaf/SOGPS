@@ -7,7 +7,8 @@ import SwiftUI
 import UIKit
 
 /// Dark & Minimalist control dock with live telemetry, pending-pin confirm flow,
-/// stepped-transition progress, Joystick speed/cruise controls, and A->B travel panel.
+/// stepped-transition progress, Joystick speed/cruise controls, A->B travel panel,
+/// and one-tap automatic VPN + Virtual MFi start/stop.
 public struct R6X9ControlDock: View {
     @EnvironmentObject private var appState: R6X9AppState
     @EnvironmentObject private var loc: R6X9Localization
@@ -30,7 +31,7 @@ public struct R6X9ControlDock: View {
     }
 
     private var isConnecting: Bool {
-        appState.deviceEngine.status == .connecting || appState.accessoryManager.status == .connecting
+        appState.isConnectingOrPreparing
     }
 
     private var displayCoordinate: R6X9Coordinate {
@@ -39,7 +40,7 @@ public struct R6X9ControlDock: View {
 
     public var body: some View {
         VStack(spacing: 10) {
-            // Contextual banners
+            // Contextual banners (no VPN-required prompt, no manual Location Services prompt)
             if let message = appState.statusBannerMessage {
                 statusBanner(icon: "exclamationmark.triangle.fill", color: R6X9Theme.statusWarning, text: message) {
                     appState.statusBannerMessage = nil
@@ -67,22 +68,7 @@ public struct R6X9ControlDock: View {
                 .padding(.horizontal, 11)
                 .padding(.vertical, 8)
                 .background(R6X9Theme.accent.opacity(0.24), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(R6X9Theme.accentBright.opacity(0.6), lineWidth: 0.9))
-            } else if appState.isUsingAccessoryEngine && appState.isSimulating && appState.accessoryManager.needsLocationRefreshHint {
-                locationRefreshBar
-            } else if !appState.isUsingAccessoryEngine && !appState.isSimulating && appState.tunnelManager.connectionState != .connected {
-                HStack(spacing: 7) {
-                    Image(systemName: "shield.lefthalf.filled")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(R6X9Theme.accentBright)
-                    Text(loc.t(.vpnRequiredHint))
-                        .font(.system(size: 11, weight: .medium, design: .rounded))
-                        .foregroundStyle(.white.opacity(0.75))
-                    Spacer()
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6.5)
-                .background(R6X9Theme.surfaceElevated.opacity(0.65), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(R6X9Theme.accentBright.opacity(0.6), lineWidth: 0.85))
             }
 
             // Mode-specific inline panel (Two-Point Trip OR Joystick Controls)
@@ -101,17 +87,17 @@ public struct R6X9ControlDock: View {
                     R6X9Theme.hapticLight()
                     onCopyCoordinate?()
                 } label: {
-                    HStack(spacing: 9) {
+                    HStack(spacing: 10) {
                         ZStack {
                             Circle()
                                 .fill((appState.pendingCoordinate != nil ? R6X9Theme.statusWarning : (appState.isSimulating ? R6X9Theme.statusActive : R6X9Theme.accentBright)).opacity(0.16))
-                                .frame(width: 32, height: 32)
+                                .frame(width: 34, height: 34)
                             Image(systemName: appState.isSimulating ? "dot.radiowaves.left.and.right" : "mappin.circle.fill")
-                                .font(.system(size: 14, weight: .bold))
+                                .font(.system(size: 14.5, weight: .bold))
                                 .foregroundStyle(appState.pendingCoordinate != nil ? R6X9Theme.statusWarning : (appState.isSimulating ? R6X9Theme.statusActive : R6X9Theme.accentBright))
                         }
 
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: 2.5) {
                             HStack(spacing: 6) {
                                 Text(appState.pendingCoordinate != nil ? loc.t(.pendingPinHint) : (appState.isSimulating ? loc.t(.activeLocation) : loc.t(.targetPin)))
                                     .font(.system(size: 10, weight: .bold, design: .rounded))
@@ -124,12 +110,12 @@ public struct R6X9ControlDock: View {
                             }
                             HStack(spacing: 5) {
                                 Text(displayCoordinate.formattedString)
-                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
                                     .foregroundStyle(.white)
                                     .environment(\.layoutDirection, .leftToRight)
                                 Image(systemName: "doc.on.doc")
                                     .font(.system(size: 9.5, weight: .semibold))
-                                    .foregroundStyle(.white.opacity(0.4))
+                                    .foregroundStyle(.white.opacity(0.42))
                             }
                         }
                     }
@@ -148,7 +134,7 @@ public struct R6X9ControlDock: View {
                         .foregroundStyle(.white.opacity(0.92))
                         .frame(width: 34, height: 34)
                         .background(R6X9Theme.surfaceElevated, in: Circle())
-                        .overlay(Circle().strokeBorder(R6X9Theme.border, lineWidth: 0.9))
+                        .overlay(Circle().strokeBorder(R6X9Theme.border, lineWidth: 0.75))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(loc.t(.centerOnPin))
@@ -194,7 +180,7 @@ public struct R6X9ControlDock: View {
                 }
             }
 
-            // Primary Start / Stop CTA
+            // Primary Start / Stop CTA (automatically handles r6x9Tunnel + Virtual MFi)
             Button {
                 guard !isConnecting else { return }
                 R6X9Theme.hapticMedium()
@@ -208,25 +194,25 @@ public struct R6X9ControlDock: View {
                         Text(loc.t(.connectingLabel))
                             .font(.system(size: 14.5, weight: .bold, design: .rounded))
                     } else {
-                        Image(systemName: appState.isSimulating ? "stop.fill" : "play.fill")
-                            .font(.system(size: 13.5, weight: .bold))
+                        Image(systemName: appState.isSimulating ? "stop.fill" : "location.north.circle.fill")
+                            .font(.system(size: 14, weight: .bold))
                         Text(appState.isSimulating ? loc.t(.stopSimulation) : loc.t(.startSimulation))
                             .font(.system(size: 14.5, weight: .bold, design: .rounded))
                     }
                 }
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 13.5)
+                .padding(.vertical, 14)
                 .background(
                     RoundedRectangle(cornerRadius: 15, style: .continuous)
                         .fill(appState.isSimulating ? R6X9Theme.dangerGradient : R6X9Theme.primaryGradient)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 15, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.9)
+                        .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.85)
                 )
                 .shadow(
-                    color: (appState.isSimulating ? R6X9Theme.statusDanger : R6X9Theme.accent).opacity(0.38),
+                    color: (appState.isSimulating ? R6X9Theme.statusDanger : R6X9Theme.accent).opacity(0.36),
                     radius: 12,
                     y: 4
                 )
@@ -262,7 +248,7 @@ public struct R6X9ControlDock: View {
         .padding(.horizontal, 11)
         .padding(.vertical, 8)
         .background(R6X9Theme.surfaceElevated.opacity(0.95), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(color.opacity(0.4), lineWidth: 0.9))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(color.opacity(0.4), lineWidth: 0.85))
     }
 
     private func pendingPinBar(_ pending: R6X9Coordinate) -> some View {
@@ -277,6 +263,7 @@ public struct R6X9ControlDock: View {
                 .environment(\.layoutDirection, .leftToRight)
             Spacer()
             Button {
+                R6X9Theme.hapticLight()
                 appState.cancelPendingCoordinate()
             } label: {
                 Image(systemName: "xmark")
@@ -303,7 +290,7 @@ public struct R6X9ControlDock: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 7.5)
         .background(R6X9Theme.statusWarning.opacity(0.14), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(R6X9Theme.statusWarning.opacity(0.45), lineWidth: 0.9))
+        .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(R6X9Theme.statusWarning.opacity(0.45), lineWidth: 0.85))
     }
 
     private func stepTransitionBar(_ step: R6X9StepTransitionProgress) -> some View {
@@ -323,37 +310,7 @@ public struct R6X9ControlDock: View {
         .padding(.horizontal, 11)
         .padding(.vertical, 8)
         .background(R6X9Theme.surfaceElevated.opacity(0.9), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(R6X9Theme.statusInfo.opacity(0.35), lineWidth: 0.9))
-    }
-
-    private var locationRefreshBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "arrow.clockwise.circle.fill")
-                .font(.system(size: 14))
-                .foregroundStyle(R6X9Theme.statusWarning)
-            Text(loc.t(.refreshLocationHint))
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(.white.opacity(0.86))
-                .lineLimit(2)
-            Spacer(minLength: 4)
-            Button {
-                R6X9Theme.hapticLight()
-                appState.accessoryManager.triggerLocationNudge()
-                appState.openLocationServicesSettings()
-            } label: {
-                Text(loc.t(.refreshLocationButton))
-                    .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                    .foregroundStyle(.black)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5.5)
-                    .background(R6X9Theme.statusWarning, in: Capsule())
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(R6X9Theme.statusWarning.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(R6X9Theme.statusWarning.opacity(0.4), lineWidth: 0.9))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(R6X9Theme.statusInfo.opacity(0.35), lineWidth: 0.85))
     }
 
     private var joystickControlBar: some View {
@@ -394,7 +351,7 @@ public struct R6X9ControlDock: View {
                         joy.isCruiseLocked ? R6X9Theme.statusActive : R6X9Theme.surface,
                         in: Capsule()
                     )
-                    .overlay(Capsule().strokeBorder(joy.isCruiseLocked ? R6X9Theme.statusActive : R6X9Theme.border, lineWidth: 0.9))
+                    .overlay(Capsule().strokeBorder(joy.isCruiseLocked ? R6X9Theme.statusActive : R6X9Theme.border, lineWidth: 0.85))
                 }
                 .buttonStyle(.plain)
             }
@@ -407,7 +364,7 @@ public struct R6X9ControlDock: View {
         }
         .padding(10)
         .background(R6X9Theme.surfaceElevated.opacity(0.85), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(R6X9Theme.border, lineWidth: 0.9))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(R6X9Theme.border, lineWidth: 0.85))
     }
 
     private func dockPillButton(
@@ -443,7 +400,7 @@ public struct R6X9ControlDock: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(highlighted ? R6X9Theme.accentBright : R6X9Theme.border, lineWidth: 0.9)
+                    .strokeBorder(highlighted ? R6X9Theme.accentBright : R6X9Theme.border, lineWidth: 0.8)
             )
             .contentShape(Rectangle())
         }
@@ -489,6 +446,7 @@ public struct R6X9ControlDock: View {
                 Spacer()
 
                 Button {
+                    R6X9Theme.hapticLight()
                     appState.clearDestination()
                 } label: {
                     HStack(spacing: 3) {
@@ -518,7 +476,7 @@ public struct R6X9ControlDock: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 7.5)
                         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(selected ? R6X9Theme.accent : R6X9Theme.surface))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(selected ? R6X9Theme.accentBright : R6X9Theme.border, lineWidth: 0.9))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(selected ? R6X9Theme.accentBright : R6X9Theme.border, lineWidth: 0.85))
                     }
                     .buttonStyle(.plain)
                 }
@@ -540,7 +498,7 @@ public struct R6X9ControlDock: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6.5)
                         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(selected ? R6X9Theme.accent.opacity(0.85) : R6X9Theme.surface))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(selected ? R6X9Theme.accentBright : R6X9Theme.border, lineWidth: 0.9))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(selected ? R6X9Theme.accentBright : R6X9Theme.border, lineWidth: 0.85))
                     }
                     .buttonStyle(.plain)
                 }
@@ -571,7 +529,7 @@ public struct R6X9ControlDock: View {
         }
         .padding(10.5)
         .background(R6X9Theme.surfaceElevated.opacity(0.86), in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(R6X9Theme.accentBright.opacity(0.38), lineWidth: 0.9))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(R6X9Theme.accentBright.opacity(0.38), lineWidth: 0.85))
     }
 
     private func vehicleTitle(_ v: R6X9VehicleType) -> String {

@@ -8,27 +8,20 @@ import CoreLocation
 import Foundation
 import MapKit
 import SwiftUI
-import UIKit
 
-/// Central `@MainActor` coordinator for `r6x9` connecting:
-/// - Virtual MFi-v3 / iAP2 External GPS Engine (`AccessoryLocationManager` — `isProducedByAccessory = true`)
-/// - On-Device RemotePairing + RSD/DVT Engine (`DeviceLocationEngine` / `r6x9RustCore`)
-/// - `r6x9Tunnel` (optional Anti-Snapback VPN & loopback)
-/// - Smart sources: Static Pin, Realistic A→B Route, 360° Joystick, Random Jitter, Scheduled, GPX
+/// Central `@MainActor` coordinator for `r6x9`.
+///
+/// Uses Virtual MFi-v3 / iAP2 (`AccessoryLocationManager`) exclusively and automatically
+/// manages `r6x9Tunnel` anti-snapback DNS/IP shielding in the background on Start/Stop.
 @MainActor
 public final class R6X9AppState: ObservableObject {
     private enum PrefKeys {
-        static let selectedEngine = "r6x9.pref.selectedEngine"
         static let steppedTransition = "r6x9.pref.steppedTransition"
         static let stepDistanceKm = "r6x9.pref.stepDistanceKm"
         static let microJitter = "r6x9.pref.microJitter"
     }
 
-    @Published public var selectedEngine: R6X9EngineType {
-        didSet {
-            UserDefaults.standard.set(selectedEngine.rawValue, forKey: PrefKeys.selectedEngine)
-        }
-    }
+    public let selectedEngine: R6X9EngineType = .virtualAccessory
     @Published public var selectedSourceMode: R6X9SourceMode = .staticPoint
     @Published public var targetCoordinate: R6X9Coordinate
     @Published public var activeCoordinate: R6X9Coordinate
@@ -36,6 +29,7 @@ public final class R6X9AppState: ObservableObject {
     @Published public var destinationCoordinate: R6X9Coordinate?
     @Published public var isPickingDestination: Bool = false
     @Published public var isSimulating: Bool = false
+    @Published public var isPreparingSimulation: Bool = false
     @Published public var statusBannerMessage: String?
     @Published public var isWaypointDropMode: Bool = false
 
@@ -68,7 +62,7 @@ public final class R6X9AppState: ObservableObject {
     public let randomMovement: R6X9RandomMovement
     public let scheduleManager: R6X9ScheduleManager
     public let savedLocations: R6X9SavedLocationsStore
-    public let bluetoothManager: R6X9BluetoothManager
+    public lazy var bluetoothManager: R6X9BluetoothManager = R6X9BluetoothManager()
 
     private var cancellables = Set<AnyCancellable>()
 
@@ -96,41 +90,28 @@ public final class R6X9AppState: ObservableObject {
         accMgr.stepDistanceKm = stepKm
         accMgr.microJitterEnabled = jitter
 
-        if let savedRaw = defaults.string(forKey: PrefKeys.selectedEngine),
-           let savedEngine = R6X9EngineType(rawValue: savedRaw) {
-            self.selectedEngine = (savedEngine == .virtualAccessory && !accMgr.isMFiReady) ? .onDevicePairing : savedEngine
-        } else {
-            self.selectedEngine = accMgr.isMFiReady ? .virtualAccessory : .onDevicePairing
-        }
-
         self.routeEngine = R6X9RouteEngine()
         self.joystickDriver = R6X9JoystickDriver(initialCoordinate: initial)
         self.randomMovement = R6X9RandomMovement(anchor: initial)
         self.scheduleManager = R6X9ScheduleManager()
         self.savedLocations = R6X9SavedLocationsStore()
-        self.bluetoothManager = R6X9BluetoothManager()
 
         bindCoordinateSources()
         forwardChildPublishers()
 
         R6X9DiscordLogger.shared.log(
             .app,
-            "r6x9 launched | engine=\(selectedEngine.rawValue) | mfiReady=\(accMgr.isMFiReady)",
+            "r6x9 launched | engine=VirtualMFi | mfiReady=\(accMgr.isMFiReady)",
             urgent: true
         )
     }
 
     public var currentEngine: R6X9LocationEngineProtocol {
-        switch selectedEngine {
-        case .onDevicePairing:
-            return deviceEngine
-        case .virtualAccessory:
-            return accessoryManager
-        }
+        accessoryManager
     }
 
-    public var isUsingAccessoryEngine: Bool {
-        selectedEngine == .virtualAccessory
+    public var isConnectingOrPreparing: Bool {
+        isPreparingSimulation || accessoryManager.status == .connecting
     }
 
     public var distanceFromRealLocationMeters: Double? {
@@ -167,7 +148,6 @@ public final class R6X9AppState: ObservableObject {
             return
         }
 
-        // Pending Pin flow: browsing the map while running previews the pin until confirmed.
         if isSimulating && deferIfSimulating && selectedSourceMode == .staticPoint {
             pendingCoordinate = r6x9Coord
             return
@@ -187,7 +167,8 @@ public final class R6X9AppState: ObservableObject {
         }
 
         if isSimulating {
-            currentEngine.updateTarget(
+            ensureTunnelInBackgroundIfNeeded()
+            accessoryManager.updateTarget(
                 r6x9Coord,
                 speedMetersPerSecond: 0.0,
                 headingDegrees: 0.0,
@@ -205,7 +186,8 @@ public final class R6X9AppState: ObservableObject {
         randomMovement.updateAnchor(pending)
         joystickDriver.syncAnchor(pending)
         if isSimulating {
-            currentEngine.updateTarget(
+            ensureTunnelInBackgroundIfNeeded()
+            accessoryManager.updateTarget(
                 pending,
                 speedMetersPerSecond: 0.0,
                 headingDegrees: 0.0,
@@ -227,7 +209,8 @@ public final class R6X9AppState: ObservableObject {
         randomMovement.updateAnchor(coord)
         joystickDriver.syncAnchor(coord)
         if isSimulating {
-            currentEngine.updateTarget(coord, speedMetersPerSecond: 0.0, headingDegrees: 0.0, fastSwitch: true)
+            ensureTunnelInBackgroundIfNeeded()
+            accessoryManager.updateTarget(coord, speedMetersPerSecond: 0.0, headingDegrees: 0.0, fastSwitch: true)
         }
     }
 
@@ -236,7 +219,6 @@ public final class R6X9AppState: ObservableObject {
     public func beginPickingDestination() {
         pendingCoordinate = nil
         isPickingDestination = true
-        R6X9DiscordLogger.shared.log(.ui, "Entered pick-destination mode (Point B)")
     }
 
     public func cancelPickingDestination() {
@@ -249,7 +231,6 @@ public final class R6X9AppState: ObservableObject {
         isPickingDestination = false
         pendingCoordinate = nil
         selectedSourceMode = .routePlayback
-        R6X9DiscordLogger.shared.log(.ui, "Destination Point B set: \(dest.formattedString)")
 
         let start = activeCoordinate
         Task { [weak self] in
@@ -268,7 +249,6 @@ public final class R6X9AppState: ObservableObject {
         if selectedSourceMode == .routePlayback {
             selectedSourceMode = .staticPoint
         }
-        R6X9DiscordLogger.shared.log(.ui, "Cleared two-point trip destination")
     }
 
     public func selectVehicle(_ vehicle: R6X9VehicleType) {
@@ -313,25 +293,6 @@ public final class R6X9AppState: ObservableObject {
         return true
     }
 
-    public func openLocationServicesSettings() {
-        if let url = URL(string: UIApplication.openSettingsURLString) {
-            UIApplication.shared.open(url)
-        }
-    }
-
-    public func switchEngine(to newEngine: R6X9EngineType) async {
-        guard newEngine != selectedEngine else { return }
-        let wasSimulating = isSimulating
-        if wasSimulating {
-            await stopSimulation()
-        }
-        selectedEngine = newEngine
-        statusBannerMessage = nil
-        if wasSimulating {
-            await startSimulation()
-        }
-    }
-
     public func switchSourceMode(to newMode: R6X9SourceMode) {
         guard newMode != selectedSourceMode else { return }
         stopAllCoordinateSources()
@@ -348,6 +309,8 @@ public final class R6X9AppState: ObservableObject {
         }
     }
 
+    // MARK: - One-Tap Start / Stop with Automatic Silent r6x9Tunnel Shield
+
     public func toggleSimulation() async {
         if isSimulating {
             await stopSimulation()
@@ -357,53 +320,60 @@ public final class R6X9AppState: ObservableObject {
     }
 
     public func startSimulation() async {
+        guard !isPreparingSimulation else { return }
         statusBannerMessage = nil
+        isPreparingSimulation = true
+        defer { isPreparingSimulation = false }
+
         if let pending = pendingCoordinate {
             targetCoordinate = pending
             activeCoordinate = pending
             pendingCoordinate = nil
         }
 
-        if selectedEngine == .onDevicePairing {
-            backgroundAudio.start()
-            let wasAlreadyConnected = (tunnelManager.connectionState == .connected)
-            let tunnelReady = await tunnelManager.ensureConnected(timeoutSeconds: 4.0)
-            guard tunnelReady else {
-                isSimulating = false
-                backgroundAudio.stop()
-                statusBannerMessage = tunnelManager.lastError ?? R6X9DeviceInteropError.tunnelNotRunning.localizedDescription
-                return
-            }
-            if !wasAlreadyConnected {
-                try? await Task.sleep(nanoseconds: 400_000_000)
+        // 1. Automatically connect r6x9Tunnel silently before MFi starts so Apple Wi-Fi/Cell
+        //    verification domains (gs-loc, gsp*.ls.apple.com) are blocked from the very first packet.
+        if tunnelManager.connectionState != .connected {
+            let tunnelReady = await tunnelManager.ensureConnected(timeoutSeconds: 4.5)
+            if tunnelReady {
+                try? await Task.sleep(nanoseconds: 280_000_000)
             }
         }
 
+        // 2. Start the Virtual MFi-v3 / iAP2 external GPS session seamlessly
         do {
-            try await currentEngine.startSimulation(at: activeCoordinate)
+            try await accessoryManager.startSimulation(at: activeCoordinate)
             isSimulating = true
             startActiveCoordinateSource()
         } catch {
             isSimulating = false
-            backgroundAudio.stop()
+            tunnelManager.stopTunnel()
             statusBannerMessage = error.localizedDescription
-            R6X9DiscordLogger.shared.logError("startSimulation(\(selectedEngine.rawValue))", error.localizedDescription)
+            R6X9DiscordLogger.shared.logError("startSimulation(VirtualMFi)", error.localizedDescription)
         }
     }
 
     public func stopSimulation() async {
         stopAllCoordinateSources()
         pendingCoordinate = nil
-        await currentEngine.stopSimulation()
+        await accessoryManager.stopSimulation()
         backgroundAudio.stop()
+        tunnelManager.stopTunnel()
         isSimulating = false
+    }
+
+    private func ensureTunnelInBackgroundIfNeeded() {
+        guard tunnelManager.connectionState != .connected else { return }
+        Task { [weak self] in
+            _ = await self?.tunnelManager.ensureConnected(timeoutSeconds: 4.0)
+        }
     }
 
     private func startActiveCoordinateSource() {
         stopAllCoordinateSources()
         switch selectedSourceMode {
         case .staticPoint:
-            currentEngine.updateTarget(
+            accessoryManager.updateTarget(
                 targetCoordinate,
                 speedMetersPerSecond: 0.0,
                 headingDegrees: 0.0,
@@ -413,7 +383,7 @@ public final class R6X9AppState: ObservableObject {
             if routeEngine.activePath.count >= 2 || routeEngine.waypoints.count >= 2 {
                 routeEngine.start()
             } else {
-                currentEngine.updateTarget(targetCoordinate, speedMetersPerSecond: 0.0, headingDegrees: 0.0, fastSwitch: true)
+                accessoryManager.updateTarget(targetCoordinate, speedMetersPerSecond: 0.0, headingDegrees: 0.0, fastSwitch: true)
             }
         case .joystick:
             joystickDriver.syncAnchor(activeCoordinate)
@@ -441,7 +411,7 @@ public final class R6X9AppState: ObservableObject {
             self.activeCoordinate = update.coordinate
             R6X9SharedDefaults.shared.lastCoordinate = update.coordinate
             if self.isSimulating {
-                self.currentEngine.updateTarget(
+                self.accessoryManager.updateTarget(
                     update.coordinate,
                     speedMetersPerSecond: update.speedMetersPerSecond,
                     headingDegrees: update.headingDegrees,
@@ -458,14 +428,6 @@ public final class R6X9AppState: ObservableObject {
 
     private func forwardChildPublishers() {
         accessoryManager.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
-
-        deviceEngine.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
-
-        deviceEngine.pairing.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
@@ -490,10 +452,6 @@ public final class R6X9AppState: ObservableObject {
             .store(in: &cancellables)
 
         savedLocations.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
-
-        bluetoothManager.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
     }

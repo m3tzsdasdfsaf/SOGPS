@@ -241,6 +241,12 @@ public enum R6X9TextKey {
     case searchSavedPlaceholder
     case distanceFromRealLabel
     case openPairingSetup
+    case quickPasteButton
+    case clipboardInvalidError
+    case mapStyleStandard
+    case mapStyleSatellite
+    case mapStyleHybrid
+    case realLocationLabel
 }
 
 @MainActor
@@ -309,7 +315,7 @@ public final class R6X9Localization: ObservableObject {
         case .clearSearch: return "مسح"
         case .targetPin: return "الموقع المحدد"
         case .activeLocation: return "الموقع النشط"
-        case .startSimulation: return "تشغيل الموقع"
+        case .startSimulation: return "تغيير الموقع"
         case .stopSimulation: return "إيقاف الموقع"
         case .saveLocation: return "حفظ"
         case .savedLocations: return "المحفوظ"
@@ -451,6 +457,12 @@ public final class R6X9Localization: ObservableObject {
         case .searchSavedPlaceholder: return "ابحث في المواقع المحفوظة..."
         case .distanceFromRealLabel: return "المسافة"
         case .openPairingSetup: return "إعداد ملف الاقتران"
+        case .quickPasteButton: return "لصق سريع والانتقال"
+        case .clipboardInvalidError: return "لم يتم العثور على إحداثيات صالحة في الحافظة"
+        case .mapStyleStandard: return "عادي"
+        case .mapStyleSatellite: return "قمر صناعي"
+        case .mapStyleHybrid: return "هجين"
+        case .realLocationLabel: return "موقعك الحقيقي"
         }
     }
 
@@ -481,7 +493,7 @@ public final class R6X9Localization: ObservableObject {
         case .clearSearch: return "Clear"
         case .targetPin: return "SELECTED PIN"
         case .activeLocation: return "ACTIVE LOCATION"
-        case .startSimulation: return "Start Location"
+        case .startSimulation: return "Change Location"
         case .stopSimulation: return "Stop Location"
         case .saveLocation: return "Save"
         case .savedLocations: return "Saved"
@@ -623,6 +635,12 @@ public final class R6X9Localization: ObservableObject {
         case .searchSavedPlaceholder: return "Search saved locations..."
         case .distanceFromRealLabel: return "Distance"
         case .openPairingSetup: return "Pairing File Setup"
+        case .quickPasteButton: return "Quick Paste & Go"
+        case .clipboardInvalidError: return "No valid coordinates found in clipboard"
+        case .mapStyleStandard: return "Standard"
+        case .mapStyleSatellite: return "Satellite"
+        case .mapStyleHybrid: return "Hybrid"
+        case .realLocationLabel: return "Your Location"
         }
     }
 }

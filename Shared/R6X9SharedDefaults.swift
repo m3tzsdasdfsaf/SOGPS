@@ -37,14 +37,25 @@ public final class R6X9SharedDefaults: @unchecked Sendable {
             lock.lock()
             defer { lock.unlock() }
             if let saved = defaults.stringArray(forKey: Keys.blockedDomains), !saved.isEmpty {
-                return saved
+                // Sanitize legacy MapKit tile-blocking entries so Apple Maps tiles always load fast
+                let sanitized = saved.filter { domain in
+                    let lower = domain.lowercased()
+                    return lower != "configuration.ls.apple.com" && !lower.hasPrefix("gspe")
+                }
+                if !sanitized.isEmpty {
+                    return sanitized
+                }
             }
             return R6X9Constants.defaultBlockedDomains
         }
         set {
             lock.lock()
             defer { lock.unlock() }
-            defaults.set(newValue, forKey: Keys.blockedDomains)
+            let sanitized = newValue.filter { domain in
+                let lower = domain.lowercased()
+                return lower != "configuration.ls.apple.com" && !lower.hasPrefix("gspe")
+            }
+            defaults.set(sanitized.isEmpty ? R6X9Constants.defaultBlockedDomains : sanitized, forKey: Keys.blockedDomains)
         }
     }
 

@@ -21,20 +21,19 @@ public struct R6X9StepTransitionProgress: Equatable, Sendable {
     }
 }
 
-/// Thread-safe Great-Circle SLERP interpolator that splits long GPS leaps into smooth
-/// intermediate hops (e.g. every 5–10 km) before settling on the final destination,
-/// reducing the likelihood of iOS `CLNmeaScreener` rejecting sudden long jumps.
+/// Thread-safe Great-Circle SLERP interpolator with NO distance cap (handles local, >15 km,
+/// cross-country, and intercontinental jumps smoothly without triggering Void/RST disconnects).
 public final class R6X9StepTransitionDriver: @unchecked Sendable {
     private let lock = NSLock()
     private var waypoints: [R6X9AccessoryTarget] = []
     private var currentIndex: Int = 0
-    private var stepIntervalSeconds: TimeInterval = 1.0
+    private var stepIntervalSeconds: TimeInterval = 0.45
     private var lastStepAdvanceTime: TimeInterval?
     private var totalDistanceMeters: Double = 0.0
     private var destination: R6X9Coordinate = R6X9Coordinate(latitude: 0, longitude: 0)
     private var active: Bool = false
 
-    private static let maxAdaptiveSteps = 40
+    private static let maxAdaptiveSteps = 32
 
     public init() {}
 
@@ -46,7 +45,7 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
         stepIntervalSeconds: TimeInterval
     ) -> Bool {
         let clampedStep = max(1_000.0, stepDistanceMeters)
-        let clampedInterval = max(0.3, min(10.0, stepIntervalSeconds))
+        let clampedInterval = max(0.25, min(3.0, stepIntervalSeconds))
         let totalDist = origin.distance(to: destination)
         guard totalDist.isFinite, totalDist > clampedStep else {
             cancel()
@@ -67,7 +66,7 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
             if i == stepCount {
                 fraction = 1.0
             } else if useProgressiveRamp {
-                fraction = 0.25 * linearT + 0.75 * (linearT * linearT)
+                fraction = 0.30 * linearT + 0.70 * (linearT * linearT)
             } else {
                 fraction = linearT
             }
@@ -90,8 +89,8 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
             let hopDist = prev.distance(to: nextCoord)
             let bearing = prev.bearing(to: nextCoord)
             let isFinal = (i == stepCount)
-            let rawKnots = (hopDist / max(0.5, clampedInterval)) * 1.9438444924406
-            let speedKnots = isFinal ? 0.0 : min(180.0, max(15.0, rawKnots * 0.05))
+            let rawKnots = (hopDist / max(0.3, clampedInterval)) * 1.9438444924406
+            let speedKnots = isFinal ? 0.0 : min(140.0, max(12.0, rawKnots * 0.04))
 
             generated.append(
                 R6X9AccessoryTarget(

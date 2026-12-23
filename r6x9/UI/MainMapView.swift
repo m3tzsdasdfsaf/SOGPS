@@ -8,6 +8,45 @@ import MapKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+private enum R6X9MapStyleMode: Int, CaseIterable {
+    case standard = 0
+    case satellite = 1
+    case hybrid = 2
+
+    func next() -> R6X9MapStyleMode {
+        let all = Self.allCases
+        return all[(rawValue + 1) % all.count]
+    }
+
+    var iconName: String {
+        switch self {
+        case .standard: return "map.fill"
+        case .satellite: return "globe.americas.fill"
+        case .hybrid: return "square.3.layers.3d.top.filled"
+        }
+    }
+
+    var labelKey: R6X9TextKey {
+        switch self {
+        case .standard: return .mapStyleStandard
+        case .satellite: return .mapStyleSatellite
+        case .hybrid: return .mapStyleHybrid
+        }
+    }
+
+    /// Uses fast `.flat` elevation across all modes so Apple MapKit tiles load rapidly and reliably.
+    var mapStyle: MapStyle {
+        switch self {
+        case .standard:
+            return .standard(elevation: .flat, emphasis: .default, pointsOfInterest: .all, showsTraffic: false)
+        case .satellite:
+            return .imagery(elevation: .flat)
+        case .hybrid:
+            return .hybrid(elevation: .flat)
+        }
+    }
+}
+
 public struct MainMapView: View {
     @EnvironmentObject private var appState: R6X9AppState
     @EnvironmentObject private var loc: R6X9Localization
@@ -16,10 +55,9 @@ public struct MainMapView: View {
     @FocusState private var isSearchFocused: Bool
 
     @State private var cameraPosition: MapCameraPosition
-    @State private var isSatelliteStyle: Bool = false
+    @State private var mapStyleMode: R6X9MapStyleMode = .standard
+    @State private var hasAutoCenteredRealLocation: Bool = false
     @State private var showSettingsSheet: Bool = false
-    @State private var showPairingSetupSheet: Bool = false
-    @State private var showBluetoothSheet: Bool = false
     @State private var showSavedSheet: Bool = false
     @State private var showManualCoordSheet: Bool = false
     @State private var showGPXImporter: Bool = false
@@ -49,6 +87,11 @@ public struct MainMapView: View {
 
             MapReader { proxy in
                 Map(position: $cameraPosition) {
+                    // Show user's real GPS location while simulation is idle
+                    if !appState.isSimulating {
+                        UserAnnotation()
+                    }
+
                     if appState.destinationCoordinate != nil, appState.routeEngine.activePath.count >= 2 {
                         MapPolyline(coordinates: appState.routeEngine.activePath.map(\.clCoordinate))
                             .stroke(
@@ -90,11 +133,7 @@ public struct MainMapView: View {
                         )
                     }
                 }
-                .mapStyle(
-                    isSatelliteStyle
-                        ? .hybrid(elevation: .realistic)
-                        : .standard(elevation: .flat, emphasis: .muted, pointsOfInterest: .all, showsTraffic: false)
-                )
+                .mapStyle(mapStyleMode.mapStyle)
                 .mapControls {
                     MapCompass()
                     MapScaleView()
@@ -126,17 +165,14 @@ public struct MainMapView: View {
 
             // Minimalist Floating HUD
             VStack(spacing: 8) {
-                R6X9TopStatusBar(
-                    showSettingsSheet: $showSettingsSheet,
-                    showPairingSetupSheet: $showPairingSetupSheet
-                )
-                .padding(.horizontal, 12)
-                .padding(.top, 6)
+                R6X9TopStatusBar(showSettingsSheet: $showSettingsSheet)
+                    .padding(.horizontal, 12)
+                    .padding(.top, 6)
 
                 smartSearchBar
                     .padding(.horizontal, 12)
 
-                // Sleek Mode Pill + Floating Right-Side Tool Rail
+                // Sleek Mode Pill + Clean Right-Side Tool Rail (No Bluetooth, No VPN button)
                 HStack(alignment: .top, spacing: 8) {
                     modeSwitcherPill
 
@@ -144,11 +180,22 @@ public struct MainMapView: View {
 
                     VStack(spacing: 8) {
                         R6X9HUDIconButton(
-                            systemName: isSatelliteStyle ? "map.fill" : "globe.americas.fill",
+                            systemName: mapStyleMode.iconName,
                             tint: R6X9Theme.accentBright,
-                            isHighlighted: isSatelliteStyle
+                            isHighlighted: mapStyleMode != .standard
                         ) {
-                            isSatelliteStyle.toggle()
+                            mapStyleMode = mapStyleMode.next()
+                            showToast("\(loc.t(.mapStyle)): \(loc.t(mapStyleMode.labelKey))")
+                        }
+
+                        if !appState.isSimulating {
+                            R6X9HUDIconButton(
+                                systemName: "location.fill",
+                                tint: R6X9Theme.statusInfo,
+                                isHighlighted: appState.accessoryManager.lastKnownRealLocation != nil
+                            ) {
+                                centerOnRealLocation()
+                            }
                         }
 
                         R6X9HUDIconButton(
@@ -156,14 +203,6 @@ public struct MainMapView: View {
                             tint: R6X9Theme.accentBright
                         ) {
                             showManualCoordSheet = true
-                        }
-
-                        R6X9HUDIconButton(
-                            systemName: "wave.3.right",
-                            tint: R6X9Theme.statusActive,
-                            isHighlighted: appState.bluetoothManager.isSpoofEnabled
-                        ) {
-                            showBluetoothSheet = true
                         }
 
                         R6X9HUDIconButton(
@@ -228,7 +267,26 @@ public struct MainMapView: View {
         }
         .onAppear {
             if !appState.isSimulating {
-                appState.accessoryManager.requestOneShotRealLocation()
+                appState.accessoryManager.startRealLocationPreview()
+                if let real = appState.accessoryManager.lastKnownRealLocation, !hasAutoCenteredRealLocation {
+                    hasAutoCenteredRealLocation = true
+                    frameCamera(to: real.clCoordinate, spanDelta: 0.015)
+                }
+            }
+        }
+        .onDisappear {
+            appState.accessoryManager.stopRealLocationPreview()
+        }
+        .onChange(of: appState.accessoryManager.lastKnownRealLocation) { _, newReal in
+            guard let newReal, !appState.isSimulating, !hasAutoCenteredRealLocation else { return }
+            hasAutoCenteredRealLocation = true
+            frameCamera(to: newReal.clCoordinate, spanDelta: 0.015)
+        }
+        .onChange(of: appState.isSimulating) { _, simulating in
+            if simulating {
+                centerOnActiveCoordinate()
+            } else {
+                appState.accessoryManager.startRealLocationPreview()
             }
         }
         .sheet(isPresented: $showSavedSheet) {
@@ -241,28 +299,7 @@ public struct MainMapView: View {
             .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showSettingsSheet) {
-            R6X9TunnelInspectorSheet(onOpenPairingSetup: {
-                showSettingsSheet = false
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                    showPairingSetupSheet = true
-                }
-            })
-            .environmentObject(appState)
-            .environmentObject(loc)
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $showPairingSetupSheet) {
-            R6X9PairingSetupView(isSheetMode: true) {
-                showPairingSetupSheet = false
-            }
-            .environmentObject(appState)
-            .environmentObject(loc)
-            .presentationDetents([.large])
-            .presentationDragIndicator(.visible)
-        }
-        .sheet(isPresented: $showBluetoothSheet) {
-            R6X9BluetoothSheet()
+            R6X9TunnelInspectorSheet()
                 .environmentObject(appState)
                 .environmentObject(loc)
                 .presentationDetents([.medium, .large])
@@ -537,12 +574,22 @@ public struct MainMapView: View {
         }
     }
 
-    private func frameCamera(to coordinate: CLLocationCoordinate2D) {
+    private func centerOnRealLocation() {
+        appState.accessoryManager.startRealLocationPreview()
+        if let real = appState.accessoryManager.lastKnownRealLocation {
+            frameCamera(to: real.clCoordinate, spanDelta: 0.012)
+            showToast(loc.t(.realLocationLabel))
+        } else {
+            appState.accessoryManager.requestOneShotRealLocation()
+        }
+    }
+
+    private func frameCamera(to coordinate: CLLocationCoordinate2D, spanDelta: CLLocationDegrees = 0.02) {
         withAnimation(.easeInOut(duration: 0.35)) {
             cameraPosition = .region(
                 MKCoordinateRegion(
                     center: coordinate,
-                    span: MKCoordinateSpan(latitudeDelta: 0.02, longitudeDelta: 0.02)
+                    span: MKCoordinateSpan(latitudeDelta: spanDelta, longitudeDelta: spanDelta)
                 )
             )
         }
@@ -550,14 +597,7 @@ public struct MainMapView: View {
 
     private func centerOnActiveCoordinate() {
         let target = appState.pendingCoordinate ?? appState.activeCoordinate
-        withAnimation(.easeInOut(duration: 0.35)) {
-            cameraPosition = .region(
-                MKCoordinateRegion(
-                    center: target.clCoordinate,
-                    span: MKCoordinateSpan(latitudeDelta: 0.01, longitudeDelta: 0.01)
-                )
-            )
-        }
+        frameCamera(to: target.clCoordinate, spanDelta: 0.01)
     }
 }
 

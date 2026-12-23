@@ -228,10 +228,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         ]
         settings.ipv4Settings = ipv4
 
-        // Match all unicast DNS queries through virtual DNS 10.7.0.2 -> filtered & forwarded to 8.8.8.8
-        // (mDNS .local uses multicast 224.0.0.251:5353 and is never routed through port 53).
+        // Scope virtual DNS strictly to Apple location verification domains so normal internet
+        // traffic and MapKit tile CDNs resolve natively at full speed without tunnel overhead.
         let dns = NEDNSSettings(servers: [R6X9Constants.tunnelVirtualDNSIP])
-        dns.matchDomains = [""]
+        dns.matchDomains = R6X9Constants.tunnelDNSMatchDomains
         settings.dnsSettings = dns
 
         return settings

@@ -6,22 +6,23 @@
 import SwiftUI
 import UIKit
 
-/// Dark & Minimalist design system blending obsidian translucent glass with crisp semantic tokens.
+/// Dark & Minimalist obsidian-midnight design system (`#000000` / `#091220`) with
+/// crisp `.ultraThinMaterial` glass surfaces, clean contrast, and tactile haptics.
 public enum R6X9Theme {
-    /// Deep obsidian slate background `#0A0D14`
-    public static let background = Color(red: 10.0 / 255.0, green: 13.0 / 255.0, blue: 20.0 / 255.0)
-    /// Minimalist dark card surface `#121722`
-    public static let surface = Color(red: 18.0 / 255.0, green: 23.0 / 255.0, blue: 34.0 / 255.0)
-    /// Elevated interactive surface `#1B2334`
-    public static let surfaceElevated = Color(red: 27.0 / 255.0, green: 35.0 / 255.0, blue: 52.0 / 255.0)
+    /// Deep midnight-black background (`#070B14`)
+    public static let background = Color(red: 7.0 / 255.0, green: 11.0 / 255.0, blue: 20.0 / 255.0)
+    /// Elevated obsidian card surface (`#0E1525`)
+    public static let surface = Color(red: 14.0 / 255.0, green: 21.0 / 255.0, blue: 37.0 / 255.0)
+    /// Interactive dark-glass pill surface (`#162036`)
+    public static let surfaceElevated = Color(red: 22.0 / 255.0, green: 32.0 / 255.0, blue: 54.0 / 255.0)
 
-    /// Refined indigo-violet primary accent (modern dark-minimalist evolution of r6x9)
-    public static let accent = Color(red: 112.0 / 255.0, green: 72.0 / 255.0, blue: 232.0 / 255.0)
-    public static let accentBright = Color(red: 162.0 / 255.0, green: 128.0 / 255.0, blue: 255.0 / 255.0)
-    public static let accentGlow = Color(red: 130.0 / 255.0, green: 92.0 / 255.0, blue: 245.0 / 255.0)
+    /// Crisp luminous indigo-violet accent
+    public static let accent = Color(red: 112.0 / 255.0, green: 72.0 / 255.0, blue: 238.0 / 255.0)
+    public static let accentBright = Color(red: 168.0 / 255.0, green: 135.0 / 255.0, blue: 255.0 / 255.0)
+    public static let accentGlow = Color(red: 132.0 / 255.0, green: 94.0 / 255.0, blue: 248.0 / 255.0)
 
     public static let border = Color.white.opacity(0.11)
-    public static let borderSubtle = Color.white.opacity(0.07)
+    public static let borderSubtle = Color.white.opacity(0.065)
 
     public static let statusActive = Color(red: 46.0 / 255.0, green: 213.0 / 255.0, blue: 115.0 / 255.0)
     public static let statusWarning = Color(red: 255.0 / 255.0, green: 177.0 / 255.0, blue: 66.0 / 255.0)
@@ -30,7 +31,7 @@ public enum R6X9Theme {
 
     public static var primaryGradient: LinearGradient {
         LinearGradient(
-            colors: [accent, Color(red: 142.0 / 255.0, green: 92.0 / 255.0, blue: 252.0 / 255.0)],
+            colors: [accent, Color(red: 144.0 / 255.0, green: 96.0 / 255.0, blue: 255.0 / 255.0)],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
         )
@@ -52,7 +53,7 @@ public enum R6X9Theme {
         )
     }
 
-    // MARK: - Subtle Haptics
+    // MARK: - Tactile Haptics
     public static func hapticLight() {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
@@ -63,6 +64,10 @@ public enum R6X9Theme {
 
     public static func hapticSuccess() {
         UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+
+    public static func hapticError() {
+        UINotificationFeedbackGenerator().notificationOccurred(.error)
     }
 }
 
@@ -77,7 +82,7 @@ public struct R6X9GlassCardModifier: ViewModifier {
                     .fill(.ultraThinMaterial)
                     .overlay(
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .fill(R6X9Theme.surface.opacity(0.76))
+                            .fill(Color.black.opacity(0.46))
                     )
             )
             .overlay(
@@ -85,17 +90,17 @@ public struct R6X9GlassCardModifier: ViewModifier {
                     .strokeBorder(
                         LinearGradient(
                             colors: [
-                                highlightAccent ? R6X9Theme.accentBright.opacity(0.72) : Color.white.opacity(0.16),
-                                Color.white.opacity(0.05)
+                                highlightAccent ? R6X9Theme.accentBright.opacity(0.68) : Color.white.opacity(0.15),
+                                Color.white.opacity(0.04)
                             ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: highlightAccent ? 1.2 : 0.85
+                        lineWidth: highlightAccent ? 1.1 : 0.75
                     )
             )
             .shadow(
-                color: highlightAccent ? R6X9Theme.accent.opacity(0.24) : Color.black.opacity(0.42),
+                color: highlightAccent ? R6X9Theme.accent.opacity(0.22) : Color.black.opacity(0.48),
                 radius: highlightAccent ? 14 : 12,
                 x: 0,
                 y: 6
@@ -109,7 +114,6 @@ public extension View {
     }
 }
 
-/// Smooth pulsing live status indicator dot (inspired by Reloc's HUD telemetry).
 public struct R6X9PulsingDot: View {
     public let color: Color
     public var isPulsing: Bool = true
@@ -140,7 +144,6 @@ public struct R6X9PulsingDot: View {
     }
 }
 
-/// Minimalist 40x40 circular dark-glass map HUD button.
 public struct R6X9HUDIconButton: View {
     public let systemName: String
     public var tint: Color = .white
@@ -175,16 +178,16 @@ public struct R6X9HUDIconButton: View {
                     .background(
                         Circle()
                             .fill(.ultraThinMaterial)
-                            .overlay(Circle().fill(R6X9Theme.surface.opacity(0.78)))
+                            .overlay(Circle().fill(Color.black.opacity(0.48)))
                     )
                     .overlay(
                         Circle()
                             .strokeBorder(
                                 isHighlighted ? tint.opacity(0.75) : Color.white.opacity(0.14),
-                                lineWidth: isHighlighted ? 1.2 : 0.85
+                                lineWidth: isHighlighted ? 1.15 : 0.75
                             )
                     )
-                    .shadow(color: Color.black.opacity(0.38), radius: 8, y: 4)
+                    .shadow(color: Color.black.opacity(0.45), radius: 8, y: 4)
 
                 if let badgeText {
                     Text(badgeText)
@@ -202,7 +205,6 @@ public struct R6X9HUDIconButton: View {
     }
 }
 
-/// Crisp tinted square icon badge for minimalist Settings cards.
 public struct R6X9SettingsIconBadge: View {
     public let systemName: String
     public let color: Color
@@ -220,7 +222,7 @@ public struct R6X9SettingsIconBadge: View {
             .background(color.opacity(0.16), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(color.opacity(0.28), lineWidth: 0.8)
+                    .strokeBorder(color.opacity(0.28), lineWidth: 0.75)
             )
     }
 }
