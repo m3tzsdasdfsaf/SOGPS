@@ -542,6 +542,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     private var lastAccessoryReportedCoord: CLLocationCoordinate2D?
     private var lastStepCompletedAt: TimeInterval = 0
     private var lastSnapbackRecoveryAt: TimeInterval = 0
+    private var lastLocationCallbackAt: TimeInterval = 0
     private var recoveryAttemptsForCurrentTarget: Int = 0
     private var consecutiveSnapbackReadings: Int = 0
     private var pendingAuthContinuation: CheckedContinuation<Void, Error>?
@@ -938,13 +939,32 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         lockWatchdogTask?.cancel()
         lockWatchdogTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
                 guard !Task.isCancelled, let self, self.isSimulating else { return }
 
+                // Fail-Closed license check
                 if !R6X9SecurityVault.verifyActiveSessionAuthorization() {
                     await self.stopSimulation()
                     NotificationCenter.default.post(name: R6X9SecurityVault.authorizationRevokedNotification, object: nil)
                     return
+                }
+
+                // Prevent stationary Wi-Fi CLLocationManager throttling from stalling snapback at 3/4 readings
+                guard !self.isTransitioning,
+                      !self.isProducedByAccessory,
+                      let finalTarget = self.currentTarget,
+                      let delta = self.convergenceDistanceMeters,
+                      delta > Self.snapbackDistanceThresholdMeters else {
+                    continue
+                }
+                let now = ProcessInfo.processInfo.systemUptime
+                if (now - self.lastLocationCallbackAt) >= 5.0 {
+                    self.processSnapbackSample(
+                        produced: false,
+                        deltaToFinal: delta,
+                        finalTarget: finalTarget,
+                        now: now
+                    )
                 }
             }
         }
@@ -1018,6 +1038,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     }
 
     private func evaluateConvergence(with location: CLLocation) {
+        lastLocationCallbackAt = ProcessInfo.processInfo.systemUptime
         systemReportedLocation = location
         let produced = location.sourceInformation?.isProducedByAccessory ?? false
         let simulated = location.sourceInformation?.isSimulatedBySoftware ?? false
@@ -1091,8 +1112,24 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             activeSession?.markCoreLocationConfirmed(false)
         }
 
-        // 2. Disable Anti-Snapback for 12s after 7-step Task finishes
         let now = ProcessInfo.processInfo.systemUptime
+        processSnapbackSample(
+            produced: produced,
+            deltaToFinal: deltaToFinal,
+            finalTarget: finalTarget,
+            now: now
+        )
+    }
+
+    /// Evaluates snapback after the 12s post-transition grace period; triggers HoldRecovery
+    /// cleanly once 4 consecutive `!produced && Δ > 500m` samples occur and 18s cooldown elapses.
+    private func processSnapbackSample(
+        produced: Bool,
+        deltaToFinal: Double,
+        finalTarget: R6X9Coordinate,
+        now: TimeInterval
+    ) {
+        // 2. Disable Anti-Snapback for 12s after 7-step Task finishes
         if lastStepCompletedAt > 0 && (now - lastStepCompletedAt) < Self.postTransitionGraceSeconds {
             consecutiveSnapbackReadings = 0
             return

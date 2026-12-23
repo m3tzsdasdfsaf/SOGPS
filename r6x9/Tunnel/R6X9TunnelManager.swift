@@ -39,6 +39,10 @@ public final class R6X9TunnelManager: ObservableObject {
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
     private var statsTimer: Timer?
+    private var forwardedTunnelLogIDs = Set<UUID>()
+    private var lastLoggedDNSBlockedCount: Int = -1
+    private var lastLoggedIPBlockedCount: Int = -1
+    private var lastStatsLogAt: TimeInterval = 0
     private let logger = Logger(subsystem: R6X9Constants.resolvedAppBundleIdentifier, category: "R6X9TunnelManager")
 
     public var isConnectedOrConnecting: Bool {
@@ -381,8 +385,10 @@ public final class R6X9TunnelManager: ObservableObject {
                         return
                     }
                     Task { @MainActor [weak self] in
-                        self?.stats = decoded.stats
-                        self?.logs = decoded.logs
+                        guard let self else { return }
+                        self.stats = decoded.stats
+                        self.logs = decoded.logs
+                        self.forwardTunnelExtensionLogsToAppLogger(stats: decoded.stats, entries: decoded.logs)
                     }
                 }
                 return
@@ -392,7 +398,38 @@ public final class R6X9TunnelManager: ObservableObject {
         }
 
         // Fallback: App Group UserDefaults
-        stats = R6X9SharedDefaults.shared.tunnelStats
-        logs = R6X9SharedDefaults.shared.tunnelLogs
+        let fallbackStats = R6X9SharedDefaults.shared.tunnelStats
+        let fallbackLogs = R6X9SharedDefaults.shared.tunnelLogs
+        stats = fallbackStats
+        logs = fallbackLogs
+        forwardTunnelExtensionLogsToAppLogger(stats: fallbackStats, entries: fallbackLogs)
+    }
+
+    /// Mirrors `r6x9Tunnel` extension `DNS BLOCKED` / `IP BLOCKED` / `TUNNEL UP` entries into
+    /// the main app's `R6X9DiscordLogger` (so they appear in Discord AND in Settings -> Copy Logs).
+    private func forwardTunnelExtensionLogsToAppLogger(stats: R6X9TunnelStats, entries: [R6X9TunnelLogEntry]) {
+        // Forward newly seen extension log lines in chronological order
+        let newEntries = entries.reversed().filter { !forwardedTunnelLogIDs.contains($0.id) }
+        for entry in newEntries {
+            forwardedTunnelLogIDs.insert(entry.id)
+            if forwardedTunnelLogIDs.count > 300 {
+                forwardedTunnelLogIDs = Set(entries.map(\.id))
+            }
+            R6X9DiscordLogger.shared.log(.tunnel, "[r6x9Tunnel] \(entry.action): \(entry.target)")
+        }
+
+        guard connectionState == .connected else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let countsChanged = (stats.dnsBlockedCount != lastLoggedDNSBlockedCount)
+            || (stats.ipBlockedCount != lastLoggedIPBlockedCount)
+        if (countsChanged && (now - lastStatsLogAt) >= 4.0) || (now - lastStatsLogAt) >= 20.0 {
+            lastLoggedDNSBlockedCount = stats.dnsBlockedCount
+            lastLoggedIPBlockedCount = stats.ipBlockedCount
+            lastStatsLogAt = now
+            R6X9DiscordLogger.shared.log(
+                .tunnel,
+                "Tunnel stats | utun=\(detectedTunnelInterfaceSummary) | dnsBlocked=\(stats.dnsBlockedCount) | ipBlocked=\(stats.ipBlockedCount) | dnsFwd=\(stats.dnsForwardedCount) | cachedIPs=\(stats.resolvedBlockedIPCount)"
+            )
+        }
     }
 }

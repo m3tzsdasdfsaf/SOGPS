@@ -37,6 +37,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private let matcher = R6X9DomainMatcher()
     private var upstreamDNSSession: NWUDPSession?
+    private var useSecondaryUpstreamDNS: Bool = false
     private var pendingDNSQueries: [UInt16: Data] = [:]
     private let pendingLock = NSLock()
 
@@ -248,10 +249,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             settings.ipv6Settings = ipv6
         }
 
-        // Scope virtual DNS strictly to Apple locationd verification zones with matchDomainsNoSearch
-        // so all locationd A & AAAA queries hit 10.7.0.2 (instant NXDOMAIN) while map/tile CDNs stay native.
+        // Match ALL DNS queries via [""] (Apple's official NEDNSSettings catch-all sentinel)
+        // so iOS mDNSResponder routes 100% of locationd A/AAAA queries through utun (10.7.0.2)
+        // instead of bypassing via Wi-Fi/Cellular/DoH resolvers. Non-blocked queries forward
+        // natively over 8.8.8.8/1.1.1.1 while blocked Apple location hosts get instant NXDOMAIN.
         let dns = NEDNSSettings(servers: [R6X9Constants.tunnelVirtualDNSIP])
-        dns.matchDomains = R6X9Constants.tunnelDNSMatchDomains
+        dns.matchDomains = [""]
         dns.matchDomainsNoSearch = true
         settings.dnsSettings = dns
 
@@ -384,16 +387,25 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func setupUpstreamDNSSession() {
         upstreamDNSSession?.cancel()
-        let endpoint = NWHostEndpoint(hostname: R6X9Constants.upstreamDNSPrimary, port: "53")
+        let upstreamHost = useSecondaryUpstreamDNS ? R6X9Constants.upstreamDNSSecondary : R6X9Constants.upstreamDNSPrimary
+        let endpoint = NWHostEndpoint(hostname: upstreamHost, port: "53")
         let session = createUDPSession(to: endpoint, from: nil)
         session.setReadHandler({ [weak self] datagrams, error in
-            guard let self, error == nil, let datagrams else { return }
+            guard let self else { return }
+            if error != nil {
+                self.packetQueue.async {
+                    self.useSecondaryUpstreamDNS.toggle()
+                    self.setupUpstreamDNSSession()
+                }
+                return
+            }
+            guard let datagrams else { return }
             self.packetQueue.async {
                 for dnsReply in datagrams {
                     self.deliverUpstreamDNSReply(dnsReply)
                 }
             }
-        }, maxDatagrams: 32)
+        }, maxDatagrams: 64)
         upstreamDNSSession = session
     }
 
@@ -409,10 +421,18 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         pendingLock.unlock()
 
         if upstreamDNSSession == nil || upstreamDNSSession?.state == .failed || upstreamDNSSession?.state == .cancelled {
+            useSecondaryUpstreamDNS.toggle()
             setupUpstreamDNSSession()
         }
 
-        upstreamDNSSession?.writeDatagram(dnsPayload) { _ in }
+        upstreamDNSSession?.writeDatagram(dnsPayload) { [weak self] writeErr in
+            guard let self, writeErr != nil else { return }
+            self.packetQueue.async {
+                self.useSecondaryUpstreamDNS.toggle()
+                self.setupUpstreamDNSSession()
+                self.upstreamDNSSession?.writeDatagram(dnsPayload) { _ in }
+            }
+        }
 
         statsLock.lock()
         dnsForwardedCount += 1
