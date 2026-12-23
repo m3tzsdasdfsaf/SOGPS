@@ -19,17 +19,17 @@ on:
       runner:
         description: "macOS Runner Image"
         required: false
-        default: "macos-15"
+        default: "macos-15-intel"
         type: choice
         options:
+          - macos-15-intel
           - macos-15
           - macos-latest
-          - macos-15-intel
 
 jobs:
   build-ipa:
     name: Build Unsigned r6x9 iOS IPA (with Native r6x9RustCore)
-    runs-on: ${{ inputs.runner || 'macos-15' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
 
     steps:
       - name: Checkout repository
