@@ -15,11 +15,22 @@ on:
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS Runner Image"
+        required: false
+        default: "macos-14"
+        type: choice
+        options:
+          - macos-14
+          - macos-15
+          - macos-latest
+          - macos-15-intel
 
 jobs:
   build-ipa:
     name: Build Unsigned r6x9 iOS IPA (with Native r6x9RustCore)
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.runner || 'macos-14' }}
 
     steps:
       - name: Checkout repository
