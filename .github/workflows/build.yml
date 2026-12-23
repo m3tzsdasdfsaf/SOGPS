@@ -19,7 +19,7 @@ on:
 jobs:
   build-ipa:
     name: Build Unsigned r6x9 iOS IPA (with Native r6x9RustCore)
-    runs-on: macos-15
+    runs-on: macos-15-intel
 
     steps:
       - name: Checkout repository
@@ -108,7 +108,7 @@ jobs:
           cp -R "$APP_PATH" Payload/r6x9.app
           zip -r -y r6x9.ipa Payload
           ls -lh r6x9.ipa
-          unzip -l r6x9.ipa | grep -E "r6x9\.app/(r6x9|Assets\.car|AppIcon.*|PlugIns/r6x9Tunnel\.appex/r6x9Tunnel)$"
+          unzip -l r6x9.ipa | grep -E "r6x9\.app/(r6x9|Assets\.car|AppIcon.*|MFi/.*|PlugIns/r6x9Tunnel\.appex/r6x9Tunnel)$"
 
       - name: Upload r6x9.ipa Artifact
         uses: actions/upload-artifact@v4
