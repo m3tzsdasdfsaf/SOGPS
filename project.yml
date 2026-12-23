@@ -38,6 +38,11 @@ targets:
           - "Info.plist"
           - "r6x9.entitlements"
           - "Vendor/**"
+          - "Resources/MFi"
+          - "Resources/MFi/**"
+      - path: r6x9/Resources/MFi
+        buildPhase: resources
+        type: folder
       - path: Shared
     dependencies:
       - target: r6x9Tunnel

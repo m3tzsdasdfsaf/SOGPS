@@ -38,6 +38,7 @@ public struct R6X9SourceConfigSheet: View {
                         switch appState.selectedSourceMode {
                         case .staticPoint: staticSection
                         case .routePlayback: routeSection
+                        case .joystick: staticSection
                         case .randomJitter: jitterSection
                         case .scheduled: scheduleSection
                         }

@@ -13,3 +13,8 @@
 //
 
 #import "Bluetooth/R6X9BluetoothBridge.h"
+#import "Engines/Accessory/ObjC/RLASN1DER.h"
+#import "Engines/Accessory/ObjC/RLMFiSigner.h"
+#import "Engines/Accessory/ObjC/RLIAP2Wire.h"
+#import "Engines/Accessory/ObjC/RLStreamSocket.h"
+#import "Engines/Accessory/ObjC/RLVirtualAccessoryTransport.h"

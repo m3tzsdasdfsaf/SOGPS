@@ -202,6 +202,45 @@ public enum R6X9TextKey {
     case bluetoothManualMinorPlaceholder
     case bluetoothApplyManualButton
     case bluetoothSettingsRowSubtitle
+
+    // Virtual MFi / iAP2 Engine, Modes, Joystick, Stepped Transition & Manual Coordinates
+    case modePin
+    case modeRoute
+    case modeJoystick
+    case engineSectionTitle
+    case engineAccessoryTitle
+    case engineAccessorySubtitle
+    case enginePairingTitle
+    case enginePairingSubtitle
+    case mfiBadgeReady
+    case mfiBadgeMissing
+    case accessoryLockedBadge
+    case accessoryPendingBadge
+    case pendingPinHint
+    case updateLocationHere
+    case steppedTransitionTitle
+    case steppedTransitionSubtitle
+    case stepDistanceLabel
+    case microJitterTitle
+    case microJitterSubtitle
+    case stabilitySectionTitle
+    case refreshLocationButton
+    case refreshLocationHint
+    case manualCoordTitle
+    case manualLatPlaceholder
+    case manualLonPlaceholder
+    case manualAltPlaceholder
+    case manualApplyButton
+    case manualPasteHint
+    case joystickCruiseLock
+    case joystickCruiseActive
+    case joystickSpeedLabel
+    case importGPXButton
+    case gpxImportedToast
+    case gpxImportFailedToast
+    case searchSavedPlaceholder
+    case distanceFromRealLabel
+    case openPairingSetup
 }
 
 @MainActor
@@ -375,6 +414,43 @@ public final class R6X9Localization: ObservableObject {
         case .bluetoothManualMinorPlaceholder: return "Minor (اختياري)"
         case .bluetoothApplyManualButton: return "حفظ وتفعيل البيكون"
         case .bluetoothSettingsRowSubtitle: return "إدارة صيد الأجهزة، البروفايلات، وإدخال UUID / Major / Minor"
+        case .modePin: return "نقطة"
+        case .modeRoute: return "مسار"
+        case .modeJoystick: return "ذراع"
+        case .engineSectionTitle: return "محرك الموقع (GPS Engine)"
+        case .engineAccessoryTitle: return "ملحق MFi افتراضي (iAP2)"
+        case .engineAccessorySubtitle: return "يظهر كجهاز GPS خارجي معتمد (isProducedByAccessory) بدون كمبيوتر أو اقتران"
+        case .enginePairingTitle: return "اقتران الجهاز (RSD / DVT)"
+        case .enginePairingSubtitle: return "يستخدم ملف الاقتران والـ VPN المحلي لحقن الموقع"
+        case .mfiBadgeReady: return "MFi جاهز"
+        case .mfiBadgeMissing: return "MFi مفقود"
+        case .accessoryLockedBadge: return "GPS خارجي مثبّت"
+        case .accessoryPendingBadge: return "جارٍ التثبيت..."
+        case .pendingPinHint: return "نقطة معاينة — اضغط للتحديث"
+        case .updateLocationHere: return "تحديث هنا"
+        case .steppedTransitionTitle: return "الانتقال المتدرج للمسافات البعيدة"
+        case .steppedTransitionSubtitle: return "يقسّم القفزات البعيدة إلى خطوات سلسة لتفادي رفض iOS"
+        case .stepDistanceLabel: return "مسافة الخطوة"
+        case .microJitterTitle: return "اهتزاز طبيعي دقيق (Micro-Jitter)"
+        case .microJitterSubtitle: return "حركة طبيعية أقل من متر لمنع تجمد الإحداثية"
+        case .stabilitySectionTitle: return "الثبات ومنع الارتداد"
+        case .refreshLocationButton: return "تحديث خدمات الموقع"
+        case .refreshLocationHint: return "إذا لم يتحرك الموقع بعد، أطفئ «خدمات الموقع» 7 ثوانٍ ثم أعد تشغيلها"
+        case .manualCoordTitle: return "إدخال إحداثيات يدوياً"
+        case .manualLatPlaceholder: return "خط العرض (Latitude) مثال: 24.7136"
+        case .manualLonPlaceholder: return "خط الطول (Longitude) مثال: 46.6753"
+        case .manualAltPlaceholder: return "الارتفاع بالمتر (اختياري)"
+        case .manualApplyButton: return "الانتقال للإحداثيات"
+        case .manualPasteHint: return "يمكنك لصق الإحداثيات معاً (lat, lon) في الحقل الأول"
+        case .joystickCruiseLock: return "تثبيت الحركة"
+        case .joystickCruiseActive: return "مثبّت"
+        case .joystickSpeedLabel: return "سرعة الذراع"
+        case .importGPXButton: return "استيراد GPX"
+        case .gpxImportedToast: return "تم استيراد مسار GPX بنجاح"
+        case .gpxImportFailedToast: return "تعذّر قراءة ملف GPX"
+        case .searchSavedPlaceholder: return "ابحث في المواقع المحفوظة..."
+        case .distanceFromRealLabel: return "المسافة"
+        case .openPairingSetup: return "إعداد ملف الاقتران"
         }
     }
 
@@ -510,6 +586,43 @@ public final class R6X9Localization: ObservableObject {
         case .bluetoothManualMinorPlaceholder: return "Minor (optional)"
         case .bluetoothApplyManualButton: return "Save & Activate Beacon"
         case .bluetoothSettingsRowSubtitle: return "Nearby scanner, saved profiles & manual UUID / Major / Minor"
+        case .modePin: return "Pin"
+        case .modeRoute: return "Route"
+        case .modeJoystick: return "Joystick"
+        case .engineSectionTitle: return "GPS Injection Engine"
+        case .engineAccessoryTitle: return "Virtual MFi Accessory (iAP2)"
+        case .engineAccessorySubtitle: return "Trusted external GPS (isProducedByAccessory) — no PC or pairing file needed"
+        case .enginePairingTitle: return "On-Device Pairing (RSD / DVT)"
+        case .enginePairingSubtitle: return "Uses pairing record & local VPN loopback"
+        case .mfiBadgeReady: return "MFi Ready"
+        case .mfiBadgeMissing: return "No MFi"
+        case .accessoryLockedBadge: return "External GPS Locked"
+        case .accessoryPendingBadge: return "Locking..."
+        case .pendingPinHint: return "Preview pin — tap to move here"
+        case .updateLocationHere: return "Update Here"
+        case .steppedTransitionTitle: return "Stepped Long-Distance Transition"
+        case .steppedTransitionSubtitle: return "Splits long jumps into smooth hops to reduce iOS screening"
+        case .stepDistanceLabel: return "Step Distance"
+        case .microJitterTitle: return "Natural Micro-Jitter"
+        case .microJitterSubtitle: return "Sub-meter organic drift when stationary"
+        case .stabilitySectionTitle: return "Stability & Anti-Snapback"
+        case .refreshLocationButton: return "Location Services"
+        case .refreshLocationHint: return "If GPS hasn't switched yet, toggle iOS Location Services OFF for 7s then ON"
+        case .manualCoordTitle: return "Manual Coordinates"
+        case .manualLatPlaceholder: return "Latitude (e.g. 24.7136)"
+        case .manualLonPlaceholder: return "Longitude (e.g. 46.6753)"
+        case .manualAltPlaceholder: return "Altitude in meters (optional)"
+        case .manualApplyButton: return "Apply Coordinates"
+        case .manualPasteHint: return "You can paste \"lat, lon\" directly into the first field"
+        case .joystickCruiseLock: return "Cruise Lock"
+        case .joystickCruiseActive: return "Cruising"
+        case .joystickSpeedLabel: return "Joystick Speed"
+        case .importGPXButton: return "Import GPX"
+        case .gpxImportedToast: return "GPX route imported"
+        case .gpxImportFailedToast: return "Could not read GPX file"
+        case .searchSavedPlaceholder: return "Search saved locations..."
+        case .distanceFromRealLabel: return "Distance"
+        case .openPairingSetup: return "Pairing File Setup"
         }
     }
 }

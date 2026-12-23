@@ -103,6 +103,23 @@ public final class R6X9RouteEngine: ObservableObject, R6X9CoordinateSource {
         }
     }
 
+    public func loadExternalPath(_ points: [R6X9Coordinate]) {
+        guard points.count >= 2 else { return }
+        let wasRunning = isRunning
+        if wasRunning { stop() }
+        hasArrived = false
+        waypoints = [
+            R6X9RouteWaypoint(name: "A", coordinate: points.first!),
+            R6X9RouteWaypoint(name: "B", coordinate: points.last!)
+        ]
+        activePath = points
+        totalDistanceMeters = Self.computePathDistance(points)
+        remainingDistanceMeters = totalDistanceMeters
+        progress = 0.0
+        updateETA()
+        if wasRunning { self.start() }
+    }
+
     public func addWaypoint(_ coordinate: R6X9Coordinate, name: String? = nil) {
         let label = name ?? "WP \(waypoints.count + 1)"
         waypoints.append(R6X9RouteWaypoint(name: label, coordinate: coordinate))

@@ -117,6 +117,7 @@ public enum R6X9EngineType: String, CaseIterable, Identifiable, Codable, Sendabl
 public enum R6X9SourceMode: String, CaseIterable, Identifiable, Codable, Sendable {
     case staticPoint = "Static"
     case routePlayback = "Route"
+    case joystick = "Joystick"
     case randomJitter = "Jitter"
     case scheduled = "Schedule"
 
@@ -126,6 +127,7 @@ public enum R6X9SourceMode: String, CaseIterable, Identifiable, Codable, Sendabl
         switch self {
         case .staticPoint: return "mappin.and.ellipse"
         case .routePlayback: return "point.topleft.down.curvedto.point.bottomright.up"
+        case .joystick: return "gamecontroller.fill"
         case .randomJitter: return "waveform.path.ecg"
         case .scheduled: return "clock.arrow.2.circlepath"
         }
