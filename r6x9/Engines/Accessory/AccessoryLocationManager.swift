@@ -146,8 +146,9 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
         stateLock.unlock()
 
         let jumpDist = prev.r6x9Coordinate.distance(to: newTarget.r6x9Coordinate)
+        let triggerThreshold = min(max(1_500.0, stepDistanceMeters), 10_000.0)
         var armedStep = false
-        if steppedEnabled && jumpDist > max(1_000.0, stepDistanceMeters) {
+        if (steppedEnabled || jumpDist > 15_000.0) && jumpDist > triggerThreshold {
             let origin = stepDriver.currentProgress()?.currentCoordinate ?? prev.r6x9Coordinate
             armedStep = stepDriver.configure(
                 from: origin,
@@ -161,9 +162,13 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
 
         if armedStep, let progress = stepDriver.currentProgress() {
             onStepProgress?(progress)
-            triggerFastBurst(seconds: 12.0)
+            triggerFastBurst(seconds: 25.0)
+            R6X9DiscordLogger.shared.log(
+                .iap2,
+                String(format: "StepTransition ARMED (live switch) | steps=%d | dist=%.1fkm", progress.totalSteps, progress.totalDistanceMeters / 1000.0)
+            )
         } else if triggerBurst || jumpDist > 20.0 {
-            triggerFastBurst(seconds: jumpDist > 1_000.0 ? 20.0 : 10.0)
+            triggerFastBurst(seconds: jumpDist > 1_000.0 ? 20.0 : 12.0)
         }
 
         sock?.nudge()
@@ -618,7 +623,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
 
     @Published public var steppedTransitionEnabled: Bool = true
     @Published public var stepDistanceKm: Double = 5.0
-    @Published public var stepIntervalSeconds: Double = 0.45
+    @Published public var stepIntervalSeconds: Double = 0.55
     @Published public var microJitterEnabled: Bool = false {
         didSet { activeSession?.setMicroJitterEnabled(microJitterEnabled) }
     }
@@ -705,7 +710,15 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         isAdoptedByLocationd = false
         resetDeadReckoningTracker()
 
-        let originForStep: R6X9Coordinate? = steppedTransitionEnabled ? lastKnownRealLocation : nil
+        let cachedCLCoord = clManager.location.map { R6X9Coordinate($0.coordinate, altitude: $0.altitude) }
+        let fallbackOrigin = lastKnownRealLocation
+            ?? systemReportedLocation.map { R6X9Coordinate($0.coordinate, altitude: $0.altitude) }
+            ?? cachedCLCoord
+            ?? currentTarget
+        let jumpAtStart = fallbackOrigin?.distance(to: coordinate) ?? 0.0
+        let shouldStepOnStart = (steppedTransitionEnabled || jumpAtStart > 15_000.0) && fallbackOrigin != nil
+        let originForStep: R6X9Coordinate? = shouldStepOnStart ? fallbackOrigin : nil
+
         let initialTarget = R6X9AccessoryTarget(coordinate: coordinate)
         let session = R6X9RealAccessorySession(
             initialTarget: initialTarget,
@@ -714,8 +727,14 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             stepIntervalSeconds: stepIntervalSeconds,
             microJitterEnabled: microJitterEnabled
         )
-        session.setFallbackRealLocation(lastKnownRealLocation)
+        session.setFallbackRealLocation(lastKnownRealLocation ?? cachedCLCoord)
         stepTransitionProgress = session.initialStepProgress()
+        if let initialStep = stepTransitionProgress {
+            R6X9DiscordLogger.shared.log(
+                .iap2,
+                String(format: "StepTransition ARMED (start) | steps=%d | dist=%.1fkm", initialStep.totalSteps, initialStep.totalDistanceMeters / 1000.0)
+            )
+        }
 
         if let stale = pendingAuthContinuation {
             pendingAuthContinuation = nil
@@ -854,9 +873,6 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             stepIntervalSeconds: stepIntervalSeconds,
             triggerBurst: fastSwitch
         )
-        if fastSwitch {
-            nudgeCoreLocation(renewSession: false)
-        }
     }
 
     public func triggerFastBurst() {
@@ -956,18 +972,20 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     }
 
     /// Programmatically re-elevates `locationd`'s external-accessory GPS priority without dropping
-    /// the iAP2 link or requiring the user to toggle iOS Location Services manually.
+    /// the iAP2 link or switching to `NearestTenMeters` (which would trigger Wi-Fi/Cell fusion).
     private func nudgeCoreLocation(renewSession: Bool) {
         let auth = clManager.authorizationStatus
         guard auth == .authorizedAlways || auth == .authorizedWhenInUse else {
             startLocationMonitoring()
             return
         }
-        if renewSession, #available(iOS 17.0, *), UIApplication.shared.applicationState != .background {
+        // Never disturb an active external-GPS lock or an in-progress stepped transition
+        guard stepTransitionProgress == nil else { return }
+        if renewSession, !isProducedByAccessory, #available(iOS 17.0, *), UIApplication.shared.applicationState != .background {
             (backgroundActivitySession as? CLBackgroundActivitySession)?.invalidate()
             backgroundActivitySession = CLBackgroundActivitySession()
         }
-        clManager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+        clManager.desiredAccuracy = kCLLocationAccuracyBest
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
             guard let self, self.isSimulating else { return }
             self.clManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
@@ -1041,7 +1059,17 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         }
 
         let isFresh = abs(location.timestamp.timeIntervalSinceNow) < 10.0
-        let confirmed = produced && isFresh && !isDeadReckoningFrozen && errorMeters <= 80.0 && stepTransitionProgress == nil
+
+        // While stepped transition is walking toward a distant target, do NOT fight it with snapback nudges.
+        if stepTransitionProgress != nil {
+            if produced && isFresh && !isDeadReckoningFrozen {
+                isAdoptedByLocationd = true
+                activeSession?.markCoreLocationConfirmed(true)
+            }
+            return
+        }
+
+        let confirmed = produced && isFresh && !isDeadReckoningFrozen && errorMeters <= 150.0
 
         if confirmed {
             if !isAdoptedByLocationd {
@@ -1049,28 +1077,40 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                 activeSession?.markCoreLocationConfirmed(true)
                 isFastBursting = false
             }
-        } else if !produced || errorMeters > 100.0 || isDeadReckoningFrozen {
+        } else if !produced || errorMeters > 180.0 || isDeadReckoningFrozen {
             let wasAdopted = isAdoptedByLocationd
             isAdoptedByLocationd = false
             activeSession?.markCoreLocationConfirmed(false)
-            activeSession?.triggerFastBurst(seconds: 20.0)
+            activeSession?.triggerFastBurst(seconds: 25.0)
 
             let now = ProcessInfo.processInfo.systemUptime
-            if wasAdopted || (now - lastSnapbackRecoveryAt) >= 4.0 {
-                nudgeCoreLocation(renewSession: isDeadReckoningFrozen || !produced)
-            }
 
-            if steppedTransitionEnabled, !produced, let dest = currentTarget, stepTransitionProgress == nil {
+            // If locationd snapped back to real coordinates (> 10 km / > 15 km), walk out step-by-step via sub-10km breakout hops
+            if !produced, let dest = currentTarget {
                 let snapOrigin = R6X9Coordinate(location.coordinate, altitude: location.altitude)
-                if snapOrigin.distance(to: dest) > stepDistanceKm * 1000.0 && (now - lastSnapbackRecoveryAt) >= 12.0 {
+                let snapDistance = snapOrigin.distance(to: dest)
+                let recoveryThreshold = min(max(1_500.0, stepDistanceKm * 1000.0), 10_000.0)
+                if (steppedTransitionEnabled || snapDistance > 15_000.0),
+                   snapDistance > recoveryThreshold,
+                   (now - lastSnapbackRecoveryAt) >= 18.0 {
                     lastSnapbackRecoveryAt = now
-                    _ = activeSession?.startStepRecovery(
+                    if activeSession?.startStepRecovery(
                         from: snapOrigin,
                         to: dest,
                         stepDistanceMeters: stepDistanceKm * 1000.0,
                         stepIntervalSeconds: stepIntervalSeconds
-                    )
+                    ) == true {
+                        R6X9DiscordLogger.shared.log(
+                            .iap2,
+                            String(format: "Anti-Snapback StepRecovery ARMED | dist=%.1fkm", snapDistance / 1000.0)
+                        )
+                        return
+                    }
                 }
+            }
+
+            if wasAdopted || (now - lastSnapbackRecoveryAt) >= 6.0 {
+                nudgeCoreLocation(renewSession: isDeadReckoningFrozen || !produced)
             }
         }
     }

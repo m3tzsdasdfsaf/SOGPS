@@ -6,7 +6,6 @@
 import CoreLocation
 import MapKit
 import SwiftUI
-import UniformTypeIdentifiers
 
 private enum R6X9MapStyleMode: Int, CaseIterable {
     case standard = 0
@@ -60,7 +59,6 @@ public struct MainMapView: View {
     @State private var showSettingsSheet: Bool = false
     @State private var showSavedSheet: Bool = false
     @State private var showManualCoordSheet: Bool = false
-    @State private var showGPXImporter: Bool = false
     @State private var showSaveAlert: Bool = false
     @State private var saveNameInput: String = ""
     @State private var toastMessage: String?
@@ -204,13 +202,6 @@ public struct MainMapView: View {
                         ) {
                             showManualCoordSheet = true
                         }
-
-                        R6X9HUDIconButton(
-                            systemName: "doc.badge.arrow.up",
-                            tint: R6X9Theme.statusInfo
-                        ) {
-                            showGPXImporter = true
-                        }
                     }
                 }
                 .padding(.horizontal, 12)
@@ -313,20 +304,6 @@ public struct MainMapView: View {
             .environmentObject(loc)
             .presentationDetents([.medium])
             .presentationDragIndicator(.visible)
-        }
-        .fileImporter(
-            isPresented: $showGPXImporter,
-            allowedContentTypes: [.xml, .data, .item],
-            allowsMultipleSelection: false
-        ) { result in
-            if case .success(let urls) = result, let url = urls.first {
-                if appState.importGPX(from: url) {
-                    frameCamera(to: appState.activeCoordinate.clCoordinate)
-                    showToast(loc.t(.gpxImportedToast))
-                } else {
-                    showToast(loc.t(.gpxImportFailedToast))
-                }
-            }
         }
         .alert(loc.t(.saveDialogTitle), isPresented: $showSaveAlert) {
             TextField(loc.t(.saveNamePlaceholder), text: $saveNameInput)

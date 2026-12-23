@@ -247,6 +247,7 @@ public enum R6X9TextKey {
     case mapStyleSatellite
     case mapStyleHybrid
     case realLocationLabel
+    case steppingStatusBadge
 }
 
 @MainActor
@@ -463,6 +464,7 @@ public final class R6X9Localization: ObservableObject {
         case .mapStyleSatellite: return "قمر صناعي"
         case .mapStyleHybrid: return "هجين"
         case .realLocationLabel: return "موقعك الحقيقي"
+        case .steppingStatusBadge: return "جارٍ الانتقال"
         }
     }
 
@@ -641,6 +643,7 @@ public final class R6X9Localization: ObservableObject {
         case .mapStyleSatellite: return "Satellite"
         case .mapStyleHybrid: return "Hybrid"
         case .realLocationLabel: return "Your Location"
+        case .steppingStatusBadge: return "Stepping"
         }
     }
 }

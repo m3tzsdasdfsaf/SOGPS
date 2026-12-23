@@ -180,45 +180,76 @@ public struct R6X9ControlDock: View {
                 }
             }
 
-            // Primary Start / Stop CTA (automatically handles r6x9Tunnel + Virtual MFi)
-            Button {
-                guard !isConnecting else { return }
-                R6X9Theme.hapticMedium()
-                Task { await appState.toggleSimulation() }
-            } label: {
-                HStack(spacing: 8) {
-                    if isConnecting {
-                        ProgressView()
-                            .tint(.white)
-                            .scaleEffect(0.85)
-                        Text(loc.t(.connectingLabel))
-                            .font(.system(size: 14.5, weight: .bold, design: .rounded))
-                    } else {
-                        Image(systemName: appState.isSimulating ? "stop.fill" : "location.north.circle.fill")
-                            .font(.system(size: 14, weight: .bold))
-                        Text(appState.isSimulating ? loc.t(.stopSimulation) : loc.t(.startSimulation))
-                            .font(.system(size: 14.5, weight: .bold, design: .rounded))
+            // Primary Start / Seamless Move / Stop CTA (never tears down live VPN on location change)
+            HStack(spacing: 8) {
+                let isMovingPending = appState.isSimulating && appState.pendingCoordinate != nil
+                Button {
+                    guard !isConnecting else { return }
+                    R6X9Theme.hapticMedium()
+                    Task { await appState.toggleSimulation() }
+                } label: {
+                    HStack(spacing: 8) {
+                        if isConnecting {
+                            ProgressView()
+                                .tint(.white)
+                                .scaleEffect(0.85)
+                            Text(loc.t(.connectingLabel))
+                                .font(.system(size: 14.5, weight: .bold, design: .rounded))
+                        } else if isMovingPending {
+                            Image(systemName: "location.north.circle.fill")
+                                .font(.system(size: 14, weight: .bold))
+                            Text(loc.t(.startSimulation))
+                                .font(.system(size: 14.5, weight: .bold, design: .rounded))
+                        } else {
+                            Image(systemName: appState.isSimulating ? "stop.fill" : "location.north.circle.fill")
+                                .font(.system(size: 14, weight: .bold))
+                            Text(appState.isSimulating ? loc.t(.stopSimulation) : loc.t(.startSimulation))
+                                .font(.system(size: 14.5, weight: .bold, design: .rounded))
+                        }
                     }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .background(
+                        RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            .fill((appState.isSimulating && !isMovingPending) ? R6X9Theme.dangerGradient : R6X9Theme.primaryGradient)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 15, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.85)
+                    )
+                    .shadow(
+                        color: ((appState.isSimulating && !isMovingPending) ? R6X9Theme.statusDanger : R6X9Theme.accent).opacity(0.36),
+                        radius: 12,
+                        y: 4
+                    )
                 }
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 14)
-                .background(
-                    RoundedRectangle(cornerRadius: 15, style: .continuous)
-                        .fill(appState.isSimulating ? R6X9Theme.dangerGradient : R6X9Theme.primaryGradient)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 15, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.85)
-                )
-                .shadow(
-                    color: (appState.isSimulating ? R6X9Theme.statusDanger : R6X9Theme.accent).opacity(0.36),
-                    radius: 12,
-                    y: 4
-                )
+                .buttonStyle(.plain)
+                .disabled(isConnecting)
+
+                if isMovingPending {
+                    Button {
+                        guard !isConnecting else { return }
+                        R6X9Theme.hapticMedium()
+                        Task { await appState.stopSimulation() }
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 50, height: 48)
+                            .background(
+                                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                    .fill(R6X9Theme.dangerGradient)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.85)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(loc.t(.stopSimulation))
+                }
             }
-            .buttonStyle(.plain)
-            .disabled(isConnecting)
         }
         .padding(13)
         .r6x9GlassCard(cornerRadius: 24, highlightAccent: appState.isSimulating || appState.isPickingDestination)

@@ -11,8 +11,9 @@ import SwiftUI
 
 /// Central `@MainActor` coordinator for `r6x9`.
 ///
-/// Uses Virtual MFi-v3 / iAP2 (`AccessoryLocationManager`) exclusively and automatically
-/// manages `r6x9Tunnel` anti-snapback DNS/IP shielding in the background on Start/Stop.
+/// Uses Virtual MFi-v3 / iAP2 (`AccessoryLocationManager`) exclusively, with zero
+/// `.mobiledevicepairing` or RSD/DVT dependencies. Keeps `r6x9Tunnel` continuously alive
+/// across coordinate changes so switching locations never drops the tunnel or resets iAP2.
 @MainActor
 public final class R6X9AppState: ObservableObject {
     private enum PrefKeys {
@@ -53,7 +54,6 @@ public final class R6X9AppState: ObservableObject {
     }
 
     public let accessoryManager: AccessoryLocationManager
-    public let deviceEngine: DeviceLocationEngine
     public let tunnelManager: R6X9TunnelManager
     public let backgroundAudio: R6X9BackgroundAudioKeeper
 
@@ -64,6 +64,7 @@ public final class R6X9AppState: ObservableObject {
     public let savedLocations: R6X9SavedLocationsStore
     public lazy var bluetoothManager: R6X9BluetoothManager = R6X9BluetoothManager()
 
+    private var pendingTunnelStopTask: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
 
     public init() {
@@ -73,11 +74,15 @@ public final class R6X9AppState: ObservableObject {
 
         let accMgr = AccessoryLocationManager()
         self.accessoryManager = accMgr
-        self.deviceEngine = DeviceLocationEngine()
         self.tunnelManager = R6X9TunnelManager()
         self.backgroundAudio = R6X9BackgroundAudioKeeper()
 
         let defaults = UserDefaults.standard
+        // Purge any legacy engine-selection keys from older builds so On-Device Pairing can never be restored
+        defaults.removeObject(forKey: "r6x9.pref.engine")
+        defaults.removeObject(forKey: "r6x9.selectedEngine")
+        defaults.removeObject(forKey: "selectedEngine")
+
         let stepped = defaults.object(forKey: PrefKeys.steppedTransition) == nil ? true : defaults.bool(forKey: PrefKeys.steppedTransition)
         let savedStepKm = defaults.double(forKey: PrefKeys.stepDistanceKm)
         let stepKm = savedStepKm >= 1.0 ? min(50.0, savedStepKm) : 5.0
@@ -101,7 +106,7 @@ public final class R6X9AppState: ObservableObject {
 
         R6X9DiscordLogger.shared.log(
             .app,
-            "r6x9 launched | engine=VirtualMFi | mfiReady=\(accMgr.isMFiReady)",
+            "r6x9 launched | engine=\(selectedEngine.rawValue) | mfiReady=\(accMgr.isMFiReady)",
             urgent: true
         )
     }
@@ -118,13 +123,6 @@ public final class R6X9AppState: ObservableObject {
         guard let real = accessoryManager.lastKnownRealLocation else { return nil }
         let inspect = pendingCoordinate ?? activeCoordinate
         return real.distance(to: inspect)
-    }
-
-    public func pairThisDevice() async {
-        await deviceEngine.pairing.pairThisDevice(
-            tunnelManager: tunnelManager,
-            backgroundAudio: backgroundAudio
-        )
     }
 
     public func selectCoordinate(
@@ -153,47 +151,12 @@ public final class R6X9AppState: ObservableObject {
             return
         }
 
-        pendingCoordinate = nil
-        targetCoordinate = r6x9Coord
-        activeCoordinate = r6x9Coord
-        R6X9SharedDefaults.shared.lastCoordinate = r6x9Coord
-        randomMovement.updateAnchor(r6x9Coord)
-        joystickDriver.syncAnchor(r6x9Coord)
-
-        if let dest = destinationCoordinate, !isSimulating {
-            Task { [weak self] in
-                await self?.routeEngine.configureTwoPointTrip(from: r6x9Coord, to: dest)
-            }
-        }
-
-        if isSimulating {
-            ensureTunnelInBackgroundIfNeeded()
-            accessoryManager.updateTarget(
-                r6x9Coord,
-                speedMetersPerSecond: 0.0,
-                headingDegrees: 0.0,
-                fastSwitch: triggerBurst
-            )
-        }
+        applyTargetSeamlessly(r6x9Coord, fastSwitch: triggerBurst)
     }
 
     public func confirmPendingCoordinate() {
         guard let pending = pendingCoordinate else { return }
-        pendingCoordinate = nil
-        targetCoordinate = pending
-        activeCoordinate = pending
-        R6X9SharedDefaults.shared.lastCoordinate = pending
-        randomMovement.updateAnchor(pending)
-        joystickDriver.syncAnchor(pending)
-        if isSimulating {
-            ensureTunnelInBackgroundIfNeeded()
-            accessoryManager.updateTarget(
-                pending,
-                speedMetersPerSecond: 0.0,
-                headingDegrees: 0.0,
-                fastSwitch: true
-            )
-        }
+        applyTargetSeamlessly(pending, fastSwitch: true)
     }
 
     public func cancelPendingCoordinate() {
@@ -202,15 +165,34 @@ public final class R6X9AppState: ObservableObject {
 
     public func applyManualCoordinate(latitude: Double, longitude: Double, altitude: Double) {
         let coord = R6X9Coordinate(latitude: latitude, longitude: longitude, altitude: altitude)
+        applyTargetSeamlessly(coord, fastSwitch: true)
+    }
+
+    /// Updates coordinates immediately inside the existing MFi session without stopping MFi or restarting `r6x9Tunnel`.
+    private func applyTargetSeamlessly(_ coord: R6X9Coordinate, fastSwitch: Bool) {
         pendingCoordinate = nil
         targetCoordinate = coord
         activeCoordinate = coord
         R6X9SharedDefaults.shared.lastCoordinate = coord
         randomMovement.updateAnchor(coord)
         joystickDriver.syncAnchor(coord)
+
+        if let dest = destinationCoordinate, !isSimulating {
+            Task { [weak self] in
+                await self?.routeEngine.configureTwoPointTrip(from: coord, to: dest)
+            }
+        }
+
         if isSimulating {
+            pendingTunnelStopTask?.cancel()
+            pendingTunnelStopTask = nil
             ensureTunnelInBackgroundIfNeeded()
-            accessoryManager.updateTarget(coord, speedMetersPerSecond: 0.0, headingDegrees: 0.0, fastSwitch: true)
+            accessoryManager.updateTarget(
+                coord,
+                speedMetersPerSecond: 0.0,
+                headingDegrees: 0.0,
+                fastSwitch: fastSwitch
+            )
         }
     }
 
@@ -271,28 +253,6 @@ public final class R6X9AppState: ObservableObject {
         routeEngine.targetSpeedKmh = min(R6X9RouteEngine.maxSpeedKmh, max(R6X9RouteEngine.minSpeedKmh, kmh))
     }
 
-    @discardableResult
-    public func importGPX(from url: URL) -> Bool {
-        let accessed = url.startAccessingSecurityScopedResource()
-        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-        guard let data = try? Data(contentsOf: url),
-              let parsed = R6X9GPXCodec.parse(data: data),
-              let first = parsed.points.first,
-              let last = parsed.points.last else {
-            return false
-        }
-        pendingCoordinate = nil
-        targetCoordinate = first
-        activeCoordinate = first
-        destinationCoordinate = last
-        selectedSourceMode = .routePlayback
-        routeEngine.loadExternalPath(parsed.points)
-        if isSimulating {
-            routeEngine.start()
-        }
-        return true
-    }
-
     public func switchSourceMode(to newMode: R6X9SourceMode) {
         guard newMode != selectedSourceMode else { return }
         stopAllCoordinateSources()
@@ -309,10 +269,15 @@ public final class R6X9AppState: ObservableObject {
         }
     }
 
-    // MARK: - One-Tap Start / Stop with Automatic Silent r6x9Tunnel Shield
+    // MARK: - One-Tap Start / Seamless Move / Stop (Tunnel Stays Warm Across Moves)
 
     public func toggleSimulation() async {
         if isSimulating {
+            if pendingCoordinate != nil {
+                // User picked a new pin while simulating — move seamlessly without stopping MFi or VPN!
+                confirmPendingCoordinate()
+                return
+            }
             await stopSimulation()
         } else {
             await startSimulation()
@@ -322,8 +287,8 @@ public final class R6X9AppState: ObservableObject {
     public func startSimulation() async {
         guard !isPreparingSimulation else { return }
         statusBannerMessage = nil
-        isPreparingSimulation = true
-        defer { isPreparingSimulation = false }
+        pendingTunnelStopTask?.cancel()
+        pendingTunnelStopTask = nil
 
         if let pending = pendingCoordinate {
             targetCoordinate = pending
@@ -331,25 +296,43 @@ public final class R6X9AppState: ObservableObject {
             pendingCoordinate = nil
         }
 
-        // 1. Automatically connect r6x9Tunnel silently before MFi starts so Apple Wi-Fi/Cell
-        //    verification domains (gs-loc, gsp*.ls.apple.com) are blocked from the very first packet.
+        // If Virtual MFi is ALREADY running, update seamlessly in-place (never restart MFi or VPN).
+        if isSimulating && accessoryManager.isSimulating {
+            ensureTunnelInBackgroundIfNeeded()
+            accessoryManager.updateTarget(
+                activeCoordinate,
+                speedMetersPerSecond: 0.0,
+                headingDegrees: 0.0,
+                fastSwitch: true
+            )
+            return
+        }
+
+        isPreparingSimulation = true
+        defer { isPreparingSimulation = false }
+
+        // 1. Only connect r6x9Tunnel if it is NOT already connected — never tear down/restart a live tunnel.
         if tunnelManager.connectionState != .connected {
             let tunnelReady = await tunnelManager.ensureConnected(timeoutSeconds: 4.5)
             if tunnelReady {
-                try? await Task.sleep(nanoseconds: 280_000_000)
+                try? await Task.sleep(nanoseconds: 250_000_000)
             }
         }
 
-        // 2. Start the Virtual MFi-v3 / iAP2 external GPS session seamlessly
+        // 2. Start the Virtual MFi-v3 / iAP2 external GPS session exclusively
+        R6X9DiscordLogger.shared.log(
+            .app,
+            "Start Simulation | engine=\(selectedEngine.rawValue) | mfiReady=\(accessoryManager.isMFiReady) | target=\(activeCoordinate.formattedString)",
+            urgent: true
+        )
         do {
             try await accessoryManager.startSimulation(at: activeCoordinate)
             isSimulating = true
             startActiveCoordinateSource()
         } catch {
             isSimulating = false
-            tunnelManager.stopTunnel()
             statusBannerMessage = error.localizedDescription
-            R6X9DiscordLogger.shared.logError("startSimulation(VirtualMFi)", error.localizedDescription)
+            R6X9DiscordLogger.shared.logError("startSimulation(Virtual Accessory)", error.localizedDescription)
         }
     }
 
@@ -358,12 +341,20 @@ public final class R6X9AppState: ObservableObject {
         pendingCoordinate = nil
         await accessoryManager.stopSimulation()
         backgroundAudio.stop()
-        tunnelManager.stopTunnel()
         isSimulating = false
+
+        // Keep r6x9Tunnel warm for 20s in case the user is immediately moving to another coordinate;
+        // if still idle after 20s, gracefully shut the tunnel down.
+        pendingTunnelStopTask?.cancel()
+        pendingTunnelStopTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            guard !Task.isCancelled, let self, !self.isSimulating else { return }
+            self.tunnelManager.stopTunnel()
+        }
     }
 
     private func ensureTunnelInBackgroundIfNeeded() {
-        guard tunnelManager.connectionState != .connected else { return }
+        guard tunnelManager.connectionState != .connected && tunnelManager.connectionState != .connecting else { return }
         Task { [weak self] in
             _ = await self?.tunnelManager.ensureConnected(timeoutSeconds: 4.0)
         }

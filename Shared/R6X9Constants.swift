@@ -68,6 +68,7 @@ public enum R6X9Constants {
     public static let defaultBlockedDomains: [String] = [
         "gs-loc.apple.com",
         "gs-loc-cn.apple.com",
+        "gs-loc.ls-apple.com.akadns.net",
         "wifiscan.apple.com",
         "locus.apple.com",
         "locus-cn.apple.com",
@@ -82,6 +83,10 @@ public enum R6X9Constants {
     /// Concrete hostnames pre-resolved on tunnel startup to seed IP-level blocking
     /// for wildcard rules such as `gsp*-ssl.ls.apple.com` and `gsp*.ls.apple.com`.
     public static let wildcardResolutionProbes: [String] = [
+        "gs-loc.apple.com",
+        "gs-loc.ls-apple.com.akadns.net",
+        "gsp-ssl.ls.apple.com",
+        "gsp-ssl.ls-apple.com.akadns.net",
         "gsp10-ssl.ls.apple.com",
         "gsp11-ssl.ls.apple.com",
         "gsp13-ssl.ls.apple.com",

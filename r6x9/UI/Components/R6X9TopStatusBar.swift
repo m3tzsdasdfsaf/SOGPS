@@ -20,6 +20,9 @@ public struct R6X9TopStatusBar: View {
 
     private var statusColor: Color {
         if appState.isSimulating {
+            if appState.accessoryManager.stepTransitionProgress != nil {
+                return R6X9Theme.statusInfo
+            }
             return appState.accessoryManager.isAdoptedByLocationd ? R6X9Theme.statusActive : R6X9Theme.statusInfo
         }
         return appState.accessoryManager.isMFiReady ? R6X9Theme.statusActive : R6X9Theme.statusWarning
@@ -27,6 +30,9 @@ public struct R6X9TopStatusBar: View {
 
     private var statusLabel: String {
         if appState.isSimulating {
+            if let step = appState.accessoryManager.stepTransitionProgress, step.isActive {
+                return "\(loc.t(.steppingStatusBadge)) \(step.currentStep)/\(step.totalSteps)"
+            }
             return appState.accessoryManager.isAdoptedByLocationd
                 ? loc.t(.accessoryLockedBadge)
                 : loc.t(.accessoryPendingBadge)
