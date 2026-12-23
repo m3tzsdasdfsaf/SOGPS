@@ -38,7 +38,7 @@ private enum R6X9MapStyleMode: Int, CaseIterable {
     var mapStyle: MapStyle {
         switch self {
         case .standard:
-            return .standard(elevation: .flat, emphasis: .default, pointsOfInterest: .all, showsTraffic: false)
+            return .standard(elevation: .flat, emphasis: .automatic, pointsOfInterest: .all, showsTraffic: false)
         case .satellite:
             return .imagery(elevation: .flat)
         case .hybrid:
