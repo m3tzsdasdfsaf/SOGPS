@@ -43,6 +43,7 @@ public final class R6X9DomainMatcher: @unchecked Sendable {
     private var domainPatterns: [String] = []
     public private(set) var blockedIPs: Set<UInt32> = []
     public private(set) var blockedSubnets: [R6X9IPv4Subnet] = []
+    public private(set) var blockedIPv6Addresses: [String] = []
 
     public init(patterns: [String] = R6X9Constants.defaultBlockedDomains) {
         updatePatterns(patterns)
@@ -99,7 +100,7 @@ public final class R6X9DomainMatcher: @unchecked Sendable {
         return false
     }
 
-    public func preResolveBlockedDomains() -> (ips: Set<UInt32>, subnets: [R6X9IPv4Subnet]) {
+    public func preResolveBlockedDomains() -> (ips: Set<UInt32>, subnets: [R6X9IPv4Subnet], ipv6s: [String]) {
         lock.lock()
         let patterns = domainPatterns
         lock.unlock()
@@ -118,9 +119,10 @@ public final class R6X9DomainMatcher: @unchecked Sendable {
         }
 
         var resolvedIPs = Set<UInt32>()
+        var resolvedIPv6Set = Set<String>()
         for host in hostsToResolve {
-            let addrs = Self.resolveIPv4Addresses(for: host)
-            resolvedIPs.formUnion(addrs)
+            resolvedIPs.formUnion(Self.resolveIPv4Addresses(for: host))
+            resolvedIPv6Set.formUnion(Self.resolveIPv6Addresses(for: host))
         }
 
         var subnets: [R6X9IPv4Subnet] = []
@@ -136,12 +138,15 @@ public final class R6X9DomainMatcher: @unchecked Sendable {
             }
         }
 
+        let ipv6List = Array(resolvedIPv6Set).sorted()
+
         lock.lock()
         blockedIPs = resolvedIPs
         blockedSubnets = subnets
+        blockedIPv6Addresses = ipv6List
         lock.unlock()
 
-        return (resolvedIPs, subnets)
+        return (resolvedIPs, subnets, ipv6List)
     }
 
     public static func matchesWildcard(domain: String, pattern: String) -> Bool {
@@ -188,6 +193,44 @@ public final class R6X9DomainMatcher: @unchecked Sendable {
             pointer = current.pointee.ai_next
         }
         return ips
+    }
+
+    public static func resolveIPv6Addresses(for host: String) -> [String] {
+        var hints = addrinfo()
+        hints.ai_family = AF_INET6
+        hints.ai_socktype = SOCK_DGRAM
+        hints.ai_protocol = IPPROTO_UDP
+        var resultList: UnsafeMutablePointer<addrinfo>?
+        let status = host.withCString { cHost in
+            getaddrinfo(cHost, nil, &hints, &resultList)
+        }
+        guard status == 0, let first = resultList else { return [] }
+        defer { freeaddrinfo(first) }
+
+        var addresses: [String] = []
+        var pointer: UnsafeMutablePointer<addrinfo>? = first
+        while let current = pointer {
+            if current.pointee.ai_family == AF_INET6, let sa = current.pointee.ai_addr {
+                var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                let rc = getnameinfo(
+                    sa,
+                    socklen_t(sa.pointee.sa_len),
+                    &hostBuf,
+                    socklen_t(hostBuf.count),
+                    nil,
+                    0,
+                    NI_NUMERICHOST
+                )
+                if rc == 0 {
+                    let addrStr = String(cString: hostBuf).split(separator: "%").first.map(String.init) ?? ""
+                    if !addrStr.isEmpty && !addrStr.hasPrefix("fe80:") && addrStr != "::1" {
+                        addresses.append(addrStr)
+                    }
+                }
+            }
+            pointer = current.pointee.ai_next
+        }
+        return addresses
     }
 
     public static func ipv4String(from hostOrder: UInt32) -> String {

@@ -523,8 +523,8 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     public var onStepTransitionArrived: ((R6X9Coordinate) -> Void)?
 
     private static let postTransitionGraceSeconds: TimeInterval = 12.0
-    private static let recoveryCooldownSeconds: TimeInterval = 45.0
-    private static let maxRecoveriesPerTarget: Int = 2
+    /// Sensible 18-second cooldown between unbounded Anti-Snapback HoldRecovery retries (no hard 2/2 cap).
+    private static let recoveryCooldownSeconds: TimeInterval = 18.0
     private static let requiredConsecutiveSnapbackReadings: Int = 4
     private static let snapbackDistanceThresholdMeters: Double = 500.0
 
@@ -1078,6 +1078,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         if verifiedLock {
             let wasLocked = isAdoptedByLocationd
             consecutiveSnapbackReadings = 0
+            recoveryAttemptsForCurrentTarget = 0
             isAdoptedByLocationd = true
             activeSession?.markCoreLocationConfirmed(true)
             isFastBursting = false
@@ -1109,11 +1110,12 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             return
         }
 
-        guard recoveryAttemptsForCurrentTarget < Self.maxRecoveriesPerTarget,
-              (now - lastSnapbackRecoveryAt) >= Self.recoveryCooldownSeconds else {
+        // Unlimited retries with sensible 18s cooldown whenever snapback persists
+        guard (now - lastSnapbackRecoveryAt) >= Self.recoveryCooldownSeconds else {
             return
         }
 
+        let triggerCount = consecutiveSnapbackReadings
         consecutiveSnapbackReadings = 0
         lastSnapbackRecoveryAt = now
         recoveryAttemptsForCurrentTarget += 1
@@ -1121,9 +1123,11 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         R6X9DiscordLogger.shared.log(
             .iap2,
             String(
-                format: "Anti-Snapback HoldRecovery (%d/%d) | delta=%.1fm | target=%@",
+                format: "Anti-Snapback HoldRecovery (retry #%d | %d/%d false | cooldown=%.0fs | delta=%.1fm) | holding target=%@",
                 recoveryAttemptsForCurrentTarget,
-                Self.maxRecoveriesPerTarget,
+                triggerCount,
+                Self.requiredConsecutiveSnapbackReadings,
+                Self.recoveryCooldownSeconds,
                 deltaToFinal,
                 finalTarget.formattedString
             )

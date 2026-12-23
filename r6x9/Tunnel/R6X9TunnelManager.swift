@@ -236,11 +236,17 @@ public final class R6X9TunnelManager: ObservableObject {
             let notifiedStatus = (notification.object as? NEVPNConnection)?.status
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                // Inspect active kernel utun interfaces BEFORE logging status transition
+                self.inspectActiveTunnelInterfaces()
                 let resolvedStatus = self.manager?.connection.status ?? notifiedStatus
                 if let resolvedStatus {
                     self.syncState(from: resolvedStatus)
+                    if resolvedStatus == .connected {
+                        // Re-inspect shortly after kernel finishes assigning utun IPv4 address
+                        try? await Task.sleep(nanoseconds: 450_000_000)
+                        self.inspectActiveTunnelInterfaces()
+                    }
                 }
-                self.inspectActiveTunnelInterfaces()
             }
         }
     }
@@ -284,10 +290,10 @@ public final class R6X9TunnelManager: ObservableObject {
         statsTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.inspectActiveTunnelInterfaces()
                 if let status = self.manager?.connection.status {
                     self.syncState(from: status)
                 }
-                self.inspectActiveTunnelInterfaces()
                 self.refreshSharedTelemetry()
             }
         }

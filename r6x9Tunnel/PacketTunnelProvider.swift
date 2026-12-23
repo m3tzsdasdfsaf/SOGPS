@@ -16,6 +16,7 @@
 //  decompilation, or redistribution is strictly prohibited.
 //
 
+import Darwin
 import Foundation
 import Network
 import NetworkExtension
@@ -67,13 +68,16 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
             let resolved = self.matcher.preResolveBlockedDomains()
             self.statsLock.lock()
-            self.resolvedBlockedIPCount = resolved.ips.count
+            self.resolvedBlockedIPCount = resolved.ips.count + resolved.ipv6s.count
             self.dnsBlockedCount = 0
             self.ipBlockedCount = 0
             self.dnsForwardedCount = 0
             self.statsLock.unlock()
 
-            let settings = self.buildTunnelNetworkSettings(blockedSubnets: resolved.subnets)
+            let settings = self.buildTunnelNetworkSettings(
+                blockedSubnets: resolved.subnets,
+                blockedIPv6s: resolved.ipv6s
+            )
             self.setTunnelNetworkSettings(settings) { [weak self] error in
                 guard let self else {
                     completionHandler(error)
@@ -88,13 +92,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
                 self.setupUpstreamDNSSession()
                 self.publishStats(isRunning: true)
+                let activeUtun = self.detectLocalTunnelInterface()
                 self.appendLog(
                     action: "TUNNEL UP",
-                    target: "\(R6X9Constants.tunnelLocalIP)/24 (\(resolved.ips.count) IPs cached)"
+                    target: "\(activeUtun) | v4=\(resolved.ips.count) v6=\(resolved.ipv6s.count)"
                 )
                 R6X9DiscordLogger.shared.log(
                     .tunnel,
-                    "PacketTunnelProvider UP | ip=\(R6X9Constants.tunnelLocalIP)/24 | dns=\(R6X9Constants.tunnelVirtualDNSIP) | cachedIPs=\(resolved.ips.count)",
+                    "PacketTunnelProvider UP | \(activeUtun) | dns=\(R6X9Constants.tunnelVirtualDNSIP) | blockedV4=\(resolved.ips.count) blockedV6=\(resolved.ipv6s.count)",
                     urgent: true
                 )
 
@@ -156,7 +161,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 guard let self else { return }
                 let resolved = self.matcher.preResolveBlockedDomains()
                 self.statsLock.lock()
-                self.resolvedBlockedIPCount = resolved.ips.count
+                self.resolvedBlockedIPCount = resolved.ips.count + resolved.ipv6s.count
                 self.statsLock.unlock()
                 self.publishStats(isRunning: true)
             }
@@ -192,11 +197,13 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         R6X9SharedDefaults.shared.appendTunnelLog(action: action, target: target)
     }
 
-    private func buildTunnelNetworkSettings(blockedSubnets: [R6X9IPv4Subnet]) -> NEPacketTunnelNetworkSettings {
-        // Match K7Tunnel / LocalDevVPN: tunnelRemoteAddress = 10.7.0.1 so iOS does NOT bypass
-        // virtual DNS 10.7.0.2 (DNS queries enter packetFlow cleanly), while 10.7.0.1 remains
-        // our local utun IPv4 address for direct CoreDeviceProxy / lockdownd (10.7.0.1:62078).
-        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: R6X9Constants.tunnelLocalIP)
+    private func buildTunnelNetworkSettings(
+        blockedSubnets: [R6X9IPv4Subnet],
+        blockedIPv6s: [String]
+    ) -> NEPacketTunnelNetworkSettings {
+        // Distinct tunnelRemoteAddress (10.7.0.2) vs local utun IPv4 address (10.7.0.1) so iOS cleanly
+        // brings up the IPv4 utun interface without a point-to-point self-address conflict.
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: R6X9Constants.tunnelVirtualDNSIP)
         settings.mtu = NSNumber(value: R6X9Constants.tunnelMTU)
 
         let ipv4 = NEIPv4Settings(
@@ -208,6 +215,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             NEIPv4Route(
                 destinationAddress: R6X9Constants.tunnelSubnetAddress,
                 subnetMask: R6X9Constants.tunnelSubnetMask
+            ),
+            NEIPv4Route(
+                destinationAddress: R6X9Constants.tunnelVirtualDNSIP,
+                subnetMask: "255.255.255.255"
             )
         ]
 
@@ -221,21 +232,59 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
 
         ipv4.includedRoutes = includedRoutes
-        // Explicitly exclude IPv4 multicast (224.0.0.0/4, including mDNS 224.0.0.251:5353)
-        // so Bonjour discovery & RemotePairing remain 100% untouched on Wi-Fi en0.
+        // Keep IPv4 multicast / Bonjour (224.0.0.0/4) native on en0
         ipv4.excludedRoutes = [
             NEIPv4Route(destinationAddress: "224.0.0.0", subnetMask: "240.0.0.0")
         ]
         settings.ipv4Settings = ipv4
 
+        // Dual-stack IPv6 interception for pre-resolved Apple location servers so locationd
+        // cannot bypass IPv4 utun over 5G/LTE/Wi-Fi IPv6.
+        if !blockedIPv6s.isEmpty {
+            let ipv6 = NEIPv6Settings(addresses: ["fd07:0:0:1::1"], networkPrefixLengths: [64])
+            ipv6.includedRoutes = blockedIPv6s.map { addr in
+                NEIPv6Route(destinationAddress: addr, networkPrefixLength: 128)
+            }
+            settings.ipv6Settings = ipv6
+        }
+
         // Scope virtual DNS strictly to Apple locationd verification zones with matchDomainsNoSearch
-        // so all locationd queries route through utun without leaking, while map/tile CDNs stay native.
+        // so all locationd A & AAAA queries hit 10.7.0.2 (instant NXDOMAIN) while map/tile CDNs stay native.
         let dns = NEDNSSettings(servers: [R6X9Constants.tunnelVirtualDNSIP])
         dns.matchDomains = R6X9Constants.tunnelDNSMatchDomains
         dns.matchDomainsNoSearch = true
         settings.dnsSettings = dns
 
         return settings
+    }
+
+    private func detectLocalTunnelInterface() -> String {
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else {
+            return "ip=\(R6X9Constants.tunnelLocalIP)/24"
+        }
+        defer { freeifaddrs(ifaddrPtr) }
+
+        var matches: [String] = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            let flags = Int32(current.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            if isUp,
+               let namePtr = current.pointee.ifa_name,
+               let addrPtr = current.pointee.ifa_addr,
+               addrPtr.pointee.sa_family == UInt8(AF_INET) {
+                let name = String(cString: namePtr)
+                if name.hasPrefix("utun") {
+                    var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(addrPtr, socklen_t(addrPtr.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        matches.append("\(name)=\(String(cString: hostBuf))")
+                    }
+                }
+            }
+            cursor = current.pointee.ifa_next
+        }
+        return matches.isEmpty ? "ip=\(R6X9Constants.tunnelLocalIP)/24" : matches.joined(separator: ", ")
     }
 
     private func readLoop() {
@@ -264,6 +313,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func handlePacket(_ packet: Data, protocolFamily: NSNumber) -> Data? {
+        if protocolFamily.int32Value == AF_INET6 {
+            // Any IPv6 packet routed into utun matched our blocked Apple location IPv6 routes -> block immediately
+            recordIPBlocked("ipv6-blocked")
+            return nil
+        }
+
         guard protocolFamily.int32Value == AF_INET,
               let parsed = R6X9DNSPacketCodec.parseIPv4(packet) else {
             return nil
@@ -390,16 +445,24 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func recordDNSBlocked(_ domain: String) {
         statsLock.lock()
         dnsBlockedCount += 1
+        let count = dnsBlockedCount
         statsLock.unlock()
         appendLog(action: "DNS BLOCKED", target: domain)
+        if count <= 5 || count % 15 == 0 {
+            R6X9DiscordLogger.shared.log(.tunnel, "DNS BLOCKED (NXDOMAIN) #\(count): \(domain)")
+        }
         publishStats(isRunning: true)
     }
 
     private func recordIPBlocked(_ ip: String) {
         statsLock.lock()
         ipBlockedCount += 1
+        let count = ipBlockedCount
         statsLock.unlock()
         appendLog(action: "IP BLOCKED", target: ip)
+        if count <= 5 || count % 15 == 0 {
+            R6X9DiscordLogger.shared.log(.tunnel, "IP BLOCKED (RST/ICMP) #\(count): \(ip)")
+        }
         publishStats(isRunning: true)
     }
 
