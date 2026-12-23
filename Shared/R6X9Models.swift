@@ -373,6 +373,9 @@ public struct R6X9TunnelStats: Codable, Sendable {
     public var packetsWritten: UInt64
     public var lastPacketAt: Date?
     public var readLoopActive: Bool
+    public var readLoopIterations: UInt64
+    public var startTunnelCount: Int
+    public var isFallbackDefault: Bool
 
     enum CodingKeys: String, CodingKey {
         case isRunning
@@ -385,6 +388,9 @@ public struct R6X9TunnelStats: Codable, Sendable {
         case packetsWritten
         case lastPacketAt
         case readLoopActive
+        case readLoopIterations
+        case startTunnelCount
+        case isFallbackDefault
     }
 
     public init(
@@ -397,7 +403,10 @@ public struct R6X9TunnelStats: Codable, Sendable {
         packetsRead: UInt64 = 0,
         packetsWritten: UInt64 = 0,
         lastPacketAt: Date? = nil,
-        readLoopActive: Bool = false
+        readLoopActive: Bool = false,
+        readLoopIterations: UInt64 = 0,
+        startTunnelCount: Int = 0,
+        isFallbackDefault: Bool = false
     ) {
         self.isRunning = isRunning
         self.dnsBlockedCount = dnsBlockedCount
@@ -409,6 +418,9 @@ public struct R6X9TunnelStats: Codable, Sendable {
         self.packetsWritten = packetsWritten
         self.lastPacketAt = lastPacketAt
         self.readLoopActive = readLoopActive
+        self.readLoopIterations = readLoopIterations
+        self.startTunnelCount = startTunnelCount
+        self.isFallbackDefault = isFallbackDefault
     }
 
     public init(from decoder: Decoder) throws {
@@ -423,5 +435,65 @@ public struct R6X9TunnelStats: Codable, Sendable {
         self.packetsWritten = try container.decodeIfPresent(UInt64.self, forKey: .packetsWritten) ?? 0
         self.lastPacketAt = try container.decodeIfPresent(Date.self, forKey: .lastPacketAt)
         self.readLoopActive = try container.decodeIfPresent(Bool.self, forKey: .readLoopActive) ?? false
+        self.readLoopIterations = try container.decodeIfPresent(UInt64.self, forKey: .readLoopIterations) ?? 0
+        self.startTunnelCount = try container.decodeIfPresent(Int.self, forKey: .startTunnelCount) ?? 0
+        self.isFallbackDefault = try container.decodeIfPresent(Bool.self, forKey: .isFallbackDefault) ?? false
+    }
+}
+
+/// Canonical IPC payload shared between `r6x9` and `r6x9Tunnel` over `sendProviderMessage`.
+public struct R6X9TunnelIPCSnapshot: Codable, Sendable {
+    public let schemaVersion: Int
+    public let stats: R6X9TunnelStats
+    public let logs: [R6X9TunnelLogEntry]
+    public let extensionBundleID: String
+    public let uptimeSeconds: Double
+    public let lastStartError: String?
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion
+        case stats
+        case logs
+        case extensionBundleID
+        case uptimeSeconds
+        case lastStartError
+    }
+
+    public init(
+        schemaVersion: Int = 2,
+        stats: R6X9TunnelStats,
+        logs: [R6X9TunnelLogEntry],
+        extensionBundleID: String = "",
+        uptimeSeconds: Double = 0,
+        lastStartError: String? = nil
+    ) {
+        self.schemaVersion = schemaVersion
+        self.stats = stats
+        self.logs = logs
+        self.extensionBundleID = extensionBundleID
+        self.uptimeSeconds = uptimeSeconds
+        self.lastStartError = lastStartError
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? 1
+        self.stats = try container.decodeIfPresent(R6X9TunnelStats.self, forKey: .stats) ?? R6X9TunnelStats(isFallbackDefault: true)
+        self.logs = try container.decodeIfPresent([R6X9TunnelLogEntry].self, forKey: .logs) ?? []
+        self.extensionBundleID = try container.decodeIfPresent(String.self, forKey: .extensionBundleID) ?? ""
+        self.uptimeSeconds = try container.decodeIfPresent(Double.self, forKey: .uptimeSeconds) ?? 0
+        self.lastStartError = try container.decodeIfPresent(String.self, forKey: .lastStartError)
+    }
+
+    public static func makeEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .secondsSince1970
+        return encoder
+    }
+
+    public static func makeDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        return decoder
     }
 }

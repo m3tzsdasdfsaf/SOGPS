@@ -55,6 +55,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var packetsWritten: UInt64 = 0
     private var lastPacketAt: Date? = nil
     private var readLoopActive: Bool = false
+    private var readLoopIterations: UInt64 = 0
+    private var startTunnelCount: Int = 0
+    private var tunnelStartedAt: TimeInterval = 0
+    private var lastStartError: String? = nil
     private var isStopping: Bool = false
     private var loggedLoopbackHandshake: Bool = false
 
@@ -75,6 +79,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         isStopping = false
         loggedLoopbackHandshake = false
         readLoopActive = false
+        readLoopIterations = 0
+        startTunnelCount += 1
+        tunnelStartedAt = ProcessInfo.processInfo.systemUptime
+        lastStartError = nil
         packetsRead = 0
         packetsWritten = 0
         lastPacketAt = nil
@@ -108,6 +116,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     return
                 }
                 if let error {
+                    self.statsLock.lock()
+                    self.lastStartError = error.localizedDescription
+                    self.readLoopActive = false
+                    self.statsLock.unlock()
+                    self.publishStats(isRunning: false)
                     self.logger.error("setTunnelNetworkSettings failed: \(error.localizedDescription)")
                     R6X9DiscordLogger.shared.logError("PacketTunnelProvider.setTunnelNetworkSettings", error.localizedDescription)
                     completionHandler(error)
@@ -160,19 +173,22 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private var inMemoryLogs: [R6X9TunnelLogEntry] = []
 
-    private struct TunnelIPCSnapshot: Codable {
-        let stats: R6X9TunnelStats
-        let logs: [R6X9TunnelLogEntry]
-    }
-
     public override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
-        guard let command = String(data: messageData, encoding: .utf8) else {
+        guard let rawCommand = String(data: messageData, encoding: .utf8) else {
             completionHandler?(nil)
             return
         }
+        let command = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if command == "PING" {
-            completionHandler?(Data("PONG".utf8))
+            statsLock.lock()
+            let active = readLoopActive
+            let iters = readLoopIterations
+            let pkts = packetsRead
+            statsLock.unlock()
+            let extID = Bundle.main.bundleIdentifier ?? R6X9Constants.tunnelBundleIdentifier
+            let pong = "PONG|ext=\(extID)|readLoop=\(active)|iters=\(iters)|pkts=\(pkts)"
+            completionHandler?(Data(pong.utf8))
             return
         }
 
@@ -209,6 +225,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func buildIPCSnapshotData() -> Data? {
+        let nowUptime = ProcessInfo.processInfo.systemUptime
         statsLock.lock()
         let snapshot = R6X9TunnelStats(
             isRunning: !isStopping,
@@ -220,11 +237,39 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             packetsRead: packetsRead,
             packetsWritten: packetsWritten,
             lastPacketAt: lastPacketAt,
-            readLoopActive: readLoopActive
+            readLoopActive: readLoopActive,
+            readLoopIterations: readLoopIterations,
+            startTunnelCount: startTunnelCount,
+            isFallbackDefault: false
         )
+        let uptime = tunnelStartedAt > 0 ? max(0.0, nowUptime - tunnelStartedAt) : 0.0
+        let errCopy = lastStartError
         let logsCopy = Array(inMemoryLogs.prefix(60))
         statsLock.unlock()
-        return try? JSONEncoder().encode(TunnelIPCSnapshot(stats: snapshot, logs: logsCopy))
+
+        let extID = Bundle.main.bundleIdentifier ?? R6X9Constants.tunnelBundleIdentifier
+        let envelope = R6X9TunnelIPCSnapshot(
+            schemaVersion: 2,
+            stats: snapshot,
+            logs: logsCopy,
+            extensionBundleID: extID,
+            uptimeSeconds: uptime,
+            lastStartError: errCopy
+        )
+        do {
+            return try R6X9TunnelIPCSnapshot.makeEncoder().encode(envelope)
+        } catch {
+            logger.error("buildIPCSnapshotData encode error: \(error.localizedDescription)")
+            let minimal = R6X9TunnelIPCSnapshot(
+                schemaVersion: 2,
+                stats: snapshot,
+                logs: [],
+                extensionBundleID: extID,
+                uptimeSeconds: uptime,
+                lastStartError: "encode_error: \(error.localizedDescription)"
+            )
+            return try? R6X9TunnelIPCSnapshot.makeEncoder().encode(minimal)
+        }
     }
 
     private func appendLog(action: String, target: String) {
@@ -335,11 +380,18 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             guard let self, !self.isTunnelStopping() else { return }
 
             self.packetQueue.async {
+                var shouldPublishFirstPacket = false
+                self.statsLock.lock()
+                self.readLoopIterations &+= 1
                 if !packets.isEmpty {
-                    self.statsLock.lock()
+                    let wasZero = (self.packetsRead == 0)
                     self.packetsRead &+= UInt64(packets.count)
                     self.lastPacketAt = Date()
-                    self.statsLock.unlock()
+                    shouldPublishFirstPacket = wasZero
+                }
+                self.statsLock.unlock()
+                if shouldPublishFirstPacket {
+                    self.publishStats(isRunning: true)
                 }
 
                 var reflectedPackets: [Data] = []
@@ -586,7 +638,10 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             packetsRead: packetsRead,
             packetsWritten: packetsWritten,
             lastPacketAt: lastPacketAt,
-            readLoopActive: readLoopActive
+            readLoopActive: readLoopActive,
+            readLoopIterations: readLoopIterations,
+            startTunnelCount: startTunnelCount,
+            isFallbackDefault: false
         )
         statsLock.unlock()
         R6X9SharedDefaults.shared.tunnelStats = snapshot

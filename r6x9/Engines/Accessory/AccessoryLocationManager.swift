@@ -629,6 +629,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     private var lastLocationCallbackAt: TimeInterval = 0
     private var recoveryAttemptsForCurrentTarget: Int = 0
     private var loggedHoldRecoveryExhausted: Bool = false
+    private var pendingAttemptOutcomeCheck: Int? = nil
     private var consecutiveSnapbackReadings: Int = 0
     private var lastLoggedCLProduced: Bool? = nil
     private var lastLoggedCLSimulated: Bool? = nil
@@ -1064,6 +1065,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         convergenceDistanceMeters = nil
         holdRecoveryState = .idle
         loggedHoldRecoveryExhausted = false
+        pendingAttemptOutcomeCheck = nil
         resetDeadReckoningTracker()
         R6X9DiscordLogger.shared.log(.iap2, "Virtual MFi GPS STOPPED | frames=\(framesSent)")
 
@@ -1130,7 +1132,8 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                         produced: false,
                         deltaToFinal: delta,
                         finalTarget: finalTarget,
-                        now: now
+                        now: now,
+                        sampleOrigin: "watchdog"
                     )
                 }
             }
@@ -1178,6 +1181,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     private func resetRecoveryBudgetForNewTarget() {
         recoveryAttemptsForCurrentTarget = 0
         loggedHoldRecoveryExhausted = false
+        pendingAttemptOutcomeCheck = nil
         holdRecoveryState = .idle
         lastSnapbackRecoveryAt = 0
         lastStepCompletedAt = 0
@@ -1317,7 +1321,18 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         let verifiedLock = produced && isFresh && !isDeadReckoningFrozen && deltaToFinal < 100.0
         if verifiedLock {
             let wasLocked = isAdoptedByLocationd
-            if holdRecoveryState != .idle {
+            if let attempt = pendingAttemptOutcomeCheck {
+                R6X9DiscordLogger.shared.log(
+                    .iap2,
+                    String(
+                        format: "HoldRecovery attempt %d/%d SUCCEEDED — CoreLocation adopted accessory | Δ=%.1fm",
+                        attempt,
+                        Self.maxRecoveryAttemptsPerTarget,
+                        deltaToFinal
+                    )
+                )
+                pendingAttemptOutcomeCheck = nil
+            } else if holdRecoveryState != .idle {
                 R6X9DiscordLogger.shared.log(
                     .iap2,
                     String(format: "HoldRecovery cleared — verified lock restored | Δ=%.1fm", deltaToFinal)
@@ -1335,6 +1350,21 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             }
             return
         } else {
+            if !produced, let attempt = pendingAttemptOutcomeCheck {
+                R6X9DiscordLogger.shared.log(
+                    .iap2,
+                    String(
+                        format: "HoldRecovery attempt %d/%d UNADOPTED | linkStreaming=%@ linkAckFrames=%llu | clSrc=%@ Δ=%.1fm (CoreLocation selected non-accessory source)",
+                        attempt,
+                        Self.maxRecoveryAttemptsPerTarget,
+                        isSubscribedByLocationd ? "true" : "false",
+                        framesSent,
+                        simulated ? "simulated" : "system",
+                        deltaToFinal
+                    )
+                )
+                pendingAttemptOutcomeCheck = nil
+            }
             isAdoptedByLocationd = false
             activeSession?.markCoreLocationConfirmed(false)
         }
@@ -1343,18 +1373,20 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             produced: produced,
             deltaToFinal: deltaToFinal,
             finalTarget: finalTarget,
-            now: now
+            now: now,
+            sampleOrigin: "callback"
         )
     }
 
     /// Evaluates snapback after the 12s post-transition grace period; triggers bounded HoldRecovery
     /// retries (max 5 per target with progressive backoff 15/20/30/45/60s) once 4 consecutive
-    /// `!produced && Δ > 500m` samples occur.
+    /// `!produced && Δ > 500m` samples occur. Tracks link-ACK vs CoreLocation adoption outcome.
     private func processSnapbackSample(
         produced: Bool,
         deltaToFinal: Double,
         finalTarget: R6X9Coordinate,
-        now: TimeInterval
+        now: TimeInterval,
+        sampleOrigin: String
     ) {
         // 2. Disable Anti-Snapback for 12s after 7-step Task finishes
         if lastStepCompletedAt > 0 {
@@ -1383,13 +1415,16 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                 loggedHoldRecoveryExhausted = true
                 R6X9DiscordLogger.shared.log(
                     .iap2,
-                    "Anti-Snapback HoldRecovery EXHAUSTED (\(recoveryAttemptsForCurrentTarget)/\(Self.maxRecoveryAttemptsPerTarget)) | halting retries until target changes or lock recovers"
+                    "Anti-Snapback HoldRecovery EXHAUSTED (\(recoveryAttemptsForCurrentTarget)/\(Self.maxRecoveryAttemptsPerTarget)) | accState=\(accessorySessionState) sub=\(isSubscribedByLocationd) linkAckFrames=\(framesSent) | halting retries until target changes or lock recovers"
                 )
             }
             return
         }
 
-        consecutiveSnapbackReadings += 1
+        // Cap false count at requiredConsecutiveSnapbackReadings so cooldown ticks never report "7/4"
+        if consecutiveSnapbackReadings < Self.requiredConsecutiveSnapbackReadings {
+            consecutiveSnapbackReadings += 1
+        }
         activeSession?.triggerFastBurst(seconds: 15.0)
         if consecutiveSnapbackReadings < Self.requiredConsecutiveSnapbackReadings {
             holdRecoveryState = .monitoring(
@@ -1399,9 +1434,10 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             R6X9DiscordLogger.shared.log(
                 .iap2,
                 String(
-                    format: "HoldRecovery sample %d/%d | Δ=%.1fm",
+                    format: "HoldRecovery sample %d/%d | origin=%@ | Δ=%.1fm",
                     consecutiveSnapbackReadings,
                     Self.requiredConsecutiveSnapbackReadings,
+                    sampleOrigin,
                     deltaToFinal
                 )
             )
@@ -1422,6 +1458,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         consecutiveSnapbackReadings = 0
         lastSnapbackRecoveryAt = now
         recoveryAttemptsForCurrentTarget = nextAttempt
+        pendingAttemptOutcomeCheck = recoveryAttemptsForCurrentTarget
         holdRecoveryState = .recovering(
             attempt: recoveryAttemptsForCurrentTarget,
             maxAttempts: Self.maxRecoveryAttemptsPerTarget
@@ -1430,11 +1467,12 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         R6X9DiscordLogger.shared.log(
             .iap2,
             String(
-                format: "Anti-Snapback HoldRecovery (attempt %d/%d | %d/%d false | cooldown=%.0fs | delta=%.1fm) | holding target=%@",
+                format: "Anti-Snapback HoldRecovery (attempt %d/%d | %d/%d false | origin=%@ | cooldown=%.0fs | delta=%.1fm) | holding target=%@",
                 recoveryAttemptsForCurrentTarget,
                 Self.maxRecoveryAttemptsPerTarget,
                 triggerCount,
                 Self.requiredConsecutiveSnapbackReadings,
+                sampleOrigin,
                 cooldown,
                 deltaToFinal,
                 finalTarget.formattedString

@@ -35,6 +35,8 @@ public final class R6X9TunnelManager: ObservableObject {
     @Published public private(set) var logs: [R6X9TunnelLogEntry] = R6X9SharedDefaults.shared.tunnelLogs
     @Published public var blockedDomains: [String] = R6X9SharedDefaults.shared.blockedDomains
     @Published public private(set) var ipcHealthy: Bool = false
+    @Published public private(set) var telemetrySourceLabel: String = "UNINITIALIZED"
+    @Published public private(set) var ipcDiagnosticDetail: String = "Idle"
     @Published public private(set) var lastError: String?
 
     private var manager: NETunnelProviderManager?
@@ -184,9 +186,21 @@ public final class R6X9TunnelManager: ObservableObject {
 
         do {
             let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-            // Match exact resolved extension bundle ID first; fall back to any profile owned by this app
-            // (crucial when UDID signing services rename bundle IDs across reinstalls).
+            let appGroupOK = R6X9SharedDefaults.shared.isAppGroupContainerAvailable
+            let summary = managers.map { mgr in
+                let bid = (mgr.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier ?? "nil"
+                return "\(bid):status=\(mgr.connection.status.rawValue)"
+            }.joined(separator: ", ")
+            R6X9DiscordLogger.shared.log(
+                .tunnel,
+                "loadOrCreateProfile | count=\(managers.count) | targetExtID=\(targetExtID) | appGroupAvailable=\(appGroupOK) | profiles=[\(summary)]"
+            )
+            // Prefer exact matching extension bundle ID that is actively connected/connecting,
+            // then any exact match, then fallback to managers.first for UDID-renamed installs.
             if let existing = managers.first(where: {
+                ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == targetExtID
+                    && ($0.connection.status == .connected || $0.connection.status == .connecting)
+            }) ?? managers.first(where: {
                 ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == targetExtID
             }) ?? managers.first {
                 if let proto = existing.protocolConfiguration as? NETunnelProviderProtocol,
@@ -369,12 +383,6 @@ public final class R6X9TunnelManager: ObservableObject {
         if foundR6X9IP {
             detectedTunnelInterfaceSummary = utunIPv4Entries.joined(separator: ", ")
             hasExternalVPNActive = false
-            // If r6x9Tunnel's 10.7.0.1 utun interface is genuinely up and our stats show running,
-            // make sure connectionState doesn't stay falsely stuck on disconnected if observer missed a tick.
-            if connectionState == .disconnected && stats.isRunning {
-                connectionState = .connected
-                rawNEVPNStatusLabel = "Active (utun 10.7.0.1)"
-            }
         } else if !utunIPv4Entries.isEmpty {
             detectedTunnelInterfaceSummary = utunIPv4Entries.joined(separator: ", ")
             hasExternalVPNActive = (connectionState != .connected)
@@ -384,32 +392,81 @@ public final class R6X9TunnelManager: ObservableObject {
         }
     }
 
-    private struct TunnelIPCSnapshot: Codable {
-        let stats: R6X9TunnelStats
-        let logs: [R6X9TunnelLogEntry]
+    /// On-demand diagnostic IPC probe (`PING` + `GET_STATS`) logged explicitly.
+    public func probeIPC() {
+        guard let session = manager?.connection as? NETunnelProviderSession else {
+            R6X9DiscordLogger.shared.log(.tunnel, "IPC PROBE: no NETunnelProviderSession")
+            return
+        }
+        let sessionStatus = session.status.rawValue
+        let protoID = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier ?? "nil"
+        do {
+            try session.sendProviderMessage(Data("PING".utf8)) { [weak self] data in
+                let reply = data.flatMap { String(data: $0, encoding: .utf8) } ?? (data == nil ? "<nil>" : "<\(data!.count)B non-utf8>")
+                Task { @MainActor [weak self] in
+                    R6X9DiscordLogger.shared.log(
+                        .tunnel,
+                        "IPC PROBE PING | status=\(sessionStatus) | protoExtID=\(protoID) | reply=\(reply)"
+                    )
+                    self?.refreshSharedTelemetry()
+                }
+            }
+        } catch {
+            R6X9DiscordLogger.shared.log(.tunnel, "IPC PROBE PING error: \(error.localizedDescription)")
+        }
     }
 
     private func refreshSharedTelemetry() {
         // Primary: live IPC directly from `r6x9Tunnel` over `NETunnelProviderSession.sendProviderMessage`
-        // (works 100% even when UDID re-signing alters or strips the App Group identifier).
+        // (works even when UDID re-signing alters or strips the App Group identifier).
         if let session = manager?.connection as? NETunnelProviderSession,
-           connectionState == .connected {
+           connectionState == .connected,
+           session.status == .connected {
             guard !isPollingIPC else { return }
             isPollingIPC = true
+            let protoID = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier ?? "nil"
+            let appGroupOK = R6X9SharedDefaults.shared.isAppGroupContainerAvailable
             do {
                 try session.sendProviderMessage(Data("GET_STATS".utf8)) { [weak self] responseData in
-                    let decoded = responseData.flatMap { try? JSONDecoder().decode(TunnelIPCSnapshot.self, from: $0) }
+                    var decodedSnapshot: R6X9TunnelIPCSnapshot?
+                    var failureDetail: String?
+                    if let responseData {
+                        if responseData.isEmpty {
+                            failureDetail = "GET_STATS returned 0 bytes"
+                        } else {
+                            do {
+                                decodedSnapshot = try R6X9TunnelIPCSnapshot.makeDecoder().decode(R6X9TunnelIPCSnapshot.self, from: responseData)
+                            } catch let primaryError {
+                                if let legacy = try? JSONDecoder().decode(R6X9TunnelIPCSnapshot.self, from: responseData) {
+                                    decodedSnapshot = legacy
+                                } else {
+                                    let preview = String(decoding: responseData.prefix(160), as: UTF8.self)
+                                    failureDetail = "GET_STATS decode failed (\(responseData.count)B): \(primaryError) | preview=\(preview)"
+                                }
+                            }
+                        }
+                    } else {
+                        failureDetail = "GET_STATS returned nil (status=\(session.status.rawValue), protoExtID=\(protoID), resolvedExtID=\(R6X9Constants.resolvedTunnelBundleIdentifier), appGroupAvailable=\(appGroupOK))"
+                    }
+
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         self.isPollingIPC = false
-                        if let decoded {
+                        if let decoded = decodedSnapshot {
                             self.ipcHealthy = true
+                            self.telemetrySourceLabel = "IPC"
+                            self.ipcDiagnosticDetail = "OK (v\(decoded.schemaVersion), ext=\(decoded.extensionBundleID))"
                             self.stats = decoded.stats
                             self.logs = decoded.logs
                             self.forwardTunnelExtensionLogsToAppLogger(stats: decoded.stats, entries: decoded.logs)
                         } else {
                             self.ipcHealthy = false
-                            self.logIPCWarningIfNeeded("GET_STATS returned nil/undecodable payload — falling back to shared defaults")
+                            let reason = failureDetail ?? "GET_STATS unknown failure"
+                            self.ipcDiagnosticDetail = reason
+                            self.logIPCWarningIfNeeded(reason)
+                            if responseData == nil {
+                                self.sendOneShotPingDiagnostic(session: session, protoID: protoID)
+                            }
                             self.applyFallbackSharedTelemetry()
                         }
                     }
@@ -418,6 +475,7 @@ public final class R6X9TunnelManager: ObservableObject {
             } catch {
                 isPollingIPC = false
                 ipcHealthy = false
+                ipcDiagnosticDetail = "sendProviderMessage error: \(error.localizedDescription)"
                 logIPCWarningIfNeeded("sendProviderMessage GET_STATS error: \(error.localizedDescription)")
                 logger.debug("sendProviderMessage GET_STATS fallback: \(error.localizedDescription)")
             }
@@ -428,9 +486,22 @@ public final class R6X9TunnelManager: ObservableObject {
         applyFallbackSharedTelemetry()
     }
 
+    private func sendOneShotPingDiagnostic(session: NETunnelProviderSession, protoID: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard (now - lastIPCErrorLogAt) < 1.0 else { return }
+        try? session.sendProviderMessage(Data("PING".utf8)) { data in
+            let reply = data.flatMap { String(data: $0, encoding: .utf8) } ?? (data == nil ? "<nil>" : "<\(data!.count)B>")
+            R6X9DiscordLogger.shared.log(
+                .tunnel,
+                "IPC PING diagnostic | protoExtID=\(protoID) | reply=\(reply)"
+            )
+        }
+    }
+
     private func applyFallbackSharedTelemetry() {
         let fallbackStats = R6X9SharedDefaults.shared.tunnelStats
         let fallbackLogs = R6X9SharedDefaults.shared.tunnelLogs
+        telemetrySourceLabel = fallbackStats.isFallbackDefault ? "EMPTY_DEFAULT" : "APP_GROUP"
         stats = fallbackStats
         logs = fallbackLogs
         forwardTunnelExtensionLogsToAppLogger(stats: fallbackStats, entries: fallbackLogs)
@@ -468,7 +539,7 @@ public final class R6X9TunnelManager: ObservableObject {
             lastStatsLogAt = now
             R6X9DiscordLogger.shared.log(
                 .tunnel,
-                "Tunnel stats | utun=\(detectedTunnelInterfaceSummary) | ipc=\(ipcHealthy ? "OK" : "FALLBACK") | readLoop=\(stats.readLoopActive) | pktsRead=\(stats.packetsRead) | pktsWritten=\(stats.packetsWritten) | dnsBlocked=\(stats.dnsBlockedCount) | ipBlocked=\(stats.ipBlockedCount) | dnsFwd=\(stats.dnsForwardedCount) | cachedIPs=\(stats.resolvedBlockedIPCount)"
+                "Tunnel stats | utun=\(detectedTunnelInterfaceSummary) | vpnStatus=\(rawNEVPNStatusLabel) | ipc=\(ipcHealthy ? "OK" : "FAIL") | dataSrc=\(telemetrySourceLabel) | readLoop=\(stats.readLoopActive) (iters=\(stats.readLoopIterations)) | pktsRead=\(stats.packetsRead) | pktsWritten=\(stats.packetsWritten) | dnsBlocked=\(stats.dnsBlockedCount) | ipBlocked=\(stats.ipBlockedCount) | dnsFwd=\(stats.dnsForwardedCount) | cachedIPs=\(stats.resolvedBlockedIPCount)"
             )
         }
     }

@@ -14,6 +14,7 @@ import Foundation
 public final class R6X9SharedDefaults: @unchecked Sendable {
     public static let shared = R6X9SharedDefaults()
 
+    public let isAppGroupContainerAvailable: Bool
     private let defaults: UserDefaults
     private let lock = NSLock()
 
@@ -25,7 +26,11 @@ public final class R6X9SharedDefaults: @unchecked Sendable {
     }
 
     private init() {
-        if let groupDefaults = UserDefaults(suiteName: R6X9Constants.appGroupIdentifier) {
+        let hasContainer = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: R6X9Constants.appGroupIdentifier
+        ) != nil
+        self.isAppGroupContainerAvailable = hasContainer
+        if hasContainer, let groupDefaults = UserDefaults(suiteName: R6X9Constants.appGroupIdentifier) {
             self.defaults = groupDefaults
         } else {
             self.defaults = .standard
@@ -66,7 +71,7 @@ public final class R6X9SharedDefaults: @unchecked Sendable {
             defer { lock.unlock() }
             guard let data = defaults.data(forKey: Keys.tunnelStats),
                   let decoded = try? JSONDecoder().decode(R6X9TunnelStats.self, from: data) else {
-                return R6X9TunnelStats()
+                return R6X9TunnelStats(isFallbackDefault: true)
             }
             return decoded
         }
