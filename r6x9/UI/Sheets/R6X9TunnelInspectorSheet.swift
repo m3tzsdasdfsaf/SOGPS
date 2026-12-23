@@ -62,44 +62,6 @@ public struct R6X9TunnelInspectorSheet: View {
                     .foregroundStyle(.white)
             }
 
-            Toggle(isOn: $appState.steppedTransitionEnabled) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(loc.t(.steppedTransitionTitle))
-                        .font(.system(size: 13, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.white)
-                    Text(loc.t(.steppedTransitionSubtitle))
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.white.opacity(0.58))
-                }
-            }
-            .tint(R6X9Theme.accentBright)
-
-            if appState.steppedTransitionEnabled {
-                HStack(spacing: 8) {
-                    Text(loc.t(.stepDistanceLabel))
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.7))
-                    Spacer()
-                    ForEach([5.0, 10.0, 15.0], id: \.self) { km in
-                        let selected = Int(appState.stepDistanceKm.rounded()) == Int(km)
-                        Button {
-                            R6X9Theme.hapticLight()
-                            appState.stepDistanceKm = km
-                        } label: {
-                            Text("\(Int(km)) km")
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundStyle(selected ? .white : .white.opacity(0.65))
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(selected ? R6X9Theme.accent : R6X9Theme.surfaceElevated, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-
-            Divider().background(Color.white.opacity(0.08))
-
             Toggle(isOn: $appState.microJitterEnabled) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(loc.t(.microJitterTitle))

@@ -228,10 +228,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         ]
         settings.ipv4Settings = ipv4
 
-        // Scope virtual DNS strictly to Apple location verification domains so normal internet
-        // traffic and MapKit tile CDNs resolve natively at full speed without tunnel overhead.
+        // Scope virtual DNS strictly to Apple locationd verification zones with matchDomainsNoSearch
+        // so all locationd queries route through utun without leaking, while map/tile CDNs stay native.
         let dns = NEDNSSettings(servers: [R6X9Constants.tunnelVirtualDNSIP])
         dns.matchDomains = R6X9Constants.tunnelDNSMatchDomains
+        dns.matchDomainsNoSearch = true
         settings.dnsSettings = dns
 
         return settings
@@ -289,11 +290,17 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             return nil
         }
 
-        // 1. IP-Level Blocking
+        // 1. Instant Active IP-Level Rejection (TCP RST / ICMP Unreachable instead of silent DROP)
         if matcher.isIPBlocked(parsed.destinationIP) {
             let ipStr = R6X9DomainMatcher.ipv4String(from: parsed.destinationIP)
-            recordIPBlocked(ipStr)
-            return nil
+            recordIPBlocked("\(ipStr):\(parsed.destinationPort)")
+            if parsed.protocolNumber == R6X9DNSPacketCodec.protoTCP {
+                return R6X9DNSPacketCodec.tcpResetReply(for: packet)
+            }
+            if parsed.protocolNumber == R6X9DNSPacketCodec.protoUDP {
+                return R6X9DNSPacketCodec.icmpUnreachableReply(for: packet, code: 3)
+            }
+            return R6X9DNSPacketCodec.icmpUnreachableReply(for: packet, code: 1)
         }
 
         // 2. DNS-Level Inspection (UDP port 53)

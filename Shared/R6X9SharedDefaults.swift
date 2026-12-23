@@ -36,26 +36,27 @@ public final class R6X9SharedDefaults: @unchecked Sendable {
         get {
             lock.lock()
             defer { lock.unlock() }
+            var merged = R6X9Constants.defaultBlockedDomains
             if let saved = defaults.stringArray(forKey: Keys.blockedDomains), !saved.isEmpty {
-                // Sanitize legacy MapKit tile-blocking entries so Apple Maps tiles always load fast
-                let sanitized = saved.filter { domain in
-                    let lower = domain.lowercased()
-                    return lower != "configuration.ls.apple.com" && !lower.hasPrefix("gspe")
-                }
-                if !sanitized.isEmpty {
-                    return sanitized
+                var seen = Set(merged.map { $0.lowercased() })
+                for domain in saved {
+                    let lower = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard !lower.isEmpty,
+                          !lower.hasPrefix("map"),
+                          !lower.hasPrefix("tile"),
+                          seen.insert(lower).inserted else { continue }
+                    merged.append(lower)
                 }
             }
-            return R6X9Constants.defaultBlockedDomains
+            return merged
         }
         set {
             lock.lock()
             defer { lock.unlock() }
-            let sanitized = newValue.filter { domain in
-                let lower = domain.lowercased()
-                return lower != "configuration.ls.apple.com" && !lower.hasPrefix("gspe")
-            }
-            defaults.set(sanitized.isEmpty ? R6X9Constants.defaultBlockedDomains : sanitized, forKey: Keys.blockedDomains)
+            let filtered = newValue
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty && !$0.hasPrefix("map") && !$0.hasPrefix("tile") }
+            defaults.set(filtered.isEmpty ? R6X9Constants.defaultBlockedDomains : filtered, forKey: Keys.blockedDomains)
         }
     }
 

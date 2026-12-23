@@ -48,43 +48,94 @@ public enum R6X9Constants {
     public static let upstreamDNSSecondary = "1.1.1.1"
     public static let tunnelMTU = 1400
 
-    /// Scoped DNS match domains so `r6x9Tunnel` intercepts Apple location verification
-    /// domains without hijacking normal internet traffic, MapKit tile CDNs, or local `.local` mDNS.
+    /// Scoped DNS match domains so `r6x9Tunnel` intercepts ALL Apple `locationd` Wi-Fi / Cell /
+    /// Telemetry DNS lookups inside `utun` without blocking `map*.apple.com` or `tile*.apple.com`.
     public static let tunnelDNSMatchDomains: [String] = [
         "gs-loc.apple.com",
         "gs-loc-cn.apple.com",
+        "gs-loc-new.apple.com",
+        "ls.apple.com",
+        "location.apple.com",
+        "cl.apple.com",
+        "cl1.apple.com",
+        "cl2.apple.com",
+        "cl3.apple.com",
+        "cl4.apple.com",
+        "cl5.apple.com",
+        "iphone-ld.apple.com",
+        "iphone-ld.origin-apple.com.akadns.net",
+        "ls-apple.com.akadns.net",
         "wifiscan.apple.com",
         "locus.apple.com",
         "locus-cn.apple.com",
         "crowd-sourced-data.apple.com",
         "crowd-sourced-data-cn.apple.com",
-        "ls.apple.com",
-        "ls-apple.com.akadns.net"
+        "wps.apple.com",
+        "wps-cn.apple.com",
+        "loc.apple.com",
+        "dispatcher.is.autonavi.com"
     ]
 
-    // MARK: - Default Blocked Apple Location Verification Domains
-    // Deliberately leaves `configuration.ls.apple.com` and `gspe*-ssl.ls.apple.com` unblocked
-    // so Apple MapKit vector/satellite tiles, search, and routing load smoothly at native speed.
+    /// Explicitly preserved map tile host patterns so MapKit renders smoothly and fast.
+    public static let preservedMapTileDomains: [String] = [
+        "map*.apple.com",
+        "tile*.apple.com"
+    ]
+
+    // MARK: - Complete Blocked Apple Location / Cell / Wi-Fi / Telemetry Domains
     public static let defaultBlockedDomains: [String] = [
+        // Priority 1: Core Apple location, cell-tower, and Wi-Fi screening endpoints
         "gs-loc.apple.com",
         "gs-loc-cn.apple.com",
+        "gs-loc-new.apple.com",
+        "gs-loc*.apple.com",
         "gs-loc.ls-apple.com.akadns.net",
+        "ls.apple.com",
+        "*.ls.apple.com",
+        "location.apple.com",
+        "gsp*.ls.apple.com",
+        "gsp-ssl.ls.apple.com",
+        "gsp-ssl.ls-apple.com.akadns.net",
+        "cl*.apple.com",
+        "cl1.apple.com",
+        "cl2.apple.com",
+        "cl3.apple.com",
+        "cl4.apple.com",
+        "cl5.apple.com",
+        "cl.apple.com",
+        "iphone-ld.apple.com",
+        "iphone-ld.origin-apple.com.akadns.net",
         "wifiscan.apple.com",
         "locus.apple.com",
         "locus-cn.apple.com",
         "crowd-sourced-data.apple.com",
         "crowd-sourced-data-cn.apple.com",
-        "gsp-ssl.ls.apple.com",
-        "gsp-ssl.ls.apple.com.akadns.net",
-        "gsp*-ssl.ls.apple.com",
-        "gsp*.ls.apple.com"
+
+        // Priority 2: Auxiliary fallback & location telemetry domains
+        "wps.apple.com",
+        "wps-cn.apple.com",
+        "loc.apple.com",
+        "gspe*.ls.apple.com",
+        "gspe1-ssl.ls.apple.com",
+        "gspe11-2-ssl.ls.apple.com",
+        "gspe19-ssl.ls.apple.com",
+        "gspe21-ssl.ls.apple.com",
+        "gspe35-ssl.ls.apple.com",
+        "gspe79-ssl.ls.apple.com",
+        "gspe85-ssl.ls.apple.com",
+        "poly.ls.apple.com",
+        "dispatcher.is.autonavi.com"
     ]
 
-    /// Concrete hostnames pre-resolved on tunnel startup to seed IP-level blocking
-    /// for wildcard rules such as `gsp*-ssl.ls.apple.com` and `gsp*.ls.apple.com`.
+    /// Concrete hostnames pre-resolved at tunnel startup to populate IPv4 `/32` routes in `utun`
+    /// so direct IP connections on ports 443/80 receive immediate TCP RST / ICMP Unreachable.
     public static let wildcardResolutionProbes: [String] = [
         "gs-loc.apple.com",
+        "gs-loc-cn.apple.com",
+        "gs-loc-new.apple.com",
         "gs-loc.ls-apple.com.akadns.net",
+        "ls.apple.com",
+        "location.apple.com",
         "gsp-ssl.ls.apple.com",
         "gsp-ssl.ls-apple.com.akadns.net",
         "gsp10-ssl.ls.apple.com",
@@ -93,7 +144,27 @@ public enum R6X9Constants {
         "gsp36-ssl.ls.apple.com",
         "gsp57-ssl.ls.apple.com",
         "gsp64-ssl.ls.apple.com",
-        "gsp85-ssl.ls.apple.com"
+        "gsp85-ssl.ls.apple.com",
+        "cl.apple.com",
+        "cl1.apple.com",
+        "cl2.apple.com",
+        "cl3.apple.com",
+        "cl4.apple.com",
+        "cl5.apple.com",
+        "iphone-ld.apple.com",
+        "iphone-ld.origin-apple.com.akadns.net",
+        "wps.apple.com",
+        "wps-cn.apple.com",
+        "loc.apple.com",
+        "gspe1-ssl.ls.apple.com",
+        "gspe11-2-ssl.ls.apple.com",
+        "gspe19-ssl.ls.apple.com",
+        "gspe21-ssl.ls.apple.com",
+        "gspe35-ssl.ls.apple.com",
+        "gspe79-ssl.ls.apple.com",
+        "gspe85-ssl.ls.apple.com",
+        "poly.ls.apple.com",
+        "dispatcher.is.autonavi.com"
     ]
 
     // MARK: - Bonjour Service Types

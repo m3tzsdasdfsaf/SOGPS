@@ -103,13 +103,14 @@ public enum R6X9AccessoryNMEA {
         return (clock, ddmmyy)
     }
 
-    /// Generates NMEA sentences keyed by iAP2 sentence ID: 1 = GPGGA, 2 = GPRMC.
+    /// Generates high-quality NMEA-0183 sentences keyed by iAP2 sentence ID: 1 = GPGGA, 2 = GPRMC.
+    /// Defaults: Fix Quality = 1 (GPS Fix), 12–16 satellites, HDOP 0.6–0.9, live advancing UTC time.
     public static func locationSentences(
         for location: R6X9AccessoryTarget,
         at date: Date = Date(),
-        hdop: Double = 0.5,
-        fixQuality: Int = 2,
-        satellites: Int = 12,
+        hdop: Double = 0.7,
+        fixQuality: Int = 1,
+        satellites: Int = 14,
         geoidSeparation: Double = 0.0
     ) -> [UInt16: String] {
         let (lat, north) = formatCoordinate(location.latitude, isLatitude: true)
@@ -117,8 +118,9 @@ public enum R6X9AccessoryNMEA {
         let (clock, ddmmyy) = utcTimestampStrings(for: date)
 
         let safeQuality = max(0, min(8, fixQuality))
-        let satStr = String(format: "%02d", max(0, min(12, satellites)))
-        let hdopStr = String(format: "%.1f", hdop.isFinite ? max(0.1, hdop) : 0.5)
+        let satStr = String(format: "%02d", max(0, min(16, satellites)))
+        let clampedHdop = hdop.isFinite ? min(0.9, max(0.6, hdop)) : 0.7
+        let hdopStr = String(format: "%.1f", clampedHdop)
         let rawAlt = location.altitude.isFinite ? min(50_000.0, max(-500.0, location.altitude)) : 18.0
         let altStr = String(format: "%.1f", abs(rawAlt) < 0.05 ? 0.0 : rawAlt)
         let rawGeoid = geoidSeparation.isFinite ? min(150.0, max(-150.0, geoidSeparation)) : 0.0
@@ -226,8 +228,8 @@ public struct R6X9NMEATelemetryProfile: Sendable {
         public let geoidSeparation: Double
     }
 
-    private var satellites: Int = Int.random(in: 10...12)
-    private var hdop: Double = 0.5
+    private var satellites: Int = Int.random(in: 12...16)
+    private var hdop: Double = 0.7
     private var geoidJitter: Double = 0.0
     private var trackedCourse: Double = Double.random(in: 1.0...359.0)
     private var ticksSat: Int = Int.random(in: 10...22)
@@ -257,21 +259,21 @@ public struct R6X9NMEATelemetryProfile: Sendable {
         if confirmed {
             ticksSat -= 1
             if ticksSat <= 0 {
-                let delta = satellites <= 8 ? 1 : (satellites >= 12 ? -1 : (Bool.random() ? 1 : -1))
-                satellites = min(12, max(8, satellites + delta))
+                let delta = satellites <= 12 ? 1 : (satellites >= 16 ? -1 : (Bool.random() ? 1 : -1))
+                satellites = min(16, max(12, satellites + delta))
                 ticksSat = Int.random(in: 12...28)
             }
             ticksHdop -= 1
             if ticksHdop <= 0 {
-                let delta = hdop <= 0.5 ? 0.1 : (hdop >= 0.9 ? -0.1 : (Bool.random() ? 0.1 : -0.1))
-                hdop = ((min(0.9, max(0.5, hdop + delta))) * 10.0).rounded() / 10.0
+                let delta = hdop <= 0.6 ? 0.1 : (hdop >= 0.9 ? -0.1 : (Bool.random() ? 0.1 : -0.1))
+                hdop = ((min(0.9, max(0.6, hdop + delta))) * 10.0).rounded() / 10.0
                 ticksHdop = Int.random(in: 6...14)
             }
             effectiveSats = satellites
             effectiveHdop = hdop
         } else {
-            effectiveSats = max(10, satellites)
-            effectiveHdop = 0.5
+            effectiveSats = min(16, max(12, satellites))
+            effectiveHdop = 0.7
         }
 
         if loc.speedKnots > 0.01 {

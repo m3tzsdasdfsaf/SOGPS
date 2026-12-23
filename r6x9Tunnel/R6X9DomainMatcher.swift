@@ -62,6 +62,13 @@ public final class R6X9DomainMatcher: @unchecked Sendable {
             .lowercased()
         guard !domain.isEmpty else { return false }
 
+        // Never block core map/tile CDN hosts so MapKit stays fast and responsive
+        for preserved in R6X9Constants.preservedMapTileDomains {
+            if Self.matchesWildcard(domain: domain, pattern: preserved) {
+                return false
+            }
+        }
+
         lock.lock()
         let patterns = domainPatterns
         lock.unlock()
