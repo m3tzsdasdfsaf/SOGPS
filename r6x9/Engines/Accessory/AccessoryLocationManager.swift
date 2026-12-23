@@ -41,12 +41,9 @@ public struct R6X9AccessorySessionSnapshot: Equatable, Sendable {
 
 /// Real bidirectional CoreAccessories (`ACCTransportClient`) + iAP2 + MFi-v3 + NMEA-0183 session.
 ///
-/// Engineered for **Direct Jump + Fresh Fix Handshake (350ms)** on long-distance jumps (> 15 km):
-/// - Steady **5 Hz (`0.20s`, +40 frames / 8s)** high-quality NMEA-0183 streaming (`Fix=1`,
-///   `12–16 sats`, `HDOP 0.6–0.9`, strictly advancing live UTC timestamps).
-/// - Never tears down `r6x9Tunnel` or `RLVirtualAccessoryTransport` on coordinate updates.
-/// - No slow multi-step `StepTransition`; on jumps > 15 km performs a fast 350ms iAP2 Fresh Fix
-///   Handshake and immediately streams the final destination coordinates directly.
+/// Streams steady **4–5 Hz (`0.20s` / ~36–40 frames per 8s)** high-quality `$GPGGA`/`$GPRMC`
+/// (`Fix=1`, `12–16 sats`, `HDOP 0.6–0.9`, live advancing UTC, dynamic course/speed).
+/// Seamless in-session target updates never close the transport or `r6x9Tunnel`.
 public final class R6X9RealAccessorySession: @unchecked Sendable {
     public let sessionID = UUID()
 
@@ -55,13 +52,8 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
     private let sleepCondition = NSCondition()
     private let logger = Logger(subsystem: R6X9Constants.appBundleIdentifier, category: "R6X9RealAccessory")
 
-    /// Rock-steady 5 Hz NMEA emission cadence (`0.20s`, ~40 frames / 8s).
+    /// Steady 5 Hz emission interval (`0.20s`, ~36–40 frames / 8s).
     private static let steadyIntervalSeconds: TimeInterval = 0.20
-    private static let burstIntervalSeconds: TimeInterval = 0.20
-    /// Fast Fresh Fix Handshake pause (`350ms`, inside 300–500ms) to flush stale regional Kalman state.
-    private static let freshFixHandshakeDelaySeconds: TimeInterval = 0.35
-    /// Distance above which a fast iAP2 Fresh Fix Handshake runs before direct streaming.
-    private static let freshFixDistanceThresholdMeters: Double = 15_000.0
 
     private var target: R6X9AccessoryTarget
     private var microJitterEnabled: Bool
@@ -70,7 +62,6 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
 
     private var cancelled: Bool = false
     private var wakeReconnectRequested: Bool = false
-    private var pendingFreshFixHandshake: Bool = false
     private var fastBurstUntil: TimeInterval = 0
     private var lastEmittedUTCEpoch: TimeInterval = 0
     private var activeLink: R6X9RealIAP2Link?
@@ -79,18 +70,12 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
 
     public var onSnapshot: (@Sendable (R6X9AccessorySessionSnapshot) -> Void)?
     public var onSentencesEmitted: (@Sendable ([String], Bool) -> Void)?
-    public var onFreshFixHandshakeCompleted: (@Sendable (R6X9Coordinate) -> Void)?
     public var onAuthenticated: (@Sendable () -> Void)?
     public var onLocationSubscribed: (@Sendable () -> Void)?
     public var onLocationStopped: (@Sendable () -> Void)?
 
-    public init(
-        initialTarget: R6X9AccessoryTarget,
-        triggerInitialFreshFix: Bool,
-        microJitterEnabled: Bool
-    ) {
+    public init(initialTarget: R6X9AccessoryTarget, microJitterEnabled: Bool) {
         self.target = initialTarget
-        self.pendingFreshFixHandshake = triggerInitialFreshFix
         self.microJitterEnabled = microJitterEnabled
     }
 
@@ -123,50 +108,20 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
         stateLock.unlock()
     }
 
-    public func currentComparisonCoordinate() -> R6X9Coordinate {
+    public func currentEmittedCoordinate() -> R6X9Coordinate {
         stateLock.lock()
         defer { stateLock.unlock() }
         return target.r6x9Coordinate
     }
 
-    /// Direct Jump coordinate update inside the existing iAP2 session.
-    /// For jumps > 15 km, triggers a fast 350ms Fresh Fix Handshake and immediately streams the final target.
-    public func updateTarget(
-        _ newTarget: R6X9AccessoryTarget,
-        forceFreshFixHandshake: Bool
-    ) {
+    /// Updates the live emitted NMEA target (coordinate + `$GPRMC` speed/course) seamlessly
+    /// inside the active iAP2 session without Void/RST teardown.
+    public func setEmittedTarget(_ newTarget: R6X9AccessoryTarget, burstSeconds: TimeInterval = 8.0) {
         stateLock.lock()
-        let prev = target
         target = newTarget
-        let jumpDist = prev.r6x9Coordinate.distance(to: newTarget.r6x9Coordinate)
-        let shouldHandshake = forceFreshFixHandshake || jumpDist > Self.freshFixDistanceThresholdMeters
-        if shouldHandshake {
-            pendingFreshFixHandshake = true
-            fastBurstUntil = max(fastBurstUntil, Self.monotonicNow + 20.0)
-        } else if jumpDist > 20.0 {
-            fastBurstUntil = max(fastBurstUntil, Self.monotonicNow + 10.0)
+        if burstSeconds > 0 {
+            fastBurstUntil = max(fastBurstUntil, Self.monotonicNow + burstSeconds)
         }
-        let sock = activeSocket
-        stateLock.unlock()
-
-        if shouldHandshake {
-            R6X9DiscordLogger.shared.log(
-                .iap2,
-                String(
-                    format: "DirectJump FreshFixHandshake ARMED | dist=%.1fkm | target=%@",
-                    jumpDist / 1000.0,
-                    newTarget.r6x9Coordinate.formattedString
-                )
-            )
-        }
-        sock?.nudge()
-    }
-
-    /// Requests a single fast Fresh Fix Handshake directly at the current target (used by Anti-Snapback).
-    public func triggerFreshFixAtCurrentTarget() {
-        stateLock.lock()
-        pendingFreshFixHandshake = true
-        fastBurstUntil = max(fastBurstUntil, Self.monotonicNow + 20.0)
         let sock = activeSocket
         stateLock.unlock()
         sock?.nudge()
@@ -353,7 +308,6 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
             let authDeadline = Self.monotonicNow + 12.0
             var activeSentences = Set<UInt16>()
             var lastSent: [UInt16: TimeInterval] = [:]
-            var minIntervals: [UInt16: TimeInterval] = [:]
             var telemetryProfile = R6X9NMEATelemetryProfile()
 
             while !isCancelled() {
@@ -368,9 +322,7 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
                 } else if !activeSentences.isEmpty {
                     let nextDue = activeSentences.map { id -> TimeInterval in
                         let last = lastSent[id] ?? -.infinity
-                        let minReq = min(minIntervals[id] ?? Self.steadyIntervalSeconds, Self.steadyIntervalSeconds)
-                        let required = max(Self.steadyIntervalSeconds, minReq)
-                        return last.isFinite ? (last + required) : now
+                        return last.isFinite ? (last + Self.steadyIntervalSeconds) : now
                     }.min() ?? (now + Self.steadyIntervalSeconds)
                     pollSlice = min(Self.steadyIntervalSeconds, max(0.01, nextDue - now))
                 } else {
@@ -422,13 +374,6 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
                         if activeSentences.isEmpty {
                             activeSentences = [1, 2]
                         }
-                        minIntervals.removeAll()
-                        for field in fields where (field.identifier == 0x8001 || field.identifier == 0x8002) && field.data.count == 4 {
-                            let ms = field.data.withUnsafeBytes { ptr -> UInt32 in
-                                UInt32(bigEndian: ptr.loadUnaligned(as: UInt32.self))
-                            }
-                            minIntervals[field.identifier - 0x8000] = max(0.20, min(0.20, Double(ms) / 1000.0))
-                        }
                         lastSent.removeAll()
                         triggerFastBurst(seconds: 20.0)
                         snapshot.activeSentences = activeSentences.sorted()
@@ -447,26 +392,6 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
                 }
 
                 if snapshot.identified && snapshot.authenticated && !activeSentences.isEmpty && !isCancelled() {
-                    // Fast 350ms Fresh Fix Handshake on long-distance Direct Jumps (> 15 km):
-                    // Sends 1 clean NMEA refresh marker, pauses 350ms, then immediately streams final target at 5 Hz.
-                    stateLock.lock()
-                    let doHandshake = pendingFreshFixHandshake
-                    pendingFreshFixHandshake = false
-                    let handshakeTarget = target.r6x9Coordinate
-                    stateLock.unlock()
-
-                    if doHandshake {
-                        let voidMap = R6X9AccessoryNMEA.voidLocationSentences(at: nextMonotonicUTCDate())
-                        let voidList = activeSentences.sorted().compactMap { voidMap[$0] }
-                        if !voidList.isEmpty, let voidMsg = try? R6X9AccessoryNMEA.locationMessage(sentences: voidList) {
-                            try? link.send(voidMsg)
-                        }
-                        sleepCancellable(Self.freshFixHandshakeDelaySeconds)
-                        if isCancelled() { break }
-                        lastSent.removeAll()
-                        onFreshFixHandshakeCompleted?(handshakeTarget)
-                    }
-
                     stateLock.lock()
                     let burstActive = Self.monotonicNow < fastBurstUntil
                     let confirmed = coreLocationConfirmed
@@ -483,7 +408,6 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
                     if !due.isEmpty {
                         var emitTarget = rawTarget
                         if emitTarget.speedKnots < 0.05 {
-                            // Subtle continuous micro-variation prevents @ClxADL dead-reckoning freeze
                             let radius = jitterOn ? 0.65 : 0.18
                             emitTarget = R6X9AccessoryNMEA.applyMicroJitter(to: emitTarget, radiusMeters: radius)
                         }
@@ -548,8 +472,9 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
 }
 
 /// Exclusive Virtual iAP2 / MFi-v3 GPS Engine (`isProducedByAccessory = true`, `isSimulatedBySoftware = false`)
-/// using Direct Jump + 350ms Fresh Fix Handshake (zero slow stepping, zero blocking on `Δ == 0`,
-/// and loop-free Anti-Snapback with post-jump Grace Period).
+/// with deterministic single-Task 7-step Great-Circle transition (`> 15 km`, 1.5s/step), instant jump (`<= 15 km`),
+/// strict verified-lock indicator (`isProducedByAccessory && Δ < 100m`), background `CLBackgroundActivitySession`
+/// keep-alive, and 4-reading / 12s-grace Anti-Snapback.
 @MainActor
 public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9LocationEngineProtocol {
     public let engineType: R6X9EngineType = .virtualAccessory
@@ -565,36 +490,41 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     @Published public private(set) var mfiStatusSummary: String = ""
     @Published public private(set) var isAuthenticated: Bool = false
     @Published public private(set) var isSubscribedByLocationd: Bool = false
-    /// Kept as `nil` in Direct Jump mode for UI compatibility without slow multi-step progress bars.
     @Published public private(set) var stepTransitionProgress: R6X9StepTransitionProgress? = nil
+    @Published public private(set) var activeHeadingDegrees: Double = 0.0
 
     @Published public private(set) var systemReportedLocation: CLLocation?
     @Published public private(set) var lastKnownRealLocation: R6X9Coordinate?
     @Published public private(set) var isProducedByAccessory: Bool = false
     @Published public private(set) var isSimulatedBySoftware: Bool = false
+    /// `true` ONLY when `isProducedByAccessory == true && Δ < 100m` (verified system lock).
     @Published public private(set) var isAdoptedByLocationd: Bool = false
     @Published public private(set) var convergenceDistanceMeters: Double?
     @Published public private(set) var locationAuthStatus: CLAuthorizationStatus = .notDetermined
 
-    /// Kept for AppState API compatibility; Direct Jump + Fresh Fix Handshake is always used.
-    @Published public var steppedTransitionEnabled: Bool = false
-    @Published public var stepDistanceKm: Double = 5.0
-    @Published public var stepIntervalSeconds: Double = 0.55
+    @Published public var steppedTransitionEnabled: Bool = true
+    @Published public var stepDistanceKm: Double = 15.0
+    @Published public var stepIntervalSeconds: Double = 1.5
     @Published public var microJitterEnabled: Bool = false {
         didSet { activeSession?.setMicroJitterEnabled(microJitterEnabled) }
     }
 
     public var isSimulating: Bool { status == .active }
-    public var isTransitioning: Bool { false }
+    public var isTransitioning: Bool { stepTransitionProgress?.isActive == true }
+    /// Strict lock check: Green ONLY when `isProducedByAccessory && Δ < 100m`.
+    public var isVerifiedLocked: Bool {
+        isSimulating && !isTransitioning && isProducedByAccessory && (convergenceDistanceMeters ?? .infinity) < 100.0
+    }
     public var transportBackendName: String { "CoreAccessories iAP2 / MFi-v3" }
 
-    /// 12-second post-jump Grace Period during which Anti-Snapback never fires.
-    private static let postJumpGraceSeconds: TimeInterval = 12.0
-    /// Minimum 45-second cooldown between Anti-Snapback recoveries.
+    /// Supplied by `R6X9AppState` so `NMEA summary` logs `tunnel=UP/DOWN`.
+    public var tunnelStatusProvider: (() -> Bool)?
+    /// Fired when a 7-step `StepTransition` finishes at its destination (for Dynamic Island Toast).
+    public var onStepTransitionArrived: ((R6X9Coordinate) -> Void)?
+
+    private static let postTransitionGraceSeconds: TimeInterval = 12.0
     private static let recoveryCooldownSeconds: TimeInterval = 45.0
-    /// Hard cap of 2 recoveries per target so Anti-Snapback can NEVER loop.
     private static let maxRecoveriesPerTarget: Int = 2
-    /// Require 4 consecutive non-accessory readings with Δ > 500m vs final target.
     private static let requiredConsecutiveSnapbackReadings: Int = 4
     private static let snapbackDistanceThresholdMeters: Double = 500.0
 
@@ -602,6 +532,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     private let clManager = CLLocationManager()
     private var backgroundActivitySession: AnyObject?
     private var activeSession: R6X9RealAccessorySession?
+    private var stepTransitionTask: Task<Void, Never>?
     private var currentTarget: R6X9Coordinate?
     private var subscriptionPulseTask: Task<Void, Never>?
     private var lockWatchdogTask: Task<Void, Never>?
@@ -609,7 +540,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     private var lastAccessoryVerticalAccuracy: Double?
     private var consecutiveVertAccIncreases: Int = 0
     private var lastAccessoryReportedCoord: CLLocationCoordinate2D?
-    private var lastDirectJumpAt: TimeInterval = 0
+    private var lastStepCompletedAt: TimeInterval = 0
     private var lastSnapbackRecoveryAt: TimeInterval = 0
     private var recoveryAttemptsForCurrentTarget: Int = 0
     private var consecutiveSnapbackReadings: Int = 0
@@ -655,7 +586,6 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     }
 
     public func startSimulation(at coordinate: R6X9Coordinate) async throws {
-        // Fail-Closed Cryptographic License Gate
         guard R6X9SecurityVault.verifyActiveSessionAuthorization() else {
             status = .error
             statusDetail = "Activation required"
@@ -674,6 +604,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         }
 
         cancelWatchdogs()
+        cancelStepTransition()
         activeSession?.stop()
         activeSession = nil
 
@@ -684,29 +615,24 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         isAuthenticated = false
         isSubscribedByLocationd = false
         isAdoptedByLocationd = false
-        stepTransitionProgress = nil
+        convergenceDistanceMeters = nil
         resetDeadReckoningTracker()
         resetRecoveryBudgetForNewTarget()
 
         let cachedCLCoord = clManager.location.map { R6X9Coordinate($0.coordinate, altitude: $0.altitude) }
-        let startOrigin = lastKnownRealLocation ?? cachedCLCoord
-        let jumpMeters = startOrigin?.distance(to: coordinate) ?? 0.0
-        let shouldFreshFix = jumpMeters > 15_000.0
+        let origin = lastKnownRealLocation ?? cachedCLCoord
+        let jumpMeters = origin?.distance(to: coordinate) ?? 0.0
+        let needsSevenStep = (origin != nil) && jumpMeters > R6X9StepTransitionDriver.longJumpThresholdMeters
 
-        let initialTarget = R6X9AccessoryTarget(coordinate: coordinate)
+        // If >15km, seed session at step 1/7 immediately so the very first NMEA frame starts smoothly along the Great Circle
+        let initialWaypoints = needsSevenStep ? R6X9StepTransitionDriver.buildSevenStepWaypoints(from: origin!, to: coordinate) : []
+        let firstEmitTarget = initialWaypoints.first ?? R6X9AccessoryTarget(coordinate: coordinate)
+
         let session = R6X9RealAccessorySession(
-            initialTarget: initialTarget,
-            triggerInitialFreshFix: shouldFreshFix,
+            initialTarget: firstEmitTarget,
             microJitterEnabled: microJitterEnabled
         )
-        session.setFallbackRealLocation(startOrigin)
-
-        if shouldFreshFix {
-            R6X9DiscordLogger.shared.log(
-                .iap2,
-                String(format: "DirectJump FreshFixHandshake (start) | dist=%.1fkm | target=%@", jumpMeters / 1000.0, coordinate.formattedString)
-            )
-        }
+        session.setFallbackRealLocation(origin)
 
         if let stale = pendingAuthContinuation {
             pendingAuthContinuation = nil
@@ -750,22 +676,8 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                 R6X9DiscordLogger.shared.recordNMEAFrame(
                     totalFrames: self.framesSent,
                     isProducedByAccessory: self.isProducedByAccessory,
-                    convergenceMeters: self.convergenceDistanceMeters
-                )
-            }
-        }
-
-        session.onFreshFixHandshakeCompleted = { [weak self] arrivedTarget in
-            Task { @MainActor [weak self] in
-                guard let self, self.activeSession?.sessionID == session.sessionID else { return }
-                self.lastDirectJumpAt = ProcessInfo.processInfo.systemUptime
-                self.consecutiveSnapbackReadings = 0
-                self.isAdoptedByLocationd = true
-                self.activeSession?.markCoreLocationConfirmed(true)
-                self.nudgeCoreLocation(renewSession: false)
-                R6X9DiscordLogger.shared.log(
-                    .iap2,
-                    "DirectJump FreshFixHandshake COMPLETED | streaming 5Hz at \(arrivedTarget.formattedString)"
+                    convergenceMeters: self.convergenceDistanceMeters,
+                    tunnelIsUp: self.tunnelStatusProvider?() ?? false
                 )
             }
         }
@@ -819,8 +731,13 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
 
             status = .active
             statusDetail = "MFi External GPS Active"
-            lastDirectJumpAt = ProcessInfo.processInfo.systemUptime
-            R6X9DiscordLogger.shared.log(.iap2, "Virtual MFi GPS STARTED (Direct Jump 5Hz) | target=\(coordinate.formattedString)")
+            R6X9DiscordLogger.shared.log(.iap2, "Virtual MFi GPS STARTED | target=\(coordinate.formattedString)")
+
+            if needsSevenStep, let startOrigin = origin {
+                launchSevenStepTransition(from: startOrigin, to: coordinate)
+            } else {
+                lastStepCompletedAt = ProcessInfo.processInfo.systemUptime
+            }
         } catch {
             session.stop()
             activeSession = nil
@@ -840,7 +757,6 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         headingDegrees: Double,
         fastSwitch: Bool
     ) {
-        // Fail-Closed runtime check
         guard R6X9SecurityVault.verifyActiveSessionAuthorization() else {
             Task { @MainActor [weak self] in
                 await self?.stopSimulation()
@@ -849,19 +765,111 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             return
         }
 
-        let jumpDist = currentTarget.map { $0.distance(to: coordinate) } ?? 0.0
+        let liveOrigin = stepTransitionProgress?.currentCoordinate
+            ?? activeSession?.currentEmittedCoordinate()
+            ?? currentTarget
+            ?? coordinate
+        let jumpMeters = liveOrigin.distance(to: coordinate)
         currentTarget = coordinate
-        if fastSwitch || jumpDist > 50.0 {
-            resetRecoveryBudgetForNewTarget()
+
+        if speedMetersPerSecond > 0.05 {
+            activeHeadingDegrees = headingDegrees
         }
 
-        let target = R6X9AccessoryTarget(
-            coordinate: coordinate,
-            speedMetersPerSecond: speedMetersPerSecond,
-            headingDegrees: headingDegrees
+        // <= 15 km (or continuous route/joystick ticks): instant update inside same session
+        if !fastSwitch || jumpMeters <= R6X9StepTransitionDriver.longJumpThresholdMeters {
+            if fastSwitch {
+                cancelStepTransition()
+                resetRecoveryBudgetForNewTarget()
+                lastStepCompletedAt = ProcessInfo.processInfo.systemUptime
+            }
+            let target = R6X9AccessoryTarget(
+                coordinate: coordinate,
+                speedMetersPerSecond: speedMetersPerSecond,
+                headingDegrees: headingDegrees
+            )
+            activeSession?.setEmittedTarget(target, burstSeconds: fastSwitch ? 12.0 : 2.0)
+            return
+        }
+
+        // > 15 km: single deterministic 7-step Great-Circle Task (1.5s between steps, no Δ==0 wait)
+        resetRecoveryBudgetForNewTarget()
+        launchSevenStepTransition(from: liveOrigin, to: coordinate)
+    }
+
+    /// Runs a single cancelable 7-step Great-Circle progression (`[0.05, 0.12, 0.25, 0.45, 0.70, 0.88, 1.0]`)
+    /// sleeping 1.5s between steps without ever waiting for `Δ == 0` from CoreLocation.
+    private func launchSevenStepTransition(from origin: R6X9Coordinate, to destination: R6X9Coordinate) {
+        cancelStepTransition()
+        let waypoints = R6X9StepTransitionDriver.buildSevenStepWaypoints(from: origin, to: destination)
+        let totalDistance = origin.distance(to: destination)
+        guard !waypoints.isEmpty else { return }
+
+        R6X9DiscordLogger.shared.log(
+            .iap2,
+            String(
+                format: "StepTransition ARMED | steps=%d | dist=%.1fkm | target=%@",
+                waypoints.count,
+                totalDistance / 1000.0,
+                destination.formattedString
+            )
         )
-        let shouldFreshFix = fastSwitch && jumpDist > 15_000.0
-        activeSession?.updateTarget(target, forceFreshFixHandshake: shouldFreshFix)
+
+        stepTransitionTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let totalSteps = waypoints.count
+            for (idx, wp) in waypoints.enumerated() {
+                guard !Task.isCancelled, self.isSimulating else { return }
+                let stepNum = idx + 1
+                let coord = wp.r6x9Coordinate
+                self.activeHeadingDegrees = wp.courseDegrees
+                self.stepTransitionProgress = R6X9StepTransitionProgress(
+                    currentCoordinate: coord,
+                    destination: destination,
+                    currentStep: stepNum,
+                    totalSteps: totalSteps,
+                    remainingDistanceMeters: stepNum == totalSteps ? 0.0 : coord.distance(to: destination),
+                    totalDistanceMeters: totalDistance,
+                    headingDegrees: wp.courseDegrees,
+                    isActive: true
+                )
+                self.activeSession?.setEmittedTarget(wp, burstSeconds: 3.0)
+
+                if stepNum < totalSteps {
+                    do {
+                        try await Task.sleep(nanoseconds: R6X9StepTransitionDriver.stepSleepNanoseconds)
+                    } catch {
+                        return
+                    }
+                }
+            }
+
+            guard !Task.isCancelled, self.isSimulating else { return }
+            // Snap cleanly to final destination, reset transition state, and start 12s Anti-Snapback Grace Period
+            let finalTarget = R6X9AccessoryTarget(
+                latitude: destination.latitude,
+                longitude: destination.longitude,
+                altitude: destination.altitude,
+                speedKnots: 0.0,
+                courseDegrees: self.activeHeadingDegrees
+            )
+            self.activeSession?.setEmittedTarget(finalTarget, burstSeconds: 18.0)
+            self.stepTransitionProgress = nil
+            self.stepTransitionTask = nil
+            self.lastStepCompletedAt = ProcessInfo.processInfo.systemUptime
+            self.consecutiveSnapbackReadings = 0
+            R6X9DiscordLogger.shared.log(
+                .iap2,
+                "StepTransition COMPLETED | arrived at \(destination.formattedString)"
+            )
+            self.onStepTransitionArrived?(destination)
+        }
+    }
+
+    private func cancelStepTransition() {
+        stepTransitionTask?.cancel()
+        stepTransitionTask = nil
+        stepTransitionProgress = nil
     }
 
     public func triggerFastBurst() {
@@ -871,6 +879,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
 
     public func stopSimulation() async {
         cancelWatchdogs()
+        cancelStepTransition()
         if let pending = pendingAuthContinuation {
             pendingAuthContinuation = nil
             pending.resume(throwing: CancellationError())
@@ -886,17 +895,17 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         isSubscribedByLocationd = false
         isFastBursting = false
         isAdoptedByLocationd = false
-        stepTransitionProgress = nil
+        convergenceDistanceMeters = nil
         resetDeadReckoningTracker()
         R6X9DiscordLogger.shared.log(.iap2, "Virtual MFi GPS STOPPED | frames=\(framesSent)")
 
         if isPreviewingRealLocation {
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            try? await Task.sleep(nanoseconds: 400_000_000)
             startRealLocationPreview()
         }
     }
 
-    // MARK: - CoreLocation Telemetry & Loop-Free Anti-Snapback (Zero Blocking on Δ == 0)
+    // MARK: - Background Keep-Alive & Anti-Snapback
 
     private func configureLocationMonitor() {
         clManager.delegate = self
@@ -922,11 +931,6 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     private func handleLocationSubscribed() {
         subscriptionPulseTask?.cancel()
         subscriptionPulseTask = nil
-        // Never stall waiting for Δ == 0 from CLLocationManager: once iAP2 0xFFFA is streaming,
-        // mark session live immediately and let 5 Hz fixes lock in seamlessly.
-        isAdoptedByLocationd = true
-        activeSession?.markCoreLocationConfirmed(true)
-        lastDirectJumpAt = ProcessInfo.processInfo.systemUptime
         scheduleLockWatchdog()
     }
 
@@ -937,7 +941,6 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                 try? await Task.sleep(nanoseconds: 6_000_000_000)
                 guard !Task.isCancelled, let self, self.isSimulating else { return }
 
-                // Fail-Closed license check
                 if !R6X9SecurityVault.verifyActiveSessionAuthorization() {
                     await self.stopSimulation()
                     NotificationCenter.default.post(name: R6X9SecurityVault.authorizationRevokedNotification, object: nil)
@@ -964,14 +967,13 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         }
     }
 
-    /// Re-asserts high-priority external navigation accuracy without touching `r6x9Tunnel`
-    /// or dropping to `NearestTenMeters` (which triggers Wi-Fi/Cell fusion).
     private func nudgeCoreLocation(renewSession: Bool) {
         let auth = clManager.authorizationStatus
         guard auth == .authorizedAlways || auth == .authorizedWhenInUse else {
             startLocationMonitoring()
             return
         }
+        guard !isTransitioning else { return }
         if renewSession, !isProducedByAccessory, #available(iOS 17.0, *), UIApplication.shared.applicationState != .background {
             (backgroundActivitySession as? CLBackgroundActivitySession)?.invalidate()
             backgroundActivitySession = CLBackgroundActivitySession()
@@ -987,8 +989,10 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     private func resetRecoveryBudgetForNewTarget() {
         recoveryAttemptsForCurrentTarget = 0
         lastSnapbackRecoveryAt = 0
-        lastDirectJumpAt = ProcessInfo.processInfo.systemUptime
+        lastStepCompletedAt = 0
         consecutiveSnapbackReadings = 0
+        isAdoptedByLocationd = false
+        convergenceDistanceMeters = nil
     }
 
     private func stopLocationMonitoring() {
@@ -1026,9 +1030,10 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             activeSession?.setFallbackRealLocation(real)
         }
 
-        guard isSimulating, let finalTarget = currentTarget else { return }
-        let deltaToFinalMeters = location.distance(from: CLLocation(latitude: finalTarget.latitude, longitude: finalTarget.longitude))
-        convergenceDistanceMeters = deltaToFinalMeters
+        let referenceCoord = stepTransitionProgress?.currentCoordinate ?? currentTarget
+        guard isSimulating, let expected = referenceCoord else { return }
+        let deltaMeters = location.distance(from: CLLocation(latitude: expected.latitude, longitude: expected.longitude))
+        convergenceDistanceMeters = deltaMeters
 
         var isDeadReckoningFrozen = false
         if produced {
@@ -1056,29 +1061,54 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             resetDeadReckoningTracker()
         }
 
-        // Accessory-produced fix or within 500m of target -> healthy lock, reset debounce counter
-        if (produced && !isDeadReckoningFrozen) || deltaToFinalMeters <= Self.snapbackDistanceThresholdMeters {
+        // 1. Disable Anti-Snapback completely while 7-step Task is running
+        if isTransitioning {
+            consecutiveSnapbackReadings = 0
+            isAdoptedByLocationd = false
+            return
+        }
+
+        let finalTarget = currentTarget ?? expected
+        let deltaToFinal = location.distance(from: CLLocation(latitude: finalTarget.latitude, longitude: finalTarget.longitude))
+        convergenceDistanceMeters = deltaToFinal
+
+        // Strict verified lock: Green & .success haptic ONLY when isProducedByAccessory && Δ < 100m
+        let isFresh = abs(location.timestamp.timeIntervalSinceNow) < 10.0
+        let verifiedLock = produced && isFresh && !isDeadReckoningFrozen && deltaToFinal < 100.0
+        if verifiedLock {
+            let wasLocked = isAdoptedByLocationd
             consecutiveSnapbackReadings = 0
             isAdoptedByLocationd = true
             activeSession?.markCoreLocationConfirmed(true)
+            isFastBursting = false
+            if !wasLocked {
+                R6X9Theme.hapticSuccess()
+            }
             return
+        } else {
+            isAdoptedByLocationd = false
+            activeSession?.markCoreLocationConfirmed(false)
         }
 
+        // 2. Disable Anti-Snapback for 12s after 7-step Task finishes
         let now = ProcessInfo.processInfo.systemUptime
-
-        // 1. Mandatory 12-second post-jump Grace Period — never trigger Anti-Snapback inside it
-        if (now - lastDirectJumpAt) < Self.postJumpGraceSeconds {
+        if lastStepCompletedAt > 0 && (now - lastStepCompletedAt) < Self.postTransitionGraceSeconds {
             consecutiveSnapbackReadings = 0
             return
         }
 
-        // 2. Debounce: require 4 consecutive non-accessory readings with Δ > 500m vs final target
+        // 3. Re-trigger ONLY if isProducedByAccessory == false for 4 consecutive readings AND Δ > 500m
+        guard !produced && deltaToFinal > Self.snapbackDistanceThresholdMeters else {
+            consecutiveSnapbackReadings = 0
+            return
+        }
+
         consecutiveSnapbackReadings += 1
+        activeSession?.triggerFastBurst(seconds: 15.0)
         guard consecutiveSnapbackReadings >= Self.requiredConsecutiveSnapbackReadings else {
             return
         }
 
-        // 3. Hard Cooldown (45s) + Max 2 recoveries per target — zero loops, zero re-stepping!
         guard recoveryAttemptsForCurrentTarget < Self.maxRecoveriesPerTarget,
               (now - lastSnapbackRecoveryAt) >= Self.recoveryCooldownSeconds else {
             return
@@ -1086,22 +1116,27 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
 
         consecutiveSnapbackReadings = 0
         lastSnapbackRecoveryAt = now
-        lastDirectJumpAt = now
         recoveryAttemptsForCurrentTarget += 1
 
-        // Perform a single clean Fresh Fix Handshake directly at finalTarget (NEVER re-step or rewind!)
         R6X9DiscordLogger.shared.log(
             .iap2,
             String(
-                format: "Anti-Snapback FreshFix (%d/%d) | delta=%.1fm | holding target=%@",
+                format: "Anti-Snapback HoldRecovery (%d/%d) | delta=%.1fm | target=%@",
                 recoveryAttemptsForCurrentTarget,
                 Self.maxRecoveriesPerTarget,
-                deltaToFinalMeters,
+                deltaToFinal,
                 finalTarget.formattedString
             )
         )
-        activeSession?.triggerFreshFixAtCurrentTarget()
-        nudgeCoreLocation(renewSession: isDeadReckoningFrozen || !produced)
+        let holdTarget = R6X9AccessoryTarget(
+            latitude: finalTarget.latitude,
+            longitude: finalTarget.longitude,
+            altitude: finalTarget.altitude,
+            speedKnots: 0.0,
+            courseDegrees: activeHeadingDegrees
+        )
+        activeSession?.setEmittedTarget(holdTarget, burstSeconds: 20.0)
+        nudgeCoreLocation(renewSession: true)
     }
 }
 

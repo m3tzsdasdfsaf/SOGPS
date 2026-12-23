@@ -35,6 +35,8 @@ public final class R6X9DiscordLogger: @unchecked Sendable {
     private let timeFormatter: DateFormatter
 
     private var buffer: [String] = []
+    private var historyLock = NSLock()
+    private var recentHistory: [String] = []
     private var flushTimer: DispatchSourceTimer?
     private var isSending: Bool = false
     private var rateLimitUntil: Date = .distantPast
@@ -44,6 +46,7 @@ public final class R6X9DiscordLogger: @unchecked Sendable {
     private var latestNMEATotal: UInt64 = 0
     private var latestAccessoryProduced: Bool = false
     private var latestConvergenceMeters: Double?
+    private var latestTunnelUp: Bool = false
     private var lastNMEASummarySent: Date = .distantPast
 
     private init() {
@@ -90,11 +93,23 @@ public final class R6X9DiscordLogger: @unchecked Sendable {
         log(.error, "\(context): \(message)", urgent: true)
     }
 
+    /// Returns the last `limit` (default 100) log lines formatted for copying or sharing in Support.
+    public func lastLogLines(limit: Int = 100) -> String {
+        historyLock.lock()
+        let lines = Array(recentHistory.suffix(max(1, limit)))
+        historyLock.unlock()
+        if lines.isEmpty {
+            return "[r6x9] No logs recorded yet."
+        }
+        return lines.joined(separator: "\n")
+    }
+
     /// Aggregates high-frequency NMEA frames into periodic summaries (every ~8s) to avoid Discord rate limits.
     public func recordNMEAFrame(
         totalFrames: UInt64,
         isProducedByAccessory: Bool,
-        convergenceMeters: Double?
+        convergenceMeters: Double?,
+        tunnelIsUp: Bool = false
     ) {
         queue.async { [weak self] in
             guard let self else { return }
@@ -102,6 +117,7 @@ public final class R6X9DiscordLogger: @unchecked Sendable {
             self.latestNMEATotal = totalFrames
             self.latestAccessoryProduced = isProducedByAccessory
             self.latestConvergenceMeters = convergenceMeters
+            self.latestTunnelUp = tunnelIsUp
 
             let now = Date()
             if now.timeIntervalSince(self.lastNMEASummarySent) >= 8.0 {
@@ -152,11 +168,19 @@ public final class R6X9DiscordLogger: @unchecked Sendable {
             distStr = "waiting"
         }
         let stamp = timeFormatter.string(from: now)
-        let line = "[\(stamp)] [IAP2] NMEA summary: +\(delta) frames (total=\(latestNMEATotal), isProducedByAccessory=\(latestAccessoryProduced), Δ=\(distStr))"
+        let tunnelStr = latestTunnelUp ? "UP" : "DOWN"
+        let line = "[\(stamp)] [IAP2] NMEA summary: +\(delta) frames (total=\(latestNMEATotal), isProducedByAccessory=\(latestAccessoryProduced), Δ=\(distStr), tunnel=\(tunnelStr))"
         enqueueLineLocked(line)
     }
 
     private func enqueueLineLocked(_ line: String) {
+        historyLock.lock()
+        recentHistory.append(line)
+        if recentHistory.count > 100 {
+            recentHistory.removeFirst(recentHistory.count - 100)
+        }
+        historyLock.unlock()
+
         if buffer.count >= 120 {
             buffer.removeFirst(buffer.count - 119)
         }

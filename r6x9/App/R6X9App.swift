@@ -51,6 +51,10 @@ public struct R6X9App: App {
                 _ = activation.enforceLiveSessionIntegrity()
                 Task { await appState.forceLockoutStop() }
             }
+            .onOpenURL { url in
+                guard activation.isAuthorizedForMap else { return }
+                Task { await appState.handleIncomingURL(url) }
+            }
         }
     }
 }

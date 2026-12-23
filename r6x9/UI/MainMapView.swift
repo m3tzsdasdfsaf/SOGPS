@@ -33,7 +33,6 @@ private enum R6X9MapStyleMode: Int, CaseIterable {
         }
     }
 
-    /// Uses fast `.flat` elevation across all modes so Apple MapKit tiles load rapidly and reliably.
     var mapStyle: MapStyle {
         switch self {
         case .standard:
@@ -52,16 +51,18 @@ public struct MainMapView: View {
 
     @StateObject private var smartSearch = R6X9SmartPlaceSearch()
     @FocusState private var isSearchFocused: Bool
+    @Namespace private var modePillNS
 
     @State private var cameraPosition: MapCameraPosition
     @State private var mapStyleMode: R6X9MapStyleMode = .standard
     @State private var hasAutoCenteredRealLocation: Bool = false
+    @State private var isZenMode: Bool = false
     @State private var showSettingsSheet: Bool = false
     @State private var showSavedSheet: Bool = false
     @State private var showManualCoordSheet: Bool = false
-    @State private var showSaveAlert: Bool = false
+    @State private var showSaveSheet: Bool = false
     @State private var saveNameInput: String = ""
-    @State private var toastMessage: String?
+    @State private var saveCategorySelection: R6X9FavoriteCategory = .favorites
 
     public init() {
         let initial = R6X9SharedDefaults.shared.lastCoordinate
@@ -79,13 +80,16 @@ public struct MainMapView: View {
         isSearchFocused || !smartSearch.results.isEmpty || smartSearch.errorMessage != nil || smartSearch.noResultsFound
     }
 
+    private var displayedPinCoordinate: R6X9Coordinate {
+        appState.accessoryManager.stepTransitionProgress?.currentCoordinate ?? appState.activeCoordinate
+    }
+
     public var body: some View {
         ZStack {
-            R6X9Theme.background.ignoresSafeArea()
+            R6X9Theme.backgroundPure.ignoresSafeArea()
 
             MapReader { proxy in
                 Map(position: $cameraPosition) {
-                    // Show user's real GPS location while simulation is idle
                     if !appState.isSimulating {
                         UserAnnotation()
                     }
@@ -95,7 +99,7 @@ public struct MainMapView: View {
                             .stroke(
                                 R6X9Theme.accentBright,
                                 style: StrokeStyle(
-                                    lineWidth: 4.5,
+                                    lineWidth: 4.0,
                                     lineCap: .round,
                                     lineJoin: .round,
                                     dash: appState.routeEngine.pathMode == .direct ? [8, 6] : []
@@ -123,10 +127,13 @@ public struct MainMapView: View {
 
                     Annotation(
                         appState.isSimulating ? loc.t(.simulatedPinLabel) : loc.t(.targetPinLabel),
-                        coordinate: appState.activeCoordinate.clCoordinate
+                        coordinate: displayedPinCoordinate.clCoordinate
                     ) {
                         R6X9AnimatedPin(
-                            isActive: appState.isSimulating,
+                            isSimulating: appState.isSimulating,
+                            isVerifiedLocked: appState.accessoryManager.isVerifiedLocked,
+                            headingDegrees: appState.liveHeadingDegrees,
+                            showDirectionArrow: appState.accessoryManager.isTransitioning || (appState.selectedSourceMode == .joystick && appState.joystickDriver.isMoving),
                             vehicleIcon: appState.destinationCoordinate != nil ? appState.routeEngine.vehicleType.systemImage : nil
                         )
                     }
@@ -161,99 +168,106 @@ public struct MainMapView: View {
                 )
             }
 
-            // Minimalist Floating HUD
-            VStack(spacing: 8) {
-                R6X9TopStatusBar(showSettingsSheet: $showSettingsSheet)
-                    .padding(.horizontal, 12)
-                    .padding(.top, 6)
-
-                smartSearchBar
-                    .padding(.horizontal, 12)
-
-                // Sleek Mode Pill + Clean Right-Side Tool Rail (No Bluetooth, No VPN button)
-                HStack(alignment: .top, spacing: 8) {
-                    modeSwitcherPill
-
-                    Spacer()
-
-                    VStack(spacing: 8) {
-                        R6X9HUDIconButton(
-                            systemName: mapStyleMode.iconName,
-                            tint: R6X9Theme.accentBright,
-                            isHighlighted: mapStyleMode != .standard
-                        ) {
-                            mapStyleMode = mapStyleMode.next()
-                            showToast("\(loc.t(.mapStyle)): \(loc.t(mapStyleMode.labelKey))")
-                        }
-
-                        if !appState.isSimulating {
-                            R6X9HUDIconButton(
-                                systemName: "location.fill",
-                                tint: R6X9Theme.statusInfo,
-                                isHighlighted: appState.accessoryManager.lastKnownRealLocation != nil
-                            ) {
-                                centerOnRealLocation()
-                            }
-                        }
-
-                        R6X9HUDIconButton(
-                            systemName: "number.square.fill",
-                            tint: R6X9Theme.accentBright
-                        ) {
-                            showManualCoordSheet = true
-                        }
-                    }
+            // Floating Dark Purple Glass HUD (hidden cleanly in Zen Mode)
+            VStack(spacing: 7) {
+                // Dynamic Island Style Top Toast
+                if let toast = appState.toastEvent {
+                    dynamicIslandToast(toast)
+                        .padding(.top, 4)
+                        .transition(.move(edge: .top).combined(with: .opacity))
                 }
-                .padding(.horizontal, 12)
 
-                if let toast = toastMessage {
-                    HStack(spacing: 6) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(R6X9Theme.statusActive)
-                        Text(toast)
-                            .font(.system(size: 12, weight: .bold, design: .rounded))
-                            .foregroundStyle(.white)
+                if !isZenMode {
+                    R6X9TopStatusBar(
+                        showSettingsSheet: $showSettingsSheet,
+                        isZenMode: $isZenMode,
+                        onResetToReal: handleResetToRealLocation
+                    )
+                    .padding(.horizontal, 12)
+                    .padding(.top, appState.toastEvent == nil ? 6 : 0)
+
+                    smartSearchBar
+                        .padding(.horizontal, 12)
+
+                    // Recent Locations quick chips (last 5)
+                    if !appState.savedLocations.recentItems.isEmpty && !hasActiveSearchOverlay {
+                        recentLocationChips
                     }
-                    .padding(.horizontal, 13)
-                    .padding(.vertical, 7.5)
-                    .r6x9GlassCard(cornerRadius: 16, highlightAccent: true)
-                    .transition(.opacity.combined(with: .scale))
+
+                    // Mode Switcher Pill (matchedGeometryEffect) + Slimmer Vertical Glass Pill
+                    HStack(alignment: .top, spacing: 8) {
+                        modeSwitcherPill
+
+                        Spacer()
+
+                        verticalGlassToolPill
+                    }
+                    .padding(.horizontal, 12)
                 }
 
                 Spacer()
 
-                // Floating 360° Virtual Joystick when Joystick mode is active
-                if appState.selectedSourceMode == .joystick {
+                if !isZenMode {
+                    if appState.selectedSourceMode == .joystick {
+                        HStack {
+                            Spacer()
+                            R6X9JoystickPadView(
+                                headingDegrees: appState.joystickDriver.headingDegrees,
+                                isMoving: appState.joystickDriver.isMoving,
+                                isCruiseLocked: appState.joystickDriver.isCruiseLocked
+                            ) { magnitude, heading in
+                                appState.joystickDriver.setInput(magnitude: magnitude, headingDegrees: heading)
+                            }
+                            Spacer()
+                        }
+                        .padding(.bottom, 4)
+                        .transition(.scale.combined(with: .opacity))
+                    }
+
+                    R6X9ControlDock(
+                        onTapSave: {
+                            saveNameInput = ""
+                            saveCategorySelection = .favorites
+                            showSaveSheet = true
+                        },
+                        onTapSaved: {
+                            showSavedSheet = true
+                        },
+                        onCenterTarget: centerOnActiveCoordinate,
+                        onCopyCoordinate: {
+                            appState.showToast(icon: "doc.on.doc.fill", message: loc.t(.coordinatesCopiedToast))
+                        }
+                    )
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
+                } else {
+                    // Zen Mode restore pill anchored neatly at bottom-right corner
                     HStack {
                         Spacer()
-                        R6X9JoystickPadView(
-                            headingDegrees: appState.joystickDriver.headingDegrees,
-                            isMoving: appState.joystickDriver.isMoving,
-                            isCruiseLocked: appState.joystickDriver.isCruiseLocked
-                        ) { magnitude, heading in
-                            appState.joystickDriver.setInput(magnitude: magnitude, headingDegrees: heading)
+                        Button {
+                            R6X9Theme.hapticSoft()
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                isZenMode = false
+                            }
+                            appState.showToast(icon: "eye.fill", message: loc.t(.zenModeOffToast))
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "eye.fill")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundStyle(R6X9Theme.accentBright)
+                                Text("r6x9")
+                                    .font(.system(size: 12, weight: .heavy, design: .rounded))
+                                    .foregroundStyle(R6X9Theme.textPrimary)
+                            }
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 9)
+                            .r6x9GlassCard(cornerRadius: 18, highlightAccent: true)
                         }
-                        Spacer()
+                        .buttonStyle(.plain)
                     }
-                    .padding(.bottom, 4)
-                    .transition(.scale.combined(with: .opacity))
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 12)
                 }
-
-                R6X9ControlDock(
-                    onTapSave: {
-                        saveNameInput = ""
-                        showSaveAlert = true
-                    },
-                    onTapSaved: {
-                        showSavedSheet = true
-                    },
-                    onCenterTarget: centerOnActiveCoordinate,
-                    onCopyCoordinate: {
-                        showToast(loc.t(.coordinatesCopiedToast))
-                    }
-                )
-                .padding(.horizontal, 12)
-                .padding(.bottom, 8)
             }
             .environment(\.layoutDirection, .leftToRight)
         }
@@ -282,9 +296,13 @@ public struct MainMapView: View {
                 appState.accessoryManager.startRealLocationPreview()
             }
         }
+        .onChange(of: appState.deepLinkJumpCoordinate) { _, newCoord in
+            guard let newCoord else { return }
+            frameCamera(to: newCoord.clCoordinate, spanDelta: 0.015)
+        }
         .sheet(isPresented: $showSavedSheet) {
             R6X9SavedLocationsSheet { saved in
-                jumpTo(saved.coordinate)
+                jumpTo(saved.coordinate, recentLabel: saved.name)
             }
             .environmentObject(appState)
             .environmentObject(loc)
@@ -307,31 +325,152 @@ public struct MainMapView: View {
             .presentationDetents([.medium])
             .presentationDragIndicator(.visible)
         }
-        .alert(loc.t(.saveDialogTitle), isPresented: $showSaveAlert) {
-            TextField(loc.t(.saveNamePlaceholder), text: $saveNameInput)
-            Button(loc.t(.saveAction)) {
-                appState.savedLocations.save(name: saveNameInput, coordinate: appState.pendingCoordinate ?? appState.activeCoordinate)
-                saveNameInput = ""
-                showToast(loc.t(.locationSavedBanner))
-            }
-            Button(loc.t(.cancelAction), role: .cancel) {
-                saveNameInput = ""
-            }
-        } message: {
-            Text(loc.t(.saveDialogMessage))
+        .sheet(isPresented: $showSaveSheet) {
+            saveFavoriteSheet
+                .presentationDetents([.height(290)])
+                .presentationDragIndicator(.visible)
         }
     }
 
-    // MARK: - Mode Switcher Pill (Pin | Route | Joystick)
+    // MARK: - Dynamic Island Style Top Toast
+
+    private func dynamicIslandToast(_ toast: R6X9ToastEvent) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: toast.icon)
+                .font(.system(size: 12.5, weight: .bold))
+                .foregroundStyle(toast.isPositive ? R6X9Theme.statusActive : R6X9Theme.statusWarning)
+            Text(toast.message)
+                .font(.system(size: 12, weight: .bold, design: .rounded))
+                .foregroundStyle(R6X9Theme.textPrimary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .background(
+            Capsule()
+                .fill(Color.black.opacity(0.92))
+                .overlay(Capsule().fill(R6X9Theme.surface.opacity(0.55)))
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(R6X9Theme.glassBorderGradient, lineWidth: 0.6)
+        )
+        .shadow(color: R6X9Theme.accentBright.opacity(0.28), radius: 12, y: 4)
+    }
+
+    // MARK: - Slimmer Vertical Glass Tool Pill
+
+    private var verticalGlassToolPill: some View {
+        VStack(spacing: 0) {
+            verticalToolIcon(
+                systemName: mapStyleMode.iconName,
+                tint: mapStyleMode != .standard ? R6X9Theme.accentBright : R6X9Theme.textPrimary
+            ) {
+                mapStyleMode = mapStyleMode.next()
+                appState.showToast(
+                    icon: mapStyleMode.iconName,
+                    message: "\(loc.t(.mapStyle)): \(loc.t(mapStyleMode.labelKey))"
+                )
+            }
+
+            if !appState.isSimulating {
+                Divider().background(R6X9Theme.accentBright.opacity(0.18)).frame(width: 22)
+                verticalToolIcon(
+                    systemName: "location.fill",
+                    tint: appState.accessoryManager.lastKnownRealLocation != nil ? R6X9Theme.accentBright : R6X9Theme.textSecondary
+                ) {
+                    centerOnRealLocation()
+                }
+            }
+
+            Divider().background(R6X9Theme.accentBright.opacity(0.18)).frame(width: 22)
+
+            verticalToolIcon(
+                systemName: "number.square.fill",
+                tint: R6X9Theme.accentBright
+            ) {
+                showManualCoordSheet = true
+            }
+        }
+        .padding(.vertical, 4)
+        .frame(width: 38)
+        .background(
+            Capsule()
+                .fill(.ultraThinMaterial)
+                .overlay(Capsule().fill(R6X9Theme.surface.opacity(0.75)))
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(R6X9Theme.glassBorderGradient, lineWidth: 0.5)
+        )
+        .shadow(color: Color.black.opacity(0.5), radius: 10, y: 4)
+    }
+
+    private func verticalToolIcon(systemName: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button {
+            R6X9Theme.hapticLight()
+            action()
+        } label: {
+            Image(systemName: systemName)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(tint)
+                .frame(width: 36, height: 34)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Recent Locations Quick Chips (Last 5)
+
+    private var recentLocationChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(appState.savedLocations.recentItems) { item in
+                    Button {
+                        R6X9Theme.hapticSoft()
+                        jumpTo(item.coordinate, recentLabel: item.label)
+                    } label: {
+                        HStack(spacing: 4.5) {
+                            Image(systemName: "clock.arrow.circlepath")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(R6X9Theme.accentBright)
+                            Text(item.label)
+                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                .foregroundStyle(R6X9Theme.textPrimary)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 9.5)
+                        .padding(.vertical, 5.5)
+                        .background(
+                            Capsule()
+                                .fill(.ultraThinMaterial)
+                                .overlay(Capsule().fill(R6X9Theme.surface.opacity(0.75)))
+                        )
+                        .overlay(Capsule().strokeBorder(R6X9Theme.glassBorderGradient, lineWidth: 0.5))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+        }
+    }
+
+    // MARK: - Mode Switcher Pill (matchedGeometryEffect + .soft haptic)
 
     private var modeSwitcherPill: some View {
-        HStack(spacing: 3) {
+        HStack(spacing: 2) {
             modeChip(mode: .staticPoint, icon: "mappin", title: loc.t(.modePin))
             modeChip(mode: .routePlayback, icon: "point.topleft.down.curvedto.point.bottomright.up", title: loc.t(.modeRoute))
             modeChip(mode: .joystick, icon: "gamecontroller.fill", title: loc.t(.modeJoystick))
         }
-        .padding(4)
-        .r6x9GlassCard(cornerRadius: 15)
+        .padding(3.5)
+        .background(
+            Capsule()
+                .fill(.ultraThinMaterial)
+                .overlay(Capsule().fill(R6X9Theme.surface.opacity(0.75)))
+        )
+        .overlay(Capsule().strokeBorder(R6X9Theme.glassBorderGradient, lineWidth: 0.5))
+        .shadow(color: Color.black.opacity(0.45), radius: 8, y: 4)
         .contentShape(Rectangle())
         .onTapGesture {}
     }
@@ -339,8 +478,8 @@ public struct MainMapView: View {
     private func modeChip(mode: R6X9SourceMode, icon: String, title: String) -> some View {
         let selected = appState.selectedSourceMode == mode
         return Button {
-            R6X9Theme.hapticLight()
-            withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+            R6X9Theme.hapticSoft()
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.80)) {
                 appState.switchSourceMode(to: mode)
                 if mode == .routePlayback && appState.destinationCoordinate == nil {
                     appState.beginPickingDestination()
@@ -349,24 +488,116 @@ public struct MainMapView: View {
                 }
             }
         } label: {
-            HStack(spacing: 4.5) {
+            HStack(spacing: 4) {
                 Image(systemName: icon)
-                    .font(.system(size: 10.5, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
                 Text(title)
-                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                    .font(.system(size: 10.5, weight: .bold, design: .rounded))
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
             }
-            .foregroundStyle(selected ? .white : .white.opacity(0.68))
+            .foregroundStyle(selected ? R6X9Theme.textPrimary : R6X9Theme.textMuted)
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(selected ? R6X9Theme.accent : Color.clear)
-            )
-            .contentShape(Rectangle())
+            .padding(.vertical, 6.5)
+            .background {
+                if selected {
+                    Capsule()
+                        .fill(R6X9Theme.primaryGradient)
+                        .matchedGeometryEffect(id: "activeModePill", in: modePillNS)
+                }
+            }
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+    }
+
+    // MARK: - Categorized Save Favorite Sheet
+
+    private var saveFavoriteSheet: some View {
+        NavigationStack {
+            ZStack {
+                R6X9Theme.background.ignoresSafeArea()
+
+                VStack(spacing: 14) {
+                    TextField(loc.t(.saveNamePlaceholder), text: $saveNameInput)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(R6X9Theme.textPrimary)
+                        .multilineTextAlignment(loc.language == .ar ? .trailing : .leading)
+                        .environment(\.layoutDirection, loc.layoutDirection)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 11)
+                        .r6x9GlassCard(cornerRadius: 13)
+
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text(loc.t(.categoryLabel))
+                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                            .foregroundStyle(R6X9Theme.textSecondary)
+
+                        HStack(spacing: 7) {
+                            ForEach(R6X9FavoriteCategory.assignableCases) { cat in
+                                let selected = saveCategorySelection == cat
+                                Button {
+                                    R6X9Theme.hapticSoft()
+                                    saveCategorySelection = cat
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: cat.systemImage)
+                                            .font(.system(size: 11, weight: .bold))
+                                        Text(categoryTitle(cat))
+                                            .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                                    }
+                                    .foregroundStyle(selected ? R6X9Theme.textPrimary : R6X9Theme.textMuted)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 9)
+                                    .background(
+                                        Capsule()
+                                            .fill(selected ? AnyShapeStyle(R6X9Theme.primaryGradient) : AnyShapeStyle(R6X9Theme.surfaceElevated.opacity(0.75)))
+                                    )
+                                    .overlay(Capsule().strokeBorder(R6X9Theme.glassBorderGradient, lineWidth: 0.5))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    Button {
+                        let coord = appState.pendingCoordinate ?? appState.activeCoordinate
+                        appState.savedLocations.save(name: saveNameInput, coordinate: coord, category: saveCategorySelection)
+                        saveNameInput = ""
+                        showSaveSheet = false
+                        R6X9Theme.hapticSuccess()
+                        appState.showToast(icon: "bookmark.fill", message: loc.t(.locationSavedBanner))
+                    } label: {
+                        Text(loc.t(.saveAction))
+                            .font(.system(size: 14, weight: .bold, design: .rounded))
+                            .foregroundStyle(R6X9Theme.textPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12.5)
+                            .background(R6X9Theme.primaryGradient, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(16)
+            }
+            .navigationTitle(loc.t(.saveDialogTitle))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(loc.t(.cancelAction)) { showSaveSheet = false }
+                        .foregroundStyle(R6X9Theme.accentBright)
+                }
+            }
+        }
+        .environment(\.layoutDirection, .leftToRight)
+    }
+
+    private func categoryTitle(_ cat: R6X9FavoriteCategory) -> String {
+        switch cat {
+        case .all: return loc.t(.categoryAll)
+        case .work: return loc.t(.categoryWork)
+        case .travel: return loc.t(.categoryTravel)
+        case .favorites: return loc.t(.categoryFavorites)
+        }
     }
 
     // MARK: - Smart Search Bar & Dropdown
@@ -382,9 +613,9 @@ public struct MainMapView: View {
                     }
                 } label: {
                     Image(systemName: appState.isPickingDestination ? "flag.checkered" : "magnifyingglass")
-                        .font(.system(size: 13.5, weight: .bold))
+                        .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(R6X9Theme.accentBright)
-                        .frame(width: 26, height: 26)
+                        .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -394,8 +625,8 @@ public struct MainMapView: View {
                     appState.isPickingDestination ? loc.t(.pickDestinationHint) : loc.t(.searchPlaceholder),
                     text: $smartSearch.query
                 )
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.white)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(R6X9Theme.textPrimary)
                 .multilineTextAlignment(loc.language == .ar ? .trailing : .leading)
                 .environment(\.layoutDirection, loc.layoutDirection)
                 .focused($isSearchFocused)
@@ -410,16 +641,16 @@ public struct MainMapView: View {
                 }
 
                 if smartSearch.isSearching {
-                    ProgressView().tint(R6X9Theme.accentBright).scaleEffect(0.78).padding(.horizontal, 4)
+                    ProgressView().tint(R6X9Theme.accentBright).scaleEffect(0.75).padding(.horizontal, 4)
                 } else if !smartSearch.query.isEmpty {
                     Button {
                         smartSearch.clear()
                         isSearchFocused = false
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 15))
-                            .foregroundStyle(.white.opacity(0.5))
-                            .frame(width: 24, height: 24)
+                            .font(.system(size: 14.5))
+                            .foregroundStyle(R6X9Theme.textMuted)
+                            .frame(width: 22, height: 22)
                     }
                     .buttonStyle(.plain)
 
@@ -427,17 +658,17 @@ public struct MainMapView: View {
                         submitSmartSearch()
                     } label: {
                         Text(loc.t(.searchButtonLabel))
-                            .font(.system(size: 11, weight: .bold, design: .rounded))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5.5)
+                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(R6X9Theme.textPrimary)
+                            .padding(.horizontal, 9.5)
+                            .padding(.vertical, 5)
                             .background(R6X9Theme.primaryGradient, in: Capsule())
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7.5)
+            .padding(.vertical, 7)
             .r6x9GlassCard(cornerRadius: 15, highlightAccent: isSearchFocused)
             .contentShape(Rectangle())
             .onTapGesture { isSearchFocused = true }
@@ -445,19 +676,19 @@ public struct MainMapView: View {
             if smartSearch.errorMessage != nil {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.circle.fill").foregroundStyle(R6X9Theme.statusWarning)
-                    Text(loc.t(.googleLinkError)).font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.9))
+                    Text(loc.t(.googleLinkError)).font(.system(size: 11, weight: .medium)).foregroundStyle(R6X9Theme.textPrimary)
                     Spacer()
                 }
-                .padding(.horizontal, 12).padding(.vertical, 8.5)
+                .padding(.horizontal, 12).padding(.vertical, 8)
                 .r6x9GlassCard(cornerRadius: 13)
                 .onTapGesture {}
             } else if smartSearch.noResultsFound && !smartSearch.isSearching {
                 HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.white.opacity(0.55))
-                    Text(loc.t(.noSearchResults)).font(.system(size: 11, weight: .medium)).foregroundStyle(.white.opacity(0.78))
+                    Image(systemName: "magnifyingglass").foregroundStyle(R6X9Theme.textMuted)
+                    Text(loc.t(.noSearchResults)).font(.system(size: 11, weight: .medium)).foregroundStyle(R6X9Theme.textSecondary)
                     Spacer()
                 }
-                .padding(.horizontal, 12).padding(.vertical, 8.5)
+                .padding(.horizontal, 12).padding(.vertical, 8)
                 .r6x9GlassCard(cornerRadius: 13)
                 .onTapGesture {}
             } else if !smartSearch.results.isEmpty {
@@ -465,13 +696,13 @@ public struct MainMapView: View {
                     VStack(spacing: 0) {
                         ForEach(smartSearch.results) { result in
                             Button {
-                                jumpTo(result.coordinate)
+                                jumpTo(result.coordinate, recentLabel: result.isDirectCoordinate ? nil : result.title)
                                 smartSearch.clear()
                                 isSearchFocused = false
                             } label: {
                                 HStack(spacing: 10) {
                                     ZStack {
-                                        Circle().fill(R6X9Theme.accent.opacity(0.22)).frame(width: 28, height: 28)
+                                        Circle().fill(R6X9Theme.accent.opacity(0.24)).frame(width: 28, height: 28)
                                         Image(systemName: result.isDirectCoordinate ? "location.north.circle.fill" : "mappin.and.ellipse")
                                             .font(.system(size: 13, weight: .semibold))
                                             .foregroundStyle(R6X9Theme.accentBright)
@@ -479,12 +710,12 @@ public struct MainMapView: View {
 
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(result.isDirectCoordinate ? loc.t(.coordinatesDetected) : result.title)
-                                            .font(.system(size: 13, weight: .bold, design: .rounded))
-                                            .foregroundStyle(.white)
+                                            .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                                            .foregroundStyle(R6X9Theme.textPrimary)
                                             .lineLimit(1)
                                         Text(result.isDirectCoordinate ? result.title : result.subtitle)
-                                            .font(.system(size: 11, design: result.isDirectCoordinate ? .monospaced : .default))
-                                            .foregroundStyle(.white.opacity(0.6))
+                                            .font(.system(size: 10.5, design: result.isDirectCoordinate ? .monospaced : .default))
+                                            .foregroundStyle(R6X9Theme.textMuted)
                                             .lineLimit(1)
                                     }
 
@@ -492,16 +723,16 @@ public struct MainMapView: View {
 
                                     Image(systemName: "chevron.right")
                                         .font(.system(size: 11, weight: .bold))
-                                        .foregroundStyle(.white.opacity(0.4))
+                                        .foregroundStyle(R6X9Theme.textMuted)
                                 }
                                 .padding(.horizontal, 12)
-                                .padding(.vertical, 9.5)
+                                .padding(.vertical, 9)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
 
                             if result.id != smartSearch.results.last?.id {
-                                Divider().background(Color.white.opacity(0.08)).padding(.horizontal, 12)
+                                Divider().background(R6X9Theme.accentBright.opacity(0.14)).padding(.horizontal, 12)
                             }
                         }
                     }
@@ -515,19 +746,30 @@ public struct MainMapView: View {
 
     // MARK: - Actions
 
+    private func handleResetToRealLocation() {
+        Task {
+            await appState.resetToRealLocation()
+            if let real = appState.accessoryManager.lastKnownRealLocation {
+                frameCamera(to: real.clCoordinate, spanDelta: 0.015)
+            }
+            appState.showToast(icon: "location.fill", message: loc.t(.resetDoneToast))
+        }
+    }
+
     private func submitSmartSearch() {
         isSearchFocused = false
+        let querySnapshot = smartSearch.query
         Task {
             if let coordinate = await smartSearch.submitSearch() {
-                jumpTo(coordinate)
+                jumpTo(coordinate, recentLabel: querySnapshot.contains("http") ? nil : querySnapshot)
                 smartSearch.clear()
             }
         }
     }
 
-    private func jumpTo(_ coordinate: R6X9Coordinate) {
+    private func jumpTo(_ coordinate: R6X9Coordinate, recentLabel: String? = nil) {
         let wasPickingDest = appState.isPickingDestination
-        appState.selectCoordinate(coordinate.clCoordinate, triggerBurst: true, deferIfSimulating: false)
+        appState.selectCoordinate(coordinate.clCoordinate, triggerBurst: true, deferIfSimulating: false, recentLabel: recentLabel)
         if wasPickingDest {
             frameCamera(to: coordinate.clCoordinate)
         } else {
@@ -542,25 +784,11 @@ public struct MainMapView: View {
         }
     }
 
-    private func showToast(_ text: String) {
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-            toastMessage = text
-        }
-        Task {
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            withAnimation(.easeInOut(duration: 0.25)) {
-                if toastMessage == text {
-                    toastMessage = nil
-                }
-            }
-        }
-    }
-
     private func centerOnRealLocation() {
         appState.accessoryManager.startRealLocationPreview()
         if let real = appState.accessoryManager.lastKnownRealLocation {
             frameCamera(to: real.clCoordinate, spanDelta: 0.012)
-            showToast(loc.t(.realLocationLabel))
+            appState.showToast(icon: "location.fill", message: loc.t(.realLocationLabel))
         } else {
             appState.accessoryManager.requestOneShotRealLocation()
         }
@@ -578,7 +806,7 @@ public struct MainMapView: View {
     }
 
     private func centerOnActiveCoordinate() {
-        let target = appState.pendingCoordinate ?? appState.activeCoordinate
+        let target = appState.pendingCoordinate ?? displayedPinCoordinate
         frameCamera(to: target.clCoordinate, spanDelta: 0.01)
     }
 }
@@ -590,8 +818,8 @@ private struct R6X9EndpointBadge: View {
     var body: some View {
         ZStack {
             Circle().fill(color).frame(width: 26, height: 26).shadow(color: color.opacity(0.6), radius: 6)
-            Circle().strokeBorder(.white, lineWidth: 1.8).frame(width: 26, height: 26)
-            Text(letter).font(.system(size: 11.5, weight: .heavy, design: .rounded)).foregroundStyle(.white)
+            Circle().strokeBorder(R6X9Theme.textPrimary, lineWidth: 1.5).frame(width: 26, height: 26)
+            Text(letter).font(.system(size: 11, weight: .heavy, design: .rounded)).foregroundStyle(R6X9Theme.textPrimary)
         }
     }
 }
@@ -600,41 +828,64 @@ private struct R6X9PendingPin: View {
     var body: some View {
         ZStack {
             Circle().fill(R6X9Theme.background).frame(width: 24, height: 24)
-            Circle().fill(R6X9Theme.statusWarning).frame(width: 13, height: 13)
-            Circle().strokeBorder(.white, lineWidth: 1.8).frame(width: 22, height: 22)
+            Circle().fill(R6X9Theme.statusTransitionYellow).frame(width: 13, height: 13)
+            Circle().strokeBorder(R6X9Theme.textPrimary, lineWidth: 1.6).frame(width: 22, height: 22)
         }
-        .shadow(color: R6X9Theme.statusWarning.opacity(0.65), radius: 7)
+        .shadow(color: R6X9Theme.statusTransitionYellow.opacity(0.65), radius: 7)
     }
 }
 
+/// Pulsing map pin:
+/// - Ring is GREEN ONLY when `isVerifiedLocked` (`isProducedByAccessory && Δ < 100m`).
+/// - Ring is PURPLE when transitioning or waiting for system lock.
+/// - Smoothly rotates directional indicator to match live geodesic step / joystick heading.
 private struct R6X9AnimatedPin: View {
-    let isActive: Bool
+    let isSimulating: Bool
+    let isVerifiedLocked: Bool
+    let headingDegrees: Double
+    let showDirectionArrow: Bool
     let vehicleIcon: String?
     @State private var pulse: Bool = false
 
+    private var ringColor: Color {
+        if isVerifiedLocked {
+            return R6X9Theme.statusActive // Green ONLY when verified locked
+        }
+        return R6X9Theme.accentBright // Purple when transitioning/waiting/idle
+    }
+
     var body: some View {
         ZStack {
-            if isActive {
+            if isSimulating {
                 Circle()
-                    .fill((isActive ? R6X9Theme.statusActive : R6X9Theme.accentBright).opacity(0.3))
+                    .fill(ringColor.opacity(0.32))
                     .frame(width: pulse ? 54 : 24, height: pulse ? 54 : 24)
-                    .opacity(pulse ? 0.0 : 0.85)
+                    .opacity(pulse ? 0.0 : 0.88)
                     .animation(.easeOut(duration: 1.4).repeatForever(autoreverses: false), value: pulse)
             }
 
             if let vehicleIcon {
                 ZStack {
                     Circle().fill(R6X9Theme.background).frame(width: 34, height: 34)
-                        .shadow(color: (isActive ? R6X9Theme.statusActive : R6X9Theme.accentBright).opacity(0.75), radius: 8)
-                    Circle().strokeBorder(isActive ? R6X9Theme.statusActive : R6X9Theme.accentBright, lineWidth: 2)
-                        .frame(width: 34, height: 34)
-                    Image(systemName: vehicleIcon).font(.system(size: 14, weight: .bold)).foregroundStyle(.white)
+                        .shadow(color: ringColor.opacity(0.75), radius: 8)
+                    Circle().strokeBorder(ringColor, lineWidth: 2).frame(width: 34, height: 34)
+                    Image(systemName: vehicleIcon).font(.system(size: 14, weight: .bold)).foregroundStyle(R6X9Theme.textPrimary)
+                }
+            } else if showDirectionArrow {
+                ZStack {
+                    Circle().fill(R6X9Theme.background).frame(width: 30, height: 30)
+                        .shadow(color: ringColor.opacity(0.75), radius: 8)
+                    Circle().strokeBorder(ringColor, lineWidth: 1.8).frame(width: 30, height: 30)
+                    Image(systemName: "location.north.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(ringColor)
+                        .rotationEffect(.degrees(headingDegrees))
                 }
             } else {
                 Circle().fill(R6X9Theme.background).frame(width: 26, height: 26)
-                    .shadow(color: (isActive ? R6X9Theme.statusActive : R6X9Theme.accentBright).opacity(0.75), radius: 8)
-                Circle().fill(isActive ? R6X9Theme.statusActive : R6X9Theme.accentBright).frame(width: 14, height: 14)
-                Circle().strokeBorder(.white, lineWidth: 2).frame(width: 24, height: 24)
+                    .shadow(color: ringColor.opacity(0.75), radius: 8)
+                Circle().fill(ringColor).frame(width: 14, height: 14)
+                Circle().strokeBorder(R6X9Theme.textPrimary, lineWidth: 1.8).frame(width: 24, height: 24)
             }
         }
         .onAppear { pulse = true }

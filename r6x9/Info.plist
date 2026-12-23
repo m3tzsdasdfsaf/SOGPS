@@ -68,5 +68,19 @@
 	<array>
 		<string>com.r6x9.iap2.nmea</string>
 	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>com.r6x9.app.deeplink</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>r6x9</string>
+				<string>geo</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

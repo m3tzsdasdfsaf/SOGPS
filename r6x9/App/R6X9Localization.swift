@@ -248,6 +248,24 @@ public enum R6X9TextKey {
     case mapStyleHybrid
     case realLocationLabel
     case steppingStatusBadge
+    case statusVerifiedLocked
+    case statusTransitioning
+    case statusWaitingSystemLock
+    case stepProgressPrefix
+    case etaSecondsUnit
+    case resetToRealButton
+    case resetDoneToast
+    case categoryAll
+    case categoryWork
+    case categoryTravel
+    case categoryFavorites
+    case categoryLabel
+    case copyLogsButton
+    case shareLogsButton
+    case logsCopiedToast
+    case zenModeOnToast
+    case zenModeOffToast
+    case recentLocationsTitle
 }
 
 @MainActor
@@ -464,7 +482,25 @@ public final class R6X9Localization: ObservableObject {
         case .mapStyleSatellite: return "قمر صناعي"
         case .mapStyleHybrid: return "هجين"
         case .realLocationLabel: return "موقعك الحقيقي"
-        case .steppingStatusBadge: return "جارٍ الانتقال"
+        case .steppingStatusBadge: return "جاري الانتقال"
+        case .statusVerifiedLocked: return "خارجي مثبت GPS"
+        case .statusTransitioning: return "جاري الانتقال..."
+        case .statusWaitingSystemLock: return "بانتظار تثبيت النظام"
+        case .stepProgressPrefix: return "خطوة"
+        case .etaSecondsUnit: return "ثوانٍ"
+        case .resetToRealButton: return "إعادة للموقع الحقيقي"
+        case .resetDoneToast: return "تمت العودة لموقعك الحقيقي"
+        case .categoryAll: return "الكل"
+        case .categoryWork: return "العمل"
+        case .categoryTravel: return "السفر"
+        case .categoryFavorites: return "المفضلة"
+        case .categoryLabel: return "التصنيف"
+        case .copyLogsButton: return "نسخ آخر 100 سطر من اللوق"
+        case .shareLogsButton: return "مشاركة اللوق"
+        case .logsCopiedToast: return "تم نسخ آخر 100 سطر من اللوق"
+        case .zenModeOnToast: return "وضع التركيز مفعّل"
+        case .zenModeOffToast: return "تم إظهار الأدوات"
+        case .recentLocationsTitle: return "الأخيرة"
         }
     }
 
@@ -643,7 +679,25 @@ public final class R6X9Localization: ObservableObject {
         case .mapStyleSatellite: return "Satellite"
         case .mapStyleHybrid: return "Hybrid"
         case .realLocationLabel: return "Your Location"
-        case .steppingStatusBadge: return "Stepping"
+        case .steppingStatusBadge: return "Transitioning"
+        case .statusVerifiedLocked: return "External GPS Locked"
+        case .statusTransitioning: return "Transitioning..."
+        case .statusWaitingSystemLock: return "Waiting for System Lock"
+        case .stepProgressPrefix: return "Step"
+        case .etaSecondsUnit: return "s"
+        case .resetToRealButton: return "Reset to Real"
+        case .resetDoneToast: return "Reset to real location"
+        case .categoryAll: return "All"
+        case .categoryWork: return "Work"
+        case .categoryTravel: return "Travel"
+        case .categoryFavorites: return "Favorites"
+        case .categoryLabel: return "Category"
+        case .copyLogsButton: return "Copy Last 100 Log Lines"
+        case .shareLogsButton: return "Share Logs"
+        case .logsCopiedToast: return "Last 100 log lines copied"
+        case .zenModeOnToast: return "Zen Mode On"
+        case .zenModeOffToast: return "UI Restored"
+        case .recentLocationsTitle: return "Recent"
         }
     }
 }
