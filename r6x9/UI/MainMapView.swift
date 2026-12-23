@@ -90,7 +90,7 @@ public struct MainMapView: View {
 
             MapReader { proxy in
                 Map(position: $cameraPosition) {
-                    if !appState.isSimulating {
+                    if !appState.isSimulating && !appState.isConnectingOrPreparing {
                         UserAnnotation()
                     }
 
@@ -273,7 +273,7 @@ public struct MainMapView: View {
         }
         .environment(\.layoutDirection, .leftToRight)
         .onAppear {
-            if !appState.isSimulating {
+            if !appState.isSimulating && !appState.isConnectingOrPreparing {
                 appState.accessoryManager.startRealLocationPreview()
                 if let real = appState.accessoryManager.lastKnownRealLocation, !hasAutoCenteredRealLocation {
                     hasAutoCenteredRealLocation = true
@@ -285,7 +285,7 @@ public struct MainMapView: View {
             appState.accessoryManager.stopRealLocationPreview()
         }
         .onChange(of: appState.accessoryManager.lastKnownRealLocation) { _, newReal in
-            guard let newReal, !appState.isSimulating, !hasAutoCenteredRealLocation else { return }
+            guard let newReal, !appState.isSimulating, !appState.isConnectingOrPreparing, !hasAutoCenteredRealLocation else { return }
             hasAutoCenteredRealLocation = true
             frameCamera(to: newReal.clCoordinate, spanDelta: 0.015)
         }

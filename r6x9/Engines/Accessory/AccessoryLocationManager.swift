@@ -37,6 +37,10 @@ public struct R6X9AccessorySessionSnapshot: Equatable, Sendable {
     public var activeSentences: [UInt16] = []
     public var packetsAcknowledged: UInt64 = 0
     public var lastError: String? = nil
+    public var sessionState: String = "idle"
+    public var lastSuccessfulTransmissionAt: Date? = nil
+    public var lastTransportEvent: String? = nil
+    public var reconnectCount: Int = 0
 }
 
 /// Real bidirectional CoreAccessories (`ACCTransportClient`) + iAP2 + MFi-v3 + NMEA-0183 session.
@@ -69,7 +73,8 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
     private var activeTransport: RLVirtualAccessoryTransport?
 
     public var onSnapshot: (@Sendable (R6X9AccessorySessionSnapshot) -> Void)?
-    public var onSentencesEmitted: (@Sendable ([String], Bool) -> Void)?
+    public var onSentencesEmitted: (@Sendable ([String], Bool, UInt64, Date) -> Void)?
+    public var onLifecycleEvent: (@Sendable (String, Bool) -> Void)?
     public var onAuthenticated: (@Sendable () -> Void)?
     public var onLocationSubscribed: (@Sendable () -> Void)?
     public var onLocationStopped: (@Sendable () -> Void)?
@@ -142,8 +147,9 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
 
         queue.async { [weak self] in
             guard let self else { return }
-            var snap = R6X9AccessorySessionSnapshot(isRunning: true)
+            var snap = R6X9AccessorySessionSnapshot(isRunning: true, sessionState: "connecting_transport")
             self.onSnapshot?(snap)
+            self.onLifecycleEvent?("Session starting (connecting virtual accessory transport)", false)
 
             var shouldReconnect = true
             var consecutiveFailures = 0
@@ -155,7 +161,16 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
 
                 var reconnectDelay: TimeInterval = 0.4
                 do {
-                    let transport = try RLVirtualAccessoryTransport(eventHandler: nil)
+                    let transport = try RLVirtualAccessoryTransport(eventHandler: { [weak self] event, fields in
+                        guard let self else { return }
+                        let fieldSummary = fields.keys.sorted().map { "\($0)=\(fields[$0] ?? "")" }.joined(separator: ",")
+                        let isUrgent = event.contains("rejected")
+                            || event.contains("failed")
+                            || event.contains("error")
+                            || event.contains("closed")
+                        let detail = fieldSummary.isEmpty ? event : "\(event) {\(fieldSummary)}"
+                        self.onLifecycleEvent?("Transport event: \(detail)", isUrgent)
+                    })
                     self.stateLock.lock()
                     self.activeTransport = transport
                     let isStopping = self.cancelled
@@ -178,13 +193,19 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
                     switch outcome {
                     case .completed(let count):
                         snap.packetsAcknowledged = count
+                        snap.sessionState = "stopped"
+                        self.onLifecycleEvent?("Session completed cleanly | txFrames=\(count)", false)
                         shouldReconnect = false
                     case .fatal(let message):
                         snap.lastError = message
+                        snap.sessionState = "fatal"
+                        self.onLifecycleEvent?("Session FATAL: \(message)", true)
                         shouldReconnect = false
                     case .recoverable(let message, let sentAny, let count):
                         snap.packetsAcknowledged = count
                         snap.lastError = message
+                        snap.reconnectCount += 1
+                        snap.sessionState = "reconnecting"
                         self.onSnapshot?(snap)
                         if sentAny {
                             consecutiveFailures = 0
@@ -193,17 +214,40 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
                             consecutiveFailures += 1
                             reconnectDelay = min(12.0, 0.45 * pow(2.0, Double(min(consecutiveFailures - 1, 5))))
                         }
+                        self.onLifecycleEvent?(
+                            String(
+                                format: "Session DROP (recoverable #%d) | sentAny=%@ | txFrames=%llu | retryIn=%.2fs | err=%@",
+                                snap.reconnectCount,
+                                sentAny ? "true" : "false",
+                                count,
+                                reconnectDelay,
+                                message
+                            ),
+                            true
+                        )
                     }
                 } catch {
                     let nsErr = error as NSError
                     let isPermanent = (nsErr.domain == "dev.reloc.virtual-accessory" && nsErr.code == 2)
                     consecutiveFailures += 1
                     snap.lastError = error.localizedDescription
+                    snap.sessionState = isPermanent ? "fatal" : "reconnecting"
                     self.onSnapshot?(snap)
                     if isPermanent {
+                        self.onLifecycleEvent?("Transport FATAL error: \(error.localizedDescription)", true)
                         shouldReconnect = false
                     } else {
+                        snap.reconnectCount += 1
                         reconnectDelay = min(12.0, 0.45 * pow(2.0, Double(min(consecutiveFailures - 1, 5))))
+                        self.onLifecycleEvent?(
+                            String(
+                                format: "Transport error (retry #%d in %.2fs): %@",
+                                snap.reconnectCount,
+                                reconnectDelay,
+                                error.localizedDescription
+                            ),
+                            true
+                        )
                     }
                 }
 
@@ -213,7 +257,11 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
             }
 
             snap.isRunning = false
+            if snap.sessionState != "fatal" {
+                snap.sessionState = "stopped"
+            }
             self.onSnapshot?(snap)
+            self.onLifecycleEvent?("Session loop exited | state=\(snap.sessionState) | txFrames=\(snap.packetsAcknowledged)", false)
         }
     }
 
@@ -283,7 +331,12 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
 
         let link = R6X9RealIAP2Link(
             socket: socket,
-            shouldCancel: { [weak self] in self?.isCancelled() ?? true }
+            shouldCancel: { [weak self] in self?.isCancelled() ?? true },
+            emit: { [weak self] event, fields in
+                let info = fields.keys.sorted().map { "\($0)=\(fields[$0] ?? "")" }.joined(separator: ",")
+                let urgent = (event == "retransmit")
+                self?.onLifecycleEvent?("iAP2 link \(event)\(info.isEmpty ? "" : " {\(info)}")", urgent)
+            }
         )
 
         stateLock.lock()
@@ -303,7 +356,9 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
         do {
             try link.handshake()
             snapshot.linkReady = true
+            snapshot.sessionState = "handshake_ready"
             onSnapshot?(snapshot)
+            onLifecycleEvent?("iAP2 handshake_ready", false)
 
             let authDeadline = Self.monotonicNow + 12.0
             var activeSentences = Set<UInt16>()
@@ -339,7 +394,9 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
 
                     case 0x1D02: // IdentificationAccepted
                         snapshot.identified = true
+                        snapshot.sessionState = "identified"
                         onSnapshot?(snapshot)
+                        onLifecycleEvent?("iAP2 IdentificationAccepted (0x1D02)", false)
 
                     case 0x1D03: // IdentificationRejected
                         throw R6X9RealIAP2Error.protocolError("iOS rejected virtual GPS identification (0x1D03)")
@@ -360,7 +417,9 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
                     case 0xAA05: // AuthenticationSucceeded
                         snapshot.authenticated = true
                         snapshot.lastError = nil
+                        snapshot.sessionState = "authenticated"
                         onSnapshot?(snapshot)
+                        onLifecycleEvent?("iAP2 MFi AuthenticationSucceeded (0xAA05)", false)
                         onAuthenticated?()
 
                     case 0xAA04: // AuthenticationFailed
@@ -378,13 +437,17 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
                         lastSent.removeAll()
                         triggerFastBurst(seconds: 20.0)
                         snapshot.activeSentences = activeSentences.sorted()
+                        snapshot.sessionState = "streaming"
                         onSnapshot?(snapshot)
+                        onLifecycleEvent?("iAP2 StartLocationInformation (0xFFFA) | sentences=\(snapshot.activeSentences)", true)
                         onLocationSubscribed?()
 
                     case 0xFFFC: // StopLocationInformation
                         activeSentences.removeAll()
                         snapshot.activeSentences = []
+                        snapshot.sessionState = "location_stopped"
                         onSnapshot?(snapshot)
+                        onLifecycleEvent?("iAP2 StopLocationInformation (0xFFFC) — NMEA emission PAUSED", true)
                         onLocationStopped?()
 
                     default:
@@ -408,9 +471,8 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
 
                     if !due.isEmpty {
                         var emitTarget = rawTarget
-                        if emitTarget.speedKnots < 0.05 {
-                            let radius = jitterOn ? 0.65 : 0.18
-                            emitTarget = R6X9AccessoryNMEA.applyMicroJitter(to: emitTarget, radiusMeters: radius)
+                        if jitterOn && emitTarget.speedKnots < 0.05 {
+                            emitTarget = R6X9AccessoryNMEA.applyMicroJitter(to: emitTarget, radiusMeters: 0.65)
                         }
 
                         let frame = telemetryProfile.synthesize(
@@ -432,13 +494,15 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
                             let msg = try R6X9AccessoryNMEA.locationMessage(sentences: outgoing)
                             try link.send(msg)
                             let sentAt = Self.monotonicNow
+                            let txWallDate = Date()
                             for id in due { lastSent[id] = sentAt }
                             snapshot.packetsAcknowledged &+= 1
+                            snapshot.lastSuccessfulTransmissionAt = txWallDate
                             if (sentAt - lastPacketSnapshotAt) >= 1.0 {
                                 lastPacketSnapshotAt = sentAt
                                 onSnapshot?(snapshot)
                             }
-                            onSentencesEmitted?(outgoing, burstActive)
+                            onSentencesEmitted?(outgoing, burstActive, snapshot.packetsAcknowledged, txWallDate)
                         }
                     }
                 }
@@ -463,6 +527,7 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
     }
 
     private func flushVoidAndReset(link: R6X9RealIAP2Link, activeSentences: Set<UInt16>) {
+        onLifecycleEvent?("iAP2 flushVoidAndReset (closing session)", false)
         if !activeSentences.isEmpty {
             let voidMap = R6X9AccessoryNMEA.voidLocationSentences(at: nextMonotonicUTCDate())
             let voidList = activeSentences.sorted().compactMap { voidMap[$0] }
@@ -494,6 +559,12 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     @Published public private(set) var mfiStatusSummary: String = ""
     @Published public private(set) var isAuthenticated: Bool = false
     @Published public private(set) var isSubscribedByLocationd: Bool = false
+    @Published public private(set) var accessorySessionState: String = "idle"
+    @Published public private(set) var lastSuccessfulTransmissionAt: Date? = nil
+    @Published public private(set) var accessoryReconnectCount: Int = 0
+    @Published public private(set) var lastLocationCallbackTimestamp: Date? = nil
+    @Published public private(set) var lastLocationHorizontalAccuracy: Double? = nil
+    @Published public private(set) var lastLocationVerticalAccuracy: Double? = nil
     @Published public private(set) var stepTransitionProgress: R6X9StepTransitionProgress? = nil
     @Published public private(set) var holdRecoveryState: R6X9HoldRecoveryState = .idle
     @Published public private(set) var activeHeadingDegrees: Double = 0.0
@@ -559,6 +630,16 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     private var recoveryAttemptsForCurrentTarget: Int = 0
     private var loggedHoldRecoveryExhausted: Bool = false
     private var consecutiveSnapbackReadings: Int = 0
+    private var lastLoggedCLProduced: Bool? = nil
+    private var lastLoggedCLSimulated: Bool? = nil
+    private var lastLoggedCLCallbackAt: TimeInterval = 0
+    private var locationCallbackCount: UInt64 = 0
+    private let clDateFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "HH:mm:ss.SSS"
+        return fmt
+    }()
     private var pendingAuthContinuation: CheckedContinuation<Void, Error>?
 
     public override init() {
@@ -638,6 +719,24 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         let origin = lastKnownRealLocation ?? cachedCLCoord
         let jumpMeters = origin?.distance(to: coordinate) ?? 0.0
         let needsSevenStep = steppedTransitionEnabled && (origin != nil) && jumpMeters > R6X9StepTransitionDriver.longJumpThresholdMeters
+        lastLoggedCLProduced = nil
+        lastLoggedCLSimulated = nil
+        lastLoggedCLCallbackAt = 0
+        locationCallbackCount = 0
+        lastSuccessfulTransmissionAt = nil
+        accessoryReconnectCount = 0
+        accessorySessionState = "starting"
+        R6X9DiscordLogger.shared.log(
+            .iap2,
+            String(
+                format: "startSimulation | auth=%d | origin=%@ | target=%@ | dist=%.1fkm | sevenStep=%@",
+                clManager.authorizationStatus.rawValue,
+                origin?.formattedString ?? "none",
+                coordinate.formattedString,
+                jumpMeters / 1000.0,
+                needsSevenStep ? "true" : "false"
+            )
+        )
 
         // If >15km, seed session at step 1/7 immediately so the very first NMEA frame starts smoothly along the Great Circle
         let initialWaypoints = needsSevenStep ? R6X9StepTransitionDriver.buildSevenStepWaypoints(from: origin!, to: coordinate) : []
@@ -654,12 +753,25 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             stale.resume(throwing: CancellationError())
         }
 
+        let shortSessionID = String(session.sessionID.uuidString.prefix(8))
+        session.onLifecycleEvent = { [weak self] message, urgent in
+            Task { @MainActor [weak self] in
+                guard let self, self.activeSession?.sessionID == session.sessionID else { return }
+                R6X9DiscordLogger.shared.log(.iap2, "[\(shortSessionID)] \(message)", urgent: urgent)
+            }
+        }
+
         session.onSnapshot = { [weak self] snap in
             Task { @MainActor [weak self] in
                 guard let self, self.activeSession?.sessionID == session.sessionID else { return }
                 self.framesSent = snap.packetsAcknowledged
                 self.isAuthenticated = snap.authenticated
                 self.isSubscribedByLocationd = !snap.activeSentences.isEmpty
+                self.accessorySessionState = snap.sessionState
+                self.accessoryReconnectCount = snap.reconnectCount
+                if let txAt = snap.lastSuccessfulTransmissionAt {
+                    self.lastSuccessfulTransmissionAt = txAt
+                }
 
                 if snap.authenticated {
                     self.linkState = snap.activeSentences.isEmpty ? .identifying : .streaming
@@ -687,16 +799,21 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             }
         }
 
-        session.onSentencesEmitted = { [weak self] sentences, isBurst in
+        session.onSentencesEmitted = { [weak self] sentences, isBurst, totalAck, txDate in
             Task { @MainActor [weak self] in
                 guard let self, self.activeSession?.sessionID == session.sessionID else { return }
                 self.latestNMEASentences = sentences
                 self.isFastBursting = isBurst
+                self.framesSent = totalAck
+                self.lastSuccessfulTransmissionAt = txDate
                 R6X9DiscordLogger.shared.recordNMEAFrame(
-                    totalFrames: self.framesSent,
+                    totalFrames: totalAck,
                     isProducedByAccessory: self.isProducedByAccessory,
                     convergenceMeters: self.convergenceDistanceMeters,
-                    tunnelIsUp: self.tunnelStatusProvider?() ?? false
+                    tunnelIsUp: self.tunnelStatusProvider?() ?? false,
+                    sessionState: self.accessorySessionState,
+                    activeSentences: self.isSubscribedByLocationd ? [1, 2] : [],
+                    lastTransmissionAt: txDate
                 )
             }
         }
@@ -718,6 +835,11 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         session.onLocationStopped = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.activeSession?.sessionID == session.sessionID else { return }
+                R6X9DiscordLogger.shared.log(
+                    .iap2,
+                    "AccessoryLocationManager: received 0xFFFC StopLocationInformation while active | framesSent=\(self.framesSent)",
+                    urgent: true
+                )
                 self.isAdoptedByLocationd = false
                 self.activeSession?.markCoreLocationConfirmed(false)
                 self.nudgeCoreLocation(renewSession: true)
@@ -934,6 +1056,9 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         statusDetail = "Virtual MFi/iAP2 Standby"
         isAuthenticated = false
         isSubscribedByLocationd = false
+        accessorySessionState = "idle"
+        lastSuccessfulTransmissionAt = nil
+        accessoryReconnectCount = 0
         isFastBursting = false
         isAdoptedByLocationd = false
         convergenceDistanceMeters = nil
@@ -1087,8 +1212,13 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         lastAccessoryReportedCoord = nil
     }
 
-    private func evaluateConvergence(with location: CLLocation) {
-        lastLocationCallbackAt = ProcessInfo.processInfo.systemUptime
+    private func evaluateConvergence(with location: CLLocation, batchCount: Int = 1) {
+        let now = ProcessInfo.processInfo.systemUptime
+        lastLocationCallbackAt = now
+        lastLocationCallbackTimestamp = location.timestamp
+        lastLocationHorizontalAccuracy = location.horizontalAccuracy
+        lastLocationVerticalAccuracy = location.verticalAccuracy
+        locationCallbackCount &+= 1
         systemReportedLocation = location
         let produced = location.sourceInformation?.isProducedByAccessory ?? false
         let simulated = location.sourceInformation?.isSimulatedBySoftware ?? false
@@ -1103,8 +1233,51 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
 
         let referenceCoord = stepTransitionProgress?.currentCoordinate ?? currentTarget
         guard isSimulating, let expected = referenceCoord else { return }
-        let deltaMeters = location.distance(from: CLLocation(latitude: expected.latitude, longitude: expected.longitude))
-        convergenceDistanceMeters = deltaMeters
+        let emittedCoord = activeSession?.currentEmittedCoordinate() ?? expected
+        let deltaToEmitted = location.distance(from: CLLocation(latitude: emittedCoord.latitude, longitude: emittedCoord.longitude))
+        let finalTarget = currentTarget ?? expected
+        let deltaToFinal = location.distance(from: CLLocation(latitude: finalTarget.latitude, longitude: finalTarget.longitude))
+        convergenceDistanceMeters = deltaToFinal
+
+        let sourceChanged = (lastLoggedCLProduced != produced) || (lastLoggedCLSimulated != simulated)
+        let firstCallback = (lastLoggedCLProduced == nil)
+        let nearPostTransition = (lastStepCompletedAt > 0 && (now - lastStepCompletedAt) <= 15.0)
+        if sourceChanged || firstCallback || batchCount > 1 || (!produced && deltaToFinal > 500.0) || nearPostTransition || (now - lastLoggedCLCallbackAt) >= 5.0 {
+            lastLoggedCLProduced = produced
+            lastLoggedCLSimulated = simulated
+            lastLoggedCLCallbackAt = now
+            let tsStr = clDateFormatter.string(from: location.timestamp)
+            let ageStr = String(format: "%.2f", abs(location.timestamp.timeIntervalSinceNow))
+            let srcLabel = produced ? "accessory" : (simulated ? "simulated" : "system")
+            let txAgeStr: String
+            if let lastTx = lastSuccessfulTransmissionAt {
+                txAgeStr = String(format: "%.2f", max(0.0, Date().timeIntervalSince(lastTx)))
+            } else {
+                txAgeStr = "n/a"
+            }
+            R6X9DiscordLogger.shared.logCoreLocationCallback(
+                String(
+                    format: "CL callback #%llu (batch=%d) | ts=%@ age=%@s | src=%@ (acc=%@, sim=%@) | hAcc=%.1fm vAcc=%.1fm spd=%.1fm/s | Δemit=%.1fm Δfinal=%.1fm | accState=%@ sub=%@ txFrames=%llu lastTxAge=%@s",
+                    locationCallbackCount,
+                    batchCount,
+                    tsStr,
+                    ageStr,
+                    srcLabel,
+                    produced ? "true" : "false",
+                    simulated ? "true" : "false",
+                    location.horizontalAccuracy,
+                    location.verticalAccuracy,
+                    location.speed,
+                    deltaToEmitted,
+                    deltaToFinal,
+                    accessorySessionState,
+                    isSubscribedByLocationd ? "true" : "false",
+                    framesSent,
+                    txAgeStr
+                ),
+                urgent: sourceChanged
+            )
+        }
 
         var isDeadReckoningFrozen = false
         if produced {
@@ -1139,10 +1312,6 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             return
         }
 
-        let finalTarget = currentTarget ?? expected
-        let deltaToFinal = location.distance(from: CLLocation(latitude: finalTarget.latitude, longitude: finalTarget.longitude))
-        convergenceDistanceMeters = deltaToFinal
-
         // Strict verified lock: Green & .success haptic ONLY when isProducedByAccessory && Δ < 100m
         let isFresh = abs(location.timestamp.timeIntervalSinceNow) < 10.0
         let verifiedLock = produced && isFresh && !isDeadReckoningFrozen && deltaToFinal < 100.0
@@ -1170,7 +1339,6 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             activeSession?.markCoreLocationConfirmed(false)
         }
 
-        let now = ProcessInfo.processInfo.systemUptime
         processSnapbackSample(
             produced: produced,
             deltaToFinal: deltaToFinal,
@@ -1290,7 +1458,14 @@ extension AccessoryLocationManager: CLLocationManagerDelegate {
         didUpdateLocations locations: [CLLocation]
     ) {
         guard let latest = locations.last else { return }
-        Task { @MainActor [weak self] in self?.evaluateConvergence(with: latest) }
+        let batchCount = locations.count
+        let latestProduced = latest.sourceInformation?.isProducedByAccessory ?? false
+        let mixedSources = locations.contains { ($0.sourceInformation?.isProducedByAccessory ?? false) != latestProduced }
+        if mixedSources && batchCount > 1 {
+            let flags = locations.map { ($0.sourceInformation?.isProducedByAccessory ?? false) ? "acc" : "sys" }.joined(separator: ",")
+            R6X9DiscordLogger.shared.logCoreLocationCallback("CL batch (\(batchCount)) mixed sources: [\(flags)]", urgent: true)
+        }
+        Task { @MainActor [weak self] in self?.evaluateConvergence(with: latest, batchCount: batchCount) }
     }
 
     public nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
@@ -1299,7 +1474,7 @@ extension AccessoryLocationManager: CLLocationManagerDelegate {
             guard let self else { return }
             self.locationAuthStatus = auth
             if auth == .authorizedAlways || auth == .authorizedWhenInUse {
-                if self.isSimulating {
+                if self.status == .active || self.status == .connecting {
                     self.startLocationMonitoring()
                 } else if self.isPreviewingRealLocation {
                     self.clManager.desiredAccuracy = kCLLocationAccuracyBest
@@ -1310,6 +1485,8 @@ extension AccessoryLocationManager: CLLocationManagerDelegate {
     }
 
     public nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        // Ignore transient CoreLocation lookup errors.
+        R6X9DiscordLogger.shared.logCoreLocationCallback(
+            "CLLocationManager didFailWithError: \(error.localizedDescription)"
+        )
     }
 }

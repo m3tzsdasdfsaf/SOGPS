@@ -17,6 +17,7 @@ public enum R6X9LogCategory: String, Sendable {
     case tunnel = "TUNNEL"
     case bonjour = "BONJOUR"
     case iap2 = "IAP2"
+    case location = "LOC"
     case error = "ERROR"
 }
 
@@ -47,6 +48,9 @@ public final class R6X9DiscordLogger: @unchecked Sendable {
     private var latestAccessoryProduced: Bool = false
     private var latestConvergenceMeters: Double?
     private var latestTunnelUp: Bool = false
+    private var latestSessionState: String = "idle"
+    private var latestActiveSentences: [UInt16] = []
+    private var latestLastTxDate: Date?
     private var lastNMEASummarySent: Date = .distantPast
 
     private init() {
@@ -104,12 +108,20 @@ public final class R6X9DiscordLogger: @unchecked Sendable {
         return lines.joined(separator: "\n")
     }
 
-    /// Aggregates high-frequency NMEA frames into periodic summaries (every ~8s) to avoid Discord rate limits.
+    public func logCoreLocationCallback(_ message: String, urgent: Bool = false) {
+        log(.location, message, urgent: urgent)
+    }
+
+    /// Aggregates high-frequency NMEA TX frames into periodic summaries (every ~8s),
+    /// clearly separating accessory TX state from CoreLocation RX acceptance.
     public func recordNMEAFrame(
         totalFrames: UInt64,
         isProducedByAccessory: Bool,
         convergenceMeters: Double?,
-        tunnelIsUp: Bool = false
+        tunnelIsUp: Bool = false,
+        sessionState: String = "streaming",
+        activeSentences: [UInt16] = [1, 2],
+        lastTransmissionAt: Date? = nil
     ) {
         queue.async { [weak self] in
             guard let self else { return }
@@ -118,6 +130,11 @@ public final class R6X9DiscordLogger: @unchecked Sendable {
             self.latestAccessoryProduced = isProducedByAccessory
             self.latestConvergenceMeters = convergenceMeters
             self.latestTunnelUp = tunnelIsUp
+            self.latestSessionState = sessionState
+            self.latestActiveSentences = activeSentences
+            if let lastTransmissionAt {
+                self.latestLastTxDate = lastTransmissionAt
+            }
 
             let now = Date()
             if now.timeIntervalSince(self.lastNMEASummarySent) >= 8.0 {
@@ -167,9 +184,15 @@ public final class R6X9DiscordLogger: @unchecked Sendable {
         } else {
             distStr = "waiting"
         }
+        let txAgeStr: String
+        if let lastTx = latestLastTxDate {
+            txAgeStr = String(format: "%.2fs", max(0.0, now.timeIntervalSince(lastTx)))
+        } else {
+            txAgeStr = "n/a"
+        }
         let stamp = timeFormatter.string(from: now)
         let tunnelStr = latestTunnelUp ? "UP" : "DOWN"
-        let line = "[\(stamp)] [IAP2] NMEA summary: +\(delta) frames (total=\(latestNMEATotal), isProducedByAccessory=\(latestAccessoryProduced), Δ=\(distStr), tunnel=\(tunnelStr))"
+        let line = "[\(stamp)] [IAP2] NMEA TX: +\(delta) frames (total=\(latestNMEATotal), state=\(latestSessionState), sentences=\(latestActiveSentences), lastTxAge=\(txAgeStr)) | CL_RX: isProducedByAccessory=\(latestAccessoryProduced), Δ=\(distStr), tunnel=\(tunnelStr)"
         enqueueLineLocked(line)
     }
 

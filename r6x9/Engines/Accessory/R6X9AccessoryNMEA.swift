@@ -214,7 +214,7 @@ public enum R6X9AccessoryNMEA {
         var copy = location
         copy.latitude = min(90.0, max(-90.0, location.latitude + dLat))
         copy.longitude = min(180.0, max(-180.0, location.longitude + dLon))
-        copy.altitude = min(50_000.0, max(-500.0, baseAlt + Double.random(in: -0.25...0.25)))
+        copy.altitude = min(50_000.0, max(-500.0, baseAlt + Double.random(in: -0.05...0.05)))
         return copy
     }
 }
@@ -278,16 +278,19 @@ public struct R6X9NMEATelemetryProfile: Sendable {
 
         if loc.speedKnots > 0.01 {
             trackedCourse = ((loc.courseDegrees.truncatingRemainder(dividingBy: 360.0)) + 360.0).truncatingRemainder(dividingBy: 360.0)
-        } else if confirmed {
-            let speedChoices: [Double] = microJitterEnabled ? [0.0, 0.1, 0.1, 0.2] : [0.0, 0.0, 0.1, 0.1]
+        } else if confirmed && microJitterEnabled {
+            let speedChoices: [Double] = [0.0, 0.1, 0.1, 0.2]
             let residual = speedChoices.randomElement() ?? 0.0
             if residual > 0 {
                 trackedCourse = ((trackedCourse + Double.random(in: -3.5...3.5)).truncatingRemainder(dividingBy: 360.0) + 360.0).truncatingRemainder(dividingBy: 360.0)
             }
             loc.speedKnots = residual
             loc.courseDegrees = trackedCourse
-        } else if loc.courseDegrees == 0.0 {
-            loc.courseDegrees = trackedCourse
+        } else {
+            loc.speedKnots = 0.0
+            if loc.courseDegrees == 0.0 {
+                loc.courseDegrees = trackedCourse
+            }
         }
 
         return Frame(
