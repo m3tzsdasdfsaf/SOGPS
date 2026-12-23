@@ -308,6 +308,7 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
             let authDeadline = Self.monotonicNow + 12.0
             var activeSentences = Set<UInt16>()
             var lastSent: [UInt16: TimeInterval] = [:]
+            var lastPacketSnapshotAt: TimeInterval = 0
             var telemetryProfile = R6X9NMEATelemetryProfile()
 
             while !isCancelled() {
@@ -433,7 +434,10 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
                             let sentAt = Self.monotonicNow
                             for id in due { lastSent[id] = sentAt }
                             snapshot.packetsAcknowledged &+= 1
-                            onSnapshot?(snapshot)
+                            if (sentAt - lastPacketSnapshotAt) >= 1.0 {
+                                lastPacketSnapshotAt = sentAt
+                                onSnapshot?(snapshot)
+                            }
                             onSentencesEmitted?(outgoing, burstActive)
                         }
                     }
@@ -491,6 +495,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     @Published public private(set) var isAuthenticated: Bool = false
     @Published public private(set) var isSubscribedByLocationd: Bool = false
     @Published public private(set) var stepTransitionProgress: R6X9StepTransitionProgress? = nil
+    @Published public private(set) var holdRecoveryState: R6X9HoldRecoveryState = .idle
     @Published public private(set) var activeHeadingDegrees: Double = 0.0
 
     @Published public private(set) var systemReportedLocation: CLLocation?
@@ -523,10 +528,16 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     public var onStepTransitionArrived: ((R6X9Coordinate) -> Void)?
 
     private static let postTransitionGraceSeconds: TimeInterval = 12.0
-    /// Sensible 18-second cooldown between unbounded Anti-Snapback HoldRecovery retries (no hard 2/2 cap).
-    private static let recoveryCooldownSeconds: TimeInterval = 18.0
+    /// Bounded Anti-Snapback HoldRecovery retries with progressive backoff per target.
+    private static let maxRecoveryAttemptsPerTarget: Int = 5
+    private static let recoveryBackoffSchedule: [TimeInterval] = [15.0, 20.0, 30.0, 45.0, 60.0]
     private static let requiredConsecutiveSnapbackReadings: Int = 4
     private static let snapbackDistanceThresholdMeters: Double = 500.0
+
+    private static func recoveryCooldownSeconds(forAttempt attempt: Int) -> TimeInterval {
+        let index = max(0, min(recoveryBackoffSchedule.count - 1, attempt - 1))
+        return recoveryBackoffSchedule[index]
+    }
 
     private let mfiLoader: R6X9MFiCredentialLoader
     private let clManager = CLLocationManager()
@@ -534,6 +545,8 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     private var activeSession: R6X9RealAccessorySession?
     private var stepTransitionTask: Task<Void, Never>?
     private var currentTarget: R6X9Coordinate?
+    private var authTimeoutTask: Task<Void, Never>?
+    private var nudgeTask: Task<Void, Never>?
     private var subscriptionPulseTask: Task<Void, Never>?
     private var lockWatchdogTask: Task<Void, Never>?
     private var isPreviewingRealLocation: Bool = false
@@ -544,6 +557,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     private var lastSnapbackRecoveryAt: TimeInterval = 0
     private var lastLocationCallbackAt: TimeInterval = 0
     private var recoveryAttemptsForCurrentTarget: Int = 0
+    private var loggedHoldRecoveryExhausted: Bool = false
     private var consecutiveSnapbackReadings: Int = 0
     private var pendingAuthContinuation: CheckedContinuation<Void, Error>?
 
@@ -623,7 +637,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         let cachedCLCoord = clManager.location.map { R6X9Coordinate($0.coordinate, altitude: $0.altitude) }
         let origin = lastKnownRealLocation ?? cachedCLCoord
         let jumpMeters = origin?.distance(to: coordinate) ?? 0.0
-        let needsSevenStep = (origin != nil) && jumpMeters > R6X9StepTransitionDriver.longJumpThresholdMeters
+        let needsSevenStep = steppedTransitionEnabled && (origin != nil) && jumpMeters > R6X9StepTransitionDriver.longJumpThresholdMeters
 
         // If >15km, seed session at step 1/7 immediately so the very first NMEA frame starts smoothly along the Great Circle
         let initialWaypoints = needsSevenStep ? R6X9StepTransitionDriver.buildSevenStepWaypoints(from: origin!, to: coordinate) : []
@@ -649,6 +663,8 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
 
                 if snap.authenticated {
                     self.linkState = snap.activeSentences.isEmpty ? .identifying : .streaming
+                    self.authTimeoutTask?.cancel()
+                    self.authTimeoutTask = nil
                     if let cont = self.pendingAuthContinuation {
                         self.pendingAuthContinuation = nil
                         cont.resume()
@@ -661,6 +677,8 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                     self.status = .error
                     self.statusDetail = err
                     self.linkState = .disconnected
+                    self.authTimeoutTask?.cancel()
+                    self.authTimeoutTask = nil
                     if let cont = self.pendingAuthContinuation {
                         self.pendingAuthContinuation = nil
                         cont.resume(throwing: R6X9AccessoryError.authenticationFailed(err))
@@ -712,10 +730,16 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         do {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
                 self.pendingAuthContinuation = cont
-                Task { @MainActor [weak self] in
+                self.authTimeoutTask?.cancel()
+                let expectedSessionID = session.sessionID
+                self.authTimeoutTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 8_000_000_000)
-                    guard let self, let pending = self.pendingAuthContinuation else { return }
+                    guard !Task.isCancelled,
+                          let self,
+                          self.activeSession?.sessionID == expectedSessionID,
+                          let pending = self.pendingAuthContinuation else { return }
                     self.pendingAuthContinuation = nil
+                    self.authTimeoutTask = nil
                     if self.isAuthenticated {
                         pending.resume()
                     } else {
@@ -729,6 +753,8 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                     }
                 }
             }
+            self.authTimeoutTask?.cancel()
+            self.authTimeoutTask = nil
 
             status = .active
             statusDetail = "MFi External GPS Active"
@@ -777,8 +803,8 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             activeHeadingDegrees = headingDegrees
         }
 
-        // <= 15 km (or continuous route/joystick ticks): instant update inside same session
-        if !fastSwitch || jumpMeters <= R6X9StepTransitionDriver.longJumpThresholdMeters {
+        // <= 15 km (or continuous route/joystick ticks, or stepped transitions disabled): instant update inside same session
+        if !fastSwitch || !steppedTransitionEnabled || jumpMeters <= R6X9StepTransitionDriver.longJumpThresholdMeters {
             if fastSwitch {
                 cancelStepTransition()
                 resetRecoveryBudgetForNewTarget()
@@ -809,9 +835,10 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         R6X9DiscordLogger.shared.log(
             .iap2,
             String(
-                format: "StepTransition ARMED | steps=%d | dist=%.1fkm | target=%@",
+                format: "StepTransition ARMED | steps=%d | dist=%.1fkm | origin=%@ | target=%@",
                 waypoints.count,
                 totalDistance / 1000.0,
+                origin.formattedString,
                 destination.formattedString
             )
         )
@@ -823,18 +850,31 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                 guard !Task.isCancelled, self.isSimulating else { return }
                 let stepNum = idx + 1
                 let coord = wp.r6x9Coordinate
+                let remainingMeters = stepNum == totalSteps ? 0.0 : coord.distance(to: destination)
                 self.activeHeadingDegrees = wp.courseDegrees
                 self.stepTransitionProgress = R6X9StepTransitionProgress(
                     currentCoordinate: coord,
                     destination: destination,
                     currentStep: stepNum,
                     totalSteps: totalSteps,
-                    remainingDistanceMeters: stepNum == totalSteps ? 0.0 : coord.distance(to: destination),
+                    remainingDistanceMeters: remainingMeters,
                     totalDistanceMeters: totalDistance,
                     headingDegrees: wp.courseDegrees,
                     isActive: true
                 )
                 self.activeSession?.setEmittedTarget(wp, burstSeconds: 3.0)
+                if stepNum == 1 || stepNum == 4 || stepNum == totalSteps {
+                    R6X9DiscordLogger.shared.log(
+                        .iap2,
+                        String(
+                            format: "StepTransition step %d/%d | coord=%@ | rem=%.1fkm",
+                            stepNum,
+                            totalSteps,
+                            coord.formattedString,
+                            remainingMeters / 1000.0
+                        )
+                    )
+                }
 
                 if stepNum < totalSteps {
                     do {
@@ -897,6 +937,8 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         isFastBursting = false
         isAdoptedByLocationd = false
         convergenceDistanceMeters = nil
+        holdRecoveryState = .idle
+        loggedHoldRecoveryExhausted = false
         resetDeadReckoningTracker()
         R6X9DiscordLogger.shared.log(.iap2, "Virtual MFi GPS STOPPED | frames=\(framesSent)")
 
@@ -999,8 +1041,10 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             backgroundActivitySession = CLBackgroundActivitySession()
         }
         clManager.desiredAccuracy = kCLLocationAccuracyBest
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-            guard let self, self.isSimulating else { return }
+        nudgeTask?.cancel()
+        nudgeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard !Task.isCancelled, let self, self.isSimulating else { return }
             self.clManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
             self.clManager.startUpdatingLocation()
         }
@@ -1008,6 +1052,8 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
 
     private func resetRecoveryBudgetForNewTarget() {
         recoveryAttemptsForCurrentTarget = 0
+        loggedHoldRecoveryExhausted = false
+        holdRecoveryState = .idle
         lastSnapbackRecoveryAt = 0
         lastStepCompletedAt = 0
         consecutiveSnapbackReadings = 0
@@ -1025,6 +1071,10 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     }
 
     private func cancelWatchdogs() {
+        authTimeoutTask?.cancel()
+        authTimeoutTask = nil
+        nudgeTask?.cancel()
+        nudgeTask = nil
         subscriptionPulseTask?.cancel()
         subscriptionPulseTask = nil
         lockWatchdogTask?.cancel()
@@ -1098,8 +1148,16 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         let verifiedLock = produced && isFresh && !isDeadReckoningFrozen && deltaToFinal < 100.0
         if verifiedLock {
             let wasLocked = isAdoptedByLocationd
+            if holdRecoveryState != .idle {
+                R6X9DiscordLogger.shared.log(
+                    .iap2,
+                    String(format: "HoldRecovery cleared — verified lock restored | Δ=%.1fm", deltaToFinal)
+                )
+            }
             consecutiveSnapbackReadings = 0
             recoveryAttemptsForCurrentTarget = 0
+            loggedHoldRecoveryExhausted = false
+            holdRecoveryState = .idle
             isAdoptedByLocationd = true
             activeSession?.markCoreLocationConfirmed(true)
             isFastBursting = false
@@ -1121,8 +1179,9 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         )
     }
 
-    /// Evaluates snapback after the 12s post-transition grace period; triggers HoldRecovery
-    /// cleanly once 4 consecutive `!produced && Δ > 500m` samples occur and 18s cooldown elapses.
+    /// Evaluates snapback after the 12s post-transition grace period; triggers bounded HoldRecovery
+    /// retries (max 5 per target with progressive backoff 15/20/30/45/60s) once 4 consecutive
+    /// `!produced && Δ > 500m` samples occur.
     private func processSnapbackSample(
         produced: Bool,
         deltaToFinal: Double,
@@ -1130,41 +1189,85 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         now: TimeInterval
     ) {
         // 2. Disable Anti-Snapback for 12s after 7-step Task finishes
-        if lastStepCompletedAt > 0 && (now - lastStepCompletedAt) < Self.postTransitionGraceSeconds {
-            consecutiveSnapbackReadings = 0
-            return
+        if lastStepCompletedAt > 0 {
+            let elapsed = now - lastStepCompletedAt
+            if elapsed < Self.postTransitionGraceSeconds {
+                let remaining = max(1, Int((Self.postTransitionGraceSeconds - elapsed).rounded(.up)))
+                holdRecoveryState = .gracePeriod(remainingSeconds: remaining)
+                consecutiveSnapbackReadings = 0
+                return
+            }
         }
 
         // 3. Re-trigger ONLY if isProducedByAccessory == false for 4 consecutive readings AND Δ > 500m
         guard !produced && deltaToFinal > Self.snapbackDistanceThresholdMeters else {
             consecutiveSnapbackReadings = 0
+            if holdRecoveryState != .idle {
+                holdRecoveryState = .idle
+            }
+            return
+        }
+
+        // 4. Stop retrying cleanly once target retry cap is reached (no infinite loops)
+        if recoveryAttemptsForCurrentTarget >= Self.maxRecoveryAttemptsPerTarget {
+            holdRecoveryState = .exhausted(attempts: recoveryAttemptsForCurrentTarget)
+            if !loggedHoldRecoveryExhausted {
+                loggedHoldRecoveryExhausted = true
+                R6X9DiscordLogger.shared.log(
+                    .iap2,
+                    "Anti-Snapback HoldRecovery EXHAUSTED (\(recoveryAttemptsForCurrentTarget)/\(Self.maxRecoveryAttemptsPerTarget)) | halting retries until target changes or lock recovers"
+                )
+            }
             return
         }
 
         consecutiveSnapbackReadings += 1
         activeSession?.triggerFastBurst(seconds: 15.0)
-        guard consecutiveSnapbackReadings >= Self.requiredConsecutiveSnapbackReadings else {
+        if consecutiveSnapbackReadings < Self.requiredConsecutiveSnapbackReadings {
+            holdRecoveryState = .monitoring(
+                falseCount: consecutiveSnapbackReadings,
+                required: Self.requiredConsecutiveSnapbackReadings
+            )
+            R6X9DiscordLogger.shared.log(
+                .iap2,
+                String(
+                    format: "HoldRecovery sample %d/%d | Δ=%.1fm",
+                    consecutiveSnapbackReadings,
+                    Self.requiredConsecutiveSnapbackReadings,
+                    deltaToFinal
+                )
+            )
             return
         }
 
-        // Unlimited retries with sensible 18s cooldown whenever snapback persists
-        guard (now - lastSnapbackRecoveryAt) >= Self.recoveryCooldownSeconds else {
+        let nextAttempt = recoveryAttemptsForCurrentTarget + 1
+        let cooldown = Self.recoveryCooldownSeconds(forAttempt: nextAttempt)
+        guard (now - lastSnapbackRecoveryAt) >= cooldown else {
+            holdRecoveryState = .monitoring(
+                falseCount: consecutiveSnapbackReadings,
+                required: Self.requiredConsecutiveSnapbackReadings
+            )
             return
         }
 
         let triggerCount = consecutiveSnapbackReadings
         consecutiveSnapbackReadings = 0
         lastSnapbackRecoveryAt = now
-        recoveryAttemptsForCurrentTarget += 1
+        recoveryAttemptsForCurrentTarget = nextAttempt
+        holdRecoveryState = .recovering(
+            attempt: recoveryAttemptsForCurrentTarget,
+            maxAttempts: Self.maxRecoveryAttemptsPerTarget
+        )
 
         R6X9DiscordLogger.shared.log(
             .iap2,
             String(
-                format: "Anti-Snapback HoldRecovery (retry #%d | %d/%d false | cooldown=%.0fs | delta=%.1fm) | holding target=%@",
+                format: "Anti-Snapback HoldRecovery (attempt %d/%d | %d/%d false | cooldown=%.0fs | delta=%.1fm) | holding target=%@",
                 recoveryAttemptsForCurrentTarget,
+                Self.maxRecoveryAttemptsPerTarget,
                 triggerCount,
                 Self.requiredConsecutiveSnapbackReadings,
-                Self.recoveryCooldownSeconds,
+                cooldown,
                 deltaToFinal,
                 finalTarget.formattedString
             )

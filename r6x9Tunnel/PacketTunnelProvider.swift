@@ -35,18 +35,34 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let statsLock = NSLock()
     private let logger = Logger(subsystem: R6X9Constants.tunnelBundleIdentifier, category: "r6x9Tunnel")
 
+    private struct PendingDNSQuery {
+        let originalPacket: Data
+        let createdAt: TimeInterval
+    }
+
     private let matcher = R6X9DomainMatcher()
     private var upstreamDNSSession: NWUDPSession?
     private var useSecondaryUpstreamDNS: Bool = false
-    private var pendingDNSQueries: [UInt16: Data] = [:]
+    private var lastUpstreamResetAt: TimeInterval = 0
+    private var pendingDNSQueries: [UInt16: PendingDNSQuery] = [:]
     private let pendingLock = NSLock()
 
     private var dnsBlockedCount: Int = 0
     private var ipBlockedCount: Int = 0
     private var dnsForwardedCount: Int = 0
     private var resolvedBlockedIPCount: Int = 0
+    private var packetsRead: UInt64 = 0
+    private var packetsWritten: UInt64 = 0
+    private var lastPacketAt: Date? = nil
+    private var readLoopActive: Bool = false
     private var isStopping: Bool = false
     private var loggedLoopbackHandshake: Bool = false
+
+    private func isTunnelStopping() -> Bool {
+        statsLock.lock()
+        defer { statsLock.unlock() }
+        return isStopping
+    }
 
     private let localTunnelIP: UInt32 = R6X9DNSPacketCodec.ipv4HostOrder(from: R6X9Constants.tunnelLocalIP)
     private let loopbackPeerIP: UInt32 = R6X9DNSPacketCodec.ipv4HostOrder(from: R6X9Constants.tunnelLoopbackPeerIP)
@@ -55,8 +71,15 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         options: [String: NSObject]?,
         completionHandler: @escaping (Error?) -> Void
     ) {
+        statsLock.lock()
         isStopping = false
         loggedLoopbackHandshake = false
+        readLoopActive = false
+        packetsRead = 0
+        packetsWritten = 0
+        lastPacketAt = nil
+        lastUpstreamResetAt = 0
+        statsLock.unlock()
 
         let domains = R6X9SharedDefaults.shared.blockedDomains
         matcher.updatePatterns(domains)
@@ -92,6 +115,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
 
                 self.setupUpstreamDNSSession()
+                self.statsLock.lock()
+                self.readLoopActive = true
+                self.statsLock.unlock()
                 self.publishStats(isRunning: true)
                 let activeUtun = self.detectLocalTunnelInterface()
                 self.appendLog(
@@ -114,7 +140,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
     ) {
+        statsLock.lock()
         isStopping = true
+        readLoopActive = false
+        statsLock.unlock()
+
         upstreamDNSSession?.cancel()
         upstreamDNSSession = nil
 
@@ -138,6 +168,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     public override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         guard let command = String(data: messageData, encoding: .utf8) else {
             completionHandler?(nil)
+            return
+        }
+
+        if command == "PING" {
+            completionHandler?(Data("PONG".utf8))
             return
         }
 
@@ -181,7 +216,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             ipBlockedCount: ipBlockedCount,
             dnsForwardedCount: dnsForwardedCount,
             resolvedBlockedIPCount: resolvedBlockedIPCount,
-            lastUpdated: Date()
+            lastUpdated: Date(),
+            packetsRead: packetsRead,
+            packetsWritten: packetsWritten,
+            lastPacketAt: lastPacketAt,
+            readLoopActive: readLoopActive
         )
         let logsCopy = Array(inMemoryLogs.prefix(60))
         statsLock.unlock()
@@ -189,13 +228,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func appendLog(action: String, target: String) {
+        let entry = R6X9TunnelLogEntry(action: action, target: target)
         statsLock.lock()
-        inMemoryLogs.insert(R6X9TunnelLogEntry(action: action, target: target), at: 0)
+        inMemoryLogs.insert(entry, at: 0)
         if inMemoryLogs.count > 80 {
             inMemoryLogs = Array(inMemoryLogs.prefix(80))
         }
         statsLock.unlock()
-        R6X9SharedDefaults.shared.appendTunnelLog(action: action, target: target)
+        R6X9SharedDefaults.shared.appendTunnelLog(entry)
     }
 
     private func buildTunnelNetworkSettings(
@@ -292,9 +332,16 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func readLoop() {
         packetFlow.readPackets { [weak self] packets, protocols in
-            guard let self, !self.isStopping else { return }
+            guard let self, !self.isTunnelStopping() else { return }
 
             self.packetQueue.async {
+                if !packets.isEmpty {
+                    self.statsLock.lock()
+                    self.packetsRead &+= UInt64(packets.count)
+                    self.lastPacketAt = Date()
+                    self.statsLock.unlock()
+                }
+
                 var reflectedPackets: [Data] = []
                 var reflectedProtocols: [NSNumber] = []
 
@@ -307,11 +354,16 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
 
                 if !reflectedPackets.isEmpty {
+                    self.statsLock.lock()
+                    self.packetsWritten &+= UInt64(reflectedPackets.count)
+                    self.statsLock.unlock()
                     self.packetFlow.writePackets(reflectedPackets, withProtocols: reflectedProtocols)
                 }
             }
 
-            self.readLoop()
+            if !self.isTunnelStopping() {
+                self.readLoop()
+            }
         }
     }
 
@@ -332,16 +384,24 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         let isLoopbackReturn = (parsed.sourceIP == loopbackPeerIP && parsed.destinationIP == localTunnelIP)
         if isLoopbackForward || isLoopbackReturn {
             if let reflected = R6X9DNSPacketCodec.swapLoopbackIPs(packet) {
-                if isLoopbackForward && !loggedLoopbackHandshake {
-                    loggedLoopbackHandshake = true
-                    appendLog(
-                        action: "LOOPBACK",
-                        target: "\(R6X9Constants.tunnelLocalIP) <-> \(R6X9Constants.tunnelLoopbackPeerIP) (proto=\(parsed.protocolNumber))"
-                    )
-                    R6X9DiscordLogger.shared.log(
-                        .tunnel,
-                        "Loopback packet reflected: \(R6X9Constants.tunnelLocalIP) <-> \(R6X9Constants.tunnelLoopbackPeerIP) proto=\(parsed.protocolNumber)"
-                    )
+                if isLoopbackForward {
+                    var shouldLog = false
+                    statsLock.lock()
+                    if !loggedLoopbackHandshake {
+                        loggedLoopbackHandshake = true
+                        shouldLog = true
+                    }
+                    statsLock.unlock()
+                    if shouldLog {
+                        appendLog(
+                            action: "LOOPBACK",
+                            target: "\(R6X9Constants.tunnelLocalIP) <-> \(R6X9Constants.tunnelLoopbackPeerIP) (proto=\(parsed.protocolNumber))"
+                        )
+                        R6X9DiscordLogger.shared.log(
+                            .tunnel,
+                            "Loopback packet reflected: \(R6X9Constants.tunnelLocalIP) <-> \(R6X9Constants.tunnelLoopbackPeerIP) proto=\(parsed.protocolNumber)"
+                        )
+                    }
                 }
                 return reflected
             }
@@ -386,16 +446,16 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func setupUpstreamDNSSession() {
+        guard !isTunnelStopping() else { return }
         upstreamDNSSession?.cancel()
         let upstreamHost = useSecondaryUpstreamDNS ? R6X9Constants.upstreamDNSSecondary : R6X9Constants.upstreamDNSPrimary
         let endpoint = NWHostEndpoint(hostname: upstreamHost, port: "53")
         let session = createUDPSession(to: endpoint, from: nil)
         session.setReadHandler({ [weak self] datagrams, error in
-            guard let self else { return }
+            guard let self, !self.isTunnelStopping() else { return }
             if error != nil {
                 self.packetQueue.async {
-                    self.useSecondaryUpstreamDNS.toggle()
-                    self.setupUpstreamDNSSession()
+                    self.rotateUpstreamDNSIfAllowed()
                 }
                 return
             }
@@ -409,27 +469,52 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         upstreamDNSSession = session
     }
 
+    private func rotateUpstreamDNSIfAllowed() {
+        guard !isTunnelStopping() else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        statsLock.lock()
+        let elapsed = now - lastUpstreamResetAt
+        guard elapsed >= 2.0 else {
+            statsLock.unlock()
+            return
+        }
+        lastUpstreamResetAt = now
+        statsLock.unlock()
+
+        useSecondaryUpstreamDNS.toggle()
+        setupUpstreamDNSSession()
+    }
+
     private func forwardDNSUpstream(originalPacket: Data, dnsPayload: Data) {
-        guard dnsPayload.count >= 2 else { return }
+        guard !isTunnelStopping(), dnsPayload.count >= 2 else { return }
         let txID = (UInt16(dnsPayload[dnsPayload.startIndex]) << 8) | UInt16(dnsPayload[dnsPayload.startIndex + 1])
+        let now = ProcessInfo.processInfo.systemUptime
 
         pendingLock.lock()
-        if pendingDNSQueries.count > 256 {
-            pendingDNSQueries.removeAll()
+        if pendingDNSQueries.count >= 64 {
+            pendingDNSQueries = pendingDNSQueries.filter { (now - $0.value.createdAt) < 5.0 }
+            if pendingDNSQueries.count > 256 {
+                let overflow = pendingDNSQueries.count - 192
+                let oldestKeys = pendingDNSQueries
+                    .sorted { $0.value.createdAt < $1.value.createdAt }
+                    .prefix(overflow)
+                    .map(\.key)
+                for key in oldestKeys {
+                    pendingDNSQueries.removeValue(forKey: key)
+                }
+            }
         }
-        pendingDNSQueries[txID] = originalPacket
+        pendingDNSQueries[txID] = PendingDNSQuery(originalPacket: originalPacket, createdAt: now)
         pendingLock.unlock()
 
         if upstreamDNSSession == nil || upstreamDNSSession?.state == .failed || upstreamDNSSession?.state == .cancelled {
-            useSecondaryUpstreamDNS.toggle()
-            setupUpstreamDNSSession()
+            rotateUpstreamDNSIfAllowed()
         }
 
         upstreamDNSSession?.writeDatagram(dnsPayload) { [weak self] writeErr in
-            guard let self, writeErr != nil else { return }
+            guard let self, writeErr != nil, !self.isTunnelStopping() else { return }
             self.packetQueue.async {
-                self.useSecondaryUpstreamDNS.toggle()
-                self.setupUpstreamDNSSession()
+                self.rotateUpstreamDNSIfAllowed()
                 self.upstreamDNSSession?.writeDatagram(dnsPayload) { _ in }
             }
         }
@@ -444,14 +529,14 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func deliverUpstreamDNSReply(_ dnsReply: Data) {
-        guard dnsReply.count >= 2 else { return }
+        guard !isTunnelStopping(), dnsReply.count >= 2 else { return }
         let txID = (UInt16(dnsReply[dnsReply.startIndex]) << 8) | UInt16(dnsReply[dnsReply.startIndex + 1])
 
         pendingLock.lock()
-        let originalPacket = pendingDNSQueries.removeValue(forKey: txID)
+        let pending = pendingDNSQueries.removeValue(forKey: txID)
         pendingLock.unlock()
 
-        guard let originalPacket,
+        guard let originalPacket = pending?.originalPacket,
               let responsePacket = R6X9DNSPacketCodec.swapResponse(
                   originalPacket: originalPacket,
                   dnsResponsePayload: dnsReply
@@ -459,6 +544,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             return
         }
 
+        statsLock.lock()
+        packetsWritten &+= 1
+        statsLock.unlock()
         packetFlow.writePackets([responsePacket], withProtocols: [NSNumber(value: AF_INET)])
     }
 
@@ -494,7 +582,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             ipBlockedCount: ipBlockedCount,
             dnsForwardedCount: dnsForwardedCount,
             resolvedBlockedIPCount: resolvedBlockedIPCount,
-            lastUpdated: Date()
+            lastUpdated: Date(),
+            packetsRead: packetsRead,
+            packetsWritten: packetsWritten,
+            lastPacketAt: lastPacketAt,
+            readLoopActive: readLoopActive
         )
         statsLock.unlock()
         R6X9SharedDefaults.shared.tunnelStats = snapshot

@@ -81,6 +81,7 @@ public final class R6X9AppState: ObservableObject {
     public lazy var bluetoothManager: R6X9BluetoothManager = R6X9BluetoothManager()
 
     private var pendingTunnelStopTask: Task<Void, Never>?
+    private var tunnelReconnectTask: Task<Void, Never>?
     private var lastAutoReconnectAttemptAt: TimeInterval = 0
     private var toastDismissTask: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
@@ -217,8 +218,10 @@ public final class R6X9AppState: ObservableObject {
                 guard (now - self.lastAutoReconnectAttemptAt) >= 8.0 else { return }
                 self.lastAutoReconnectAttemptAt = now
                 R6X9DiscordLogger.shared.log(.tunnel, "Tunnel dropped while active — auto-reconnecting silently", urgent: true)
-                Task { @MainActor [weak self] in
-                    _ = await self?.tunnelManager.ensureConnected(timeoutSeconds: 4.5)
+                self.tunnelReconnectTask?.cancel()
+                self.tunnelReconnectTask = Task { @MainActor [weak self] in
+                    guard let self, !Task.isCancelled, self.isSimulating else { return }
+                    _ = await self.tunnelManager.ensureConnected(timeoutSeconds: 4.5)
                 }
             }
             .store(in: &cancellables)
@@ -227,28 +230,30 @@ public final class R6X9AppState: ObservableObject {
     public func forceLockoutStop() async {
         pendingTunnelStopTask?.cancel()
         pendingTunnelStopTask = nil
+        tunnelReconnectTask?.cancel()
+        tunnelReconnectTask = nil
+        isSimulating = false
         stopAllCoordinateSources()
         pendingCoordinate = nil
         await accessoryManager.stopSimulation()
         backgroundAudio.stop()
         tunnelManager.stopTunnel()
-        isSimulating = false
     }
 
     /// One-tap Reset: cleanly stops simulation & `r6x9Tunnel`, then resumes real `CLLocationManager` position.
     public func resetToRealLocation() async {
         pendingTunnelStopTask?.cancel()
         pendingTunnelStopTask = nil
+        tunnelReconnectTask?.cancel()
+        tunnelReconnectTask = nil
+        isSimulating = false
         stopAllCoordinateSources()
         pendingCoordinate = nil
         destinationCoordinate = nil
         isPickingDestination = false
-        if isSimulating {
-            await accessoryManager.stopSimulation()
-        }
+        await accessoryManager.stopSimulation()
         backgroundAudio.stop()
         tunnelManager.stopTunnel()
-        isSimulating = false
         accessoryManager.startRealLocationPreview()
         accessoryManager.requestOneShotRealLocation()
     }
@@ -505,20 +510,24 @@ public final class R6X9AppState: ObservableObject {
         do {
             try await accessoryManager.startSimulation(at: activeCoordinate)
             isSimulating = true
+            backgroundAudio.start()
             startActiveCoordinateSource()
         } catch {
             isSimulating = false
+            backgroundAudio.stop()
             statusBannerMessage = error.localizedDescription
             R6X9DiscordLogger.shared.logError("startSimulation(Virtual Accessory)", error.localizedDescription)
         }
     }
 
     public func stopSimulation() async {
+        isSimulating = false
+        tunnelReconnectTask?.cancel()
+        tunnelReconnectTask = nil
         stopAllCoordinateSources()
         pendingCoordinate = nil
         await accessoryManager.stopSimulation()
         backgroundAudio.stop()
-        isSimulating = false
 
         // Keep r6x9Tunnel warm for 20s in case user is immediately moving; otherwise stop cleanly
         pendingTunnelStopTask?.cancel()
@@ -530,9 +539,11 @@ public final class R6X9AppState: ObservableObject {
     }
 
     private func ensureTunnelInBackgroundIfNeeded() {
-        guard tunnelManager.connectionState != .connected && tunnelManager.connectionState != .connecting else { return }
-        Task { [weak self] in
-            _ = await self?.tunnelManager.ensureConnected(timeoutSeconds: 4.0)
+        guard isSimulating, tunnelManager.connectionState != .connected && tunnelManager.connectionState != .connecting else { return }
+        tunnelReconnectTask?.cancel()
+        tunnelReconnectTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, self.isSimulating else { return }
+            _ = await self.tunnelManager.ensureConnected(timeoutSeconds: 4.0)
         }
     }
 

@@ -34,14 +34,19 @@ public final class R6X9TunnelManager: ObservableObject {
     @Published public private(set) var stats: R6X9TunnelStats = R6X9SharedDefaults.shared.tunnelStats
     @Published public private(set) var logs: [R6X9TunnelLogEntry] = R6X9SharedDefaults.shared.tunnelLogs
     @Published public var blockedDomains: [String] = R6X9SharedDefaults.shared.blockedDomains
+    @Published public private(set) var ipcHealthy: Bool = false
     @Published public private(set) var lastError: String?
 
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
     private var statsTimer: Timer?
+    private var postConnectInspectTask: Task<Void, Never>?
+    private var isPollingIPC: Bool = false
+    private var lastIPCErrorLogAt: TimeInterval = 0
     private var forwardedTunnelLogIDs = Set<UUID>()
     private var lastLoggedDNSBlockedCount: Int = -1
     private var lastLoggedIPBlockedCount: Int = -1
+    private var lastLoggedPacketsRead: UInt64 = 0
     private var lastStatsLogAt: TimeInterval = 0
     private let logger = Logger(subsystem: R6X9Constants.resolvedAppBundleIdentifier, category: "R6X9TunnelManager")
 
@@ -73,6 +78,7 @@ public final class R6X9TunnelManager: ObservableObject {
             NotificationCenter.default.removeObserver(observer)
         }
         statsTimer?.invalidate()
+        postConnectInspectTask?.cancel()
     }
 
     public func refreshStatus() async {
@@ -247,15 +253,23 @@ public final class R6X9TunnelManager: ObservableObject {
                     self.syncState(from: resolvedStatus)
                     if resolvedStatus == .connected {
                         // Re-inspect shortly after kernel finishes assigning utun IPv4 address
-                        try? await Task.sleep(nanoseconds: 450_000_000)
-                        self.inspectActiveTunnelInterfaces()
+                        self.postConnectInspectTask?.cancel()
+                        self.postConnectInspectTask = Task { @MainActor [weak self] in
+                            try? await Task.sleep(nanoseconds: 450_000_000)
+                            guard !Task.isCancelled, let self else { return }
+                            self.inspectActiveTunnelInterfaces()
+                        }
+                    } else {
+                        self.postConnectInspectTask?.cancel()
+                        self.postConnectInspectTask = nil
+                        self.ipcHealthy = false
                     }
                 }
             }
         }
     }
 
-    private func syncState(from vpnStatus: NEVPNStatus) {
+    private func syncState(from vpnStatus: NEVPNStatus, refreshTelemetry: Bool = true) {
         let previousLabel = rawNEVPNStatusLabel
         switch vpnStatus {
         case .connected:
@@ -286,7 +300,9 @@ public final class R6X9TunnelManager: ObservableObject {
                 "Status changed: \(previousLabel) -> \(rawNEVPNStatusLabel) | state=\(connectionState.rawValue) | utun=\(detectedTunnelInterfaceSummary) | extID=\(resolvedExtensionBundleID)"
             )
         }
-        refreshSharedTelemetry()
+        if refreshTelemetry {
+            refreshSharedTelemetry()
+        }
     }
 
     private func startStatsPolling() {
@@ -296,7 +312,7 @@ public final class R6X9TunnelManager: ObservableObject {
                 guard let self else { return }
                 self.inspectActiveTunnelInterfaces()
                 if let status = self.manager?.connection.status {
-                    self.syncState(from: status)
+                    self.syncState(from: status, refreshTelemetry: false)
                 }
                 self.refreshSharedTelemetry()
             }
@@ -378,31 +394,53 @@ public final class R6X9TunnelManager: ObservableObject {
         // (works 100% even when UDID re-signing alters or strips the App Group identifier).
         if let session = manager?.connection as? NETunnelProviderSession,
            connectionState == .connected {
+            guard !isPollingIPC else { return }
+            isPollingIPC = true
             do {
                 try session.sendProviderMessage(Data("GET_STATS".utf8)) { [weak self] responseData in
-                    guard let responseData,
-                          let decoded = try? JSONDecoder().decode(TunnelIPCSnapshot.self, from: responseData) else {
-                        return
-                    }
+                    let decoded = responseData.flatMap { try? JSONDecoder().decode(TunnelIPCSnapshot.self, from: $0) }
                     Task { @MainActor [weak self] in
                         guard let self else { return }
-                        self.stats = decoded.stats
-                        self.logs = decoded.logs
-                        self.forwardTunnelExtensionLogsToAppLogger(stats: decoded.stats, entries: decoded.logs)
+                        self.isPollingIPC = false
+                        if let decoded {
+                            self.ipcHealthy = true
+                            self.stats = decoded.stats
+                            self.logs = decoded.logs
+                            self.forwardTunnelExtensionLogsToAppLogger(stats: decoded.stats, entries: decoded.logs)
+                        } else {
+                            self.ipcHealthy = false
+                            self.logIPCWarningIfNeeded("GET_STATS returned nil/undecodable payload — falling back to shared defaults")
+                            self.applyFallbackSharedTelemetry()
+                        }
                     }
                 }
                 return
             } catch {
+                isPollingIPC = false
+                ipcHealthy = false
+                logIPCWarningIfNeeded("sendProviderMessage GET_STATS error: \(error.localizedDescription)")
                 logger.debug("sendProviderMessage GET_STATS fallback: \(error.localizedDescription)")
             }
+        } else {
+            ipcHealthy = false
         }
 
-        // Fallback: App Group UserDefaults
+        applyFallbackSharedTelemetry()
+    }
+
+    private func applyFallbackSharedTelemetry() {
         let fallbackStats = R6X9SharedDefaults.shared.tunnelStats
         let fallbackLogs = R6X9SharedDefaults.shared.tunnelLogs
         stats = fallbackStats
         logs = fallbackLogs
         forwardTunnelExtensionLogsToAppLogger(stats: fallbackStats, entries: fallbackLogs)
+    }
+
+    private func logIPCWarningIfNeeded(_ message: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard (now - lastIPCErrorLogAt) >= 30.0 else { return }
+        lastIPCErrorLogAt = now
+        R6X9DiscordLogger.shared.log(.tunnel, "IPC WARNING: \(message)")
     }
 
     /// Mirrors `r6x9Tunnel` extension `DNS BLOCKED` / `IP BLOCKED` / `TUNNEL UP` entries into
@@ -420,15 +458,17 @@ public final class R6X9TunnelManager: ObservableObject {
 
         guard connectionState == .connected else { return }
         let now = ProcessInfo.processInfo.systemUptime
+        let firstPacketObserved = (lastLoggedPacketsRead == 0 && stats.packetsRead > 0)
         let countsChanged = (stats.dnsBlockedCount != lastLoggedDNSBlockedCount)
             || (stats.ipBlockedCount != lastLoggedIPBlockedCount)
-        if (countsChanged && (now - lastStatsLogAt) >= 4.0) || (now - lastStatsLogAt) >= 20.0 {
+        if firstPacketObserved || (countsChanged && (now - lastStatsLogAt) >= 4.0) || (now - lastStatsLogAt) >= 20.0 {
             lastLoggedDNSBlockedCount = stats.dnsBlockedCount
             lastLoggedIPBlockedCount = stats.ipBlockedCount
+            lastLoggedPacketsRead = stats.packetsRead
             lastStatsLogAt = now
             R6X9DiscordLogger.shared.log(
                 .tunnel,
-                "Tunnel stats | utun=\(detectedTunnelInterfaceSummary) | dnsBlocked=\(stats.dnsBlockedCount) | ipBlocked=\(stats.ipBlockedCount) | dnsFwd=\(stats.dnsForwardedCount) | cachedIPs=\(stats.resolvedBlockedIPCount)"
+                "Tunnel stats | utun=\(detectedTunnelInterfaceSummary) | ipc=\(ipcHealthy ? "OK" : "FALLBACK") | readLoop=\(stats.readLoopActive) | pktsRead=\(stats.packetsRead) | pktsWritten=\(stats.packetsWritten) | dnsBlocked=\(stats.dnsBlockedCount) | ipBlocked=\(stats.ipBlockedCount) | dnsFwd=\(stats.dnsForwardedCount) | cachedIPs=\(stats.resolvedBlockedIPCount)"
             )
         }
     }

@@ -174,10 +174,12 @@ public final class R6X9DiscordLogger: @unchecked Sendable {
     }
 
     private func enqueueLineLocked(_ line: String) {
+        osLogger.notice("\(line, privacy: .public)")
+
         historyLock.lock()
         recentHistory.append(line)
-        if recentHistory.count > 100 {
-            recentHistory.removeFirst(recentHistory.count - 100)
+        if recentHistory.count > 300 {
+            recentHistory.removeFirst(recentHistory.count - 300)
         }
         historyLock.unlock()
 

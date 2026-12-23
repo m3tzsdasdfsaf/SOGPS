@@ -23,13 +23,16 @@ on:
         type: choice
         options:
           - macos-15-intel
+          - macos-26-intel
           - macos-15
+          - macos-26
           - macos-latest
 
 jobs:
   build-ipa:
     name: Build Unsigned r6x9 iOS IPA (with Native r6x9RustCore)
     runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -91,7 +94,19 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="" \
-            clean build
+            clean build 2>&1 | tee build.log
+          echo "--- Build Diagnostic Summary ---"
+          echo "Warnings: $(grep -c ': warning:' build.log || true)"
+          echo "Errors:   $(grep -c ': error:' build.log || true)"
+
+      - name: Upload Build Log on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r6x9-build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Package Unsigned r6x9.ipa
         run: |

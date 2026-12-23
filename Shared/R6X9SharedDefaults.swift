@@ -99,10 +99,14 @@ public final class R6X9SharedDefaults: @unchecked Sendable {
         }
     }
 
-    public func appendTunnelLog(action: String, target: String) {
+    public func appendTunnelLog(_ entry: R6X9TunnelLogEntry) {
         var logs = tunnelLogs
-        logs.insert(R6X9TunnelLogEntry(action: action, target: target), at: 0)
+        logs.insert(entry, at: 0)
         tunnelLogs = logs
+    }
+
+    public func appendTunnelLog(action: String, target: String) {
+        appendTunnelLog(R6X9TunnelLogEntry(action: action, target: target))
     }
 
     public var lastCoordinate: R6X9Coordinate {

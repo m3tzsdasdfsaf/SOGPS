@@ -339,6 +339,29 @@ public struct R6X9TunnelLogEntry: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+public enum R6X9HoldRecoveryState: Equatable, Sendable {
+    case idle
+    case gracePeriod(remainingSeconds: Int)
+    case monitoring(falseCount: Int, required: Int)
+    case recovering(attempt: Int, maxAttempts: Int)
+    case exhausted(attempts: Int)
+
+    public var summaryLabel: String {
+        switch self {
+        case .idle:
+            return "Idle"
+        case .gracePeriod(let remainingSeconds):
+            return "Grace (\(remainingSeconds)s)"
+        case .monitoring(let falseCount, let required):
+            return "Monitoring (\(falseCount)/\(required))"
+        case .recovering(let attempt, let maxAttempts):
+            return "Recovering (\(attempt)/\(maxAttempts))"
+        case .exhausted(let attempts):
+            return "Exhausted (\(attempts))"
+        }
+    }
+}
+
 public struct R6X9TunnelStats: Codable, Sendable {
     public var isRunning: Bool
     public var dnsBlockedCount: Int
@@ -346,6 +369,23 @@ public struct R6X9TunnelStats: Codable, Sendable {
     public var dnsForwardedCount: Int
     public var resolvedBlockedIPCount: Int
     public var lastUpdated: Date
+    public var packetsRead: UInt64
+    public var packetsWritten: UInt64
+    public var lastPacketAt: Date?
+    public var readLoopActive: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case isRunning
+        case dnsBlockedCount
+        case ipBlockedCount
+        case dnsForwardedCount
+        case resolvedBlockedIPCount
+        case lastUpdated
+        case packetsRead
+        case packetsWritten
+        case lastPacketAt
+        case readLoopActive
+    }
 
     public init(
         isRunning: Bool = false,
@@ -353,7 +393,11 @@ public struct R6X9TunnelStats: Codable, Sendable {
         ipBlockedCount: Int = 0,
         dnsForwardedCount: Int = 0,
         resolvedBlockedIPCount: Int = 0,
-        lastUpdated: Date = Date()
+        lastUpdated: Date = Date(),
+        packetsRead: UInt64 = 0,
+        packetsWritten: UInt64 = 0,
+        lastPacketAt: Date? = nil,
+        readLoopActive: Bool = false
     ) {
         self.isRunning = isRunning
         self.dnsBlockedCount = dnsBlockedCount
@@ -361,5 +405,23 @@ public struct R6X9TunnelStats: Codable, Sendable {
         self.dnsForwardedCount = dnsForwardedCount
         self.resolvedBlockedIPCount = resolvedBlockedIPCount
         self.lastUpdated = lastUpdated
+        self.packetsRead = packetsRead
+        self.packetsWritten = packetsWritten
+        self.lastPacketAt = lastPacketAt
+        self.readLoopActive = readLoopActive
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.isRunning = try container.decodeIfPresent(Bool.self, forKey: .isRunning) ?? false
+        self.dnsBlockedCount = try container.decodeIfPresent(Int.self, forKey: .dnsBlockedCount) ?? 0
+        self.ipBlockedCount = try container.decodeIfPresent(Int.self, forKey: .ipBlockedCount) ?? 0
+        self.dnsForwardedCount = try container.decodeIfPresent(Int.self, forKey: .dnsForwardedCount) ?? 0
+        self.resolvedBlockedIPCount = try container.decodeIfPresent(Int.self, forKey: .resolvedBlockedIPCount) ?? 0
+        self.lastUpdated = try container.decodeIfPresent(Date.self, forKey: .lastUpdated) ?? Date()
+        self.packetsRead = try container.decodeIfPresent(UInt64.self, forKey: .packetsRead) ?? 0
+        self.packetsWritten = try container.decodeIfPresent(UInt64.self, forKey: .packetsWritten) ?? 0
+        self.lastPacketAt = try container.decodeIfPresent(Date.self, forKey: .lastPacketAt)
+        self.readLoopActive = try container.decodeIfPresent(Bool.self, forKey: .readLoopActive) ?? false
     }
 }
