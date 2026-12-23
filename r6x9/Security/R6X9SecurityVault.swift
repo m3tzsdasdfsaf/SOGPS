@@ -243,42 +243,92 @@ public enum R6X9SecurityVault {
         return httpEnabled || httpsEnabled || hasHTTPProxy
     }
 
-    // MARK: - Device-Bound Keychain Sealed License Storage
+    // MARK: - Device-Bound Keychain Sealed License Storage + Fail-Closed Process Gate
+
+    public static let authorizationRevokedNotification = Notification.Name("com.r6x9.security.authorizationRevoked")
 
     public struct SealedLicense: Codable, Sendable {
         public let code: String
         public let deviceID: String
         public let expiresAt: Int64 // 0 = lifetime, else unix timestamp
+        public let serverNonce: String
+        public let serverTimestamp: Int64
+        public let serverSignature: String
         public let verifiedAt: Int64
         public let seal: String
     }
 
+    private struct ActiveProcessStamp {
+        let code: String
+        let deviceID: String
+        let expiresAt: Int64
+        let serverSignature: String
+        let mac: Data
+    }
+
     private static let keychainService = "com.r6x9.license.vault"
-    private static let keychainAccount = "r6x9.active.seal"
+    private static let keychainAccount = "r6x9.active.seal.v2"
+    private static let legacyKeychainAccount = "r6x9.active.seal"
+    private static let processSessionLock = NSLock()
+    private static let processEphemeralKey = SymmetricKey(size: .bits256)
+    private static var activeProcessStamp: ActiveProcessStamp?
 
     @MainActor
     public static func currentDeviceID() -> String {
         UIDevice.current.identifierForVendor?.uuidString ?? "UNKNOWN-DEVICE"
     }
 
-    public static func saveSealedLicense(code: String, deviceID: String, expiresAt: Int64) {
+    /// Saves a server-signed license record strictly in iOS Keychain (never UserDefaults/files)
+    /// and verifies the server's HMAC-SHA256 signature before writing.
+    @discardableResult
+    public static func saveSealedLicense(
+        code: String,
+        deviceID: String,
+        expiresAt: Int64,
+        serverNonce: String,
+        serverTimestamp: Int64,
+        serverSignature: String
+    ) -> Bool {
+        guard !code.isEmpty,
+              !deviceID.isEmpty,
+              deviceID != "UNKNOWN-DEVICE",
+              verifyServerSignature(
+                  status: "valid",
+                  code: code,
+                  deviceID: deviceID,
+                  expiresAt: expiresAt,
+                  nonce: serverNonce,
+                  timestamp: serverTimestamp,
+                  providedHex: serverSignature
+              ) else {
+            clearSealedLicense()
+            return false
+        }
+
+        // Purge any legacy or tampered UserDefaults activation flags
+        let ud = UserDefaults.standard
+        ud.removeObject(forKey: "isActivated")
+        ud.removeObject(forKey: "r6x9.isActivated")
+        ud.removeObject(forKey: "r6x9.activated")
+        ud.removeObject(forKey: "r6x9.license")
+
         let now = Int64(Date().timeIntervalSince1970)
-        let seal = computeHMAC(message: "SEAL|\(code)|\(deviceID)|\(expiresAt)|\(now)")
+        let seal = computeHMAC(
+            message: "SEAL|\(code)|\(deviceID)|\(expiresAt)|\(serverNonce)|\(serverTimestamp)|\(serverSignature)|\(now)"
+        )
         let record = SealedLicense(
             code: code,
             deviceID: deviceID,
             expiresAt: expiresAt,
+            serverNonce: serverNonce,
+            serverTimestamp: serverTimestamp,
+            serverSignature: serverSignature,
             verifiedAt: now,
             seal: seal
         )
-        guard let data = try? JSONEncoder().encode(record) else { return }
+        guard let data = try? JSONEncoder().encode(record) else { return false }
 
-        let deleteQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount
-        ]
-        SecItemDelete(deleteQuery as CFDictionary)
+        clearSealedLicense()
 
         let addQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -287,10 +337,115 @@ public enum R6X9SecurityVault {
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
             kSecValueData as String: data
         ]
-        SecItemAdd(addQuery as CFDictionary, nil)
+        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+    }
+
+    /// Mints an ephemeral in-RAM process authorization stamp ONLY after live server HMAC verification succeeds.
+    @discardableResult
+    public static func authorizeActiveProcessSession(
+        code: String,
+        deviceID: String,
+        expiresAt: Int64,
+        serverNonce: String,
+        serverTimestamp: Int64,
+        serverSignature: String
+    ) -> Bool {
+        guard !evaluateRuntimeIntegrity().isCompromised else {
+            revokeActiveProcessSession(clearKeychain: true)
+            return false
+        }
+
+        guard saveSealedLicense(
+            code: code,
+            deviceID: deviceID,
+            expiresAt: expiresAt,
+            serverNonce: serverNonce,
+            serverTimestamp: serverTimestamp,
+            serverSignature: serverSignature
+        ) else {
+            revokeActiveProcessSession(clearKeychain: true)
+            return false
+        }
+
+        let stampPayload = Data("STAMP|\(code)|\(deviceID)|\(expiresAt)|\(serverSignature)".utf8)
+        let mac = Data(HMAC<SHA256>.authenticationCode(for: stampPayload, using: processEphemeralKey))
+
+        processSessionLock.lock()
+        activeProcessStamp = ActiveProcessStamp(
+            code: code,
+            deviceID: deviceID,
+            expiresAt: expiresAt,
+            serverSignature: serverSignature,
+            mac: mac
+        )
+        processSessionLock.unlock()
+        return true
+    }
+
+    public static func revokeActiveProcessSession(clearKeychain: Bool) {
+        processSessionLock.lock()
+        activeProcessStamp = nil
+        processSessionLock.unlock()
+        if clearKeychain {
+            clearSealedLicense()
+        }
+    }
+
+    /// Strict Fail-Closed gate checked before entering `MainMapView` AND before starting/updating MFi GPS.
+    /// Verifies runtime integrity, live Keychain presence, deviceID binding, server HMAC signature,
+    /// expiration, and per-launch in-RAM cryptographic stamp.
+    @MainActor
+    public static func verifyActiveSessionAuthorization() -> Bool {
+        guard !evaluateRuntimeIntegrity().isCompromised else {
+            revokeActiveProcessSession(clearKeychain: true)
+            return false
+        }
+
+        let deviceID = currentDeviceID()
+        guard !deviceID.isEmpty, deviceID != "UNKNOWN-DEVICE" else {
+            revokeActiveProcessSession(clearKeychain: false)
+            return false
+        }
+
+        guard let sealed = loadVerifiedSealedLicense(expectedDeviceID: deviceID) else {
+            revokeActiveProcessSession(clearKeychain: false)
+            return false
+        }
+
+        processSessionLock.lock()
+        let stamp = activeProcessStamp
+        processSessionLock.unlock()
+
+        guard let stamp,
+              stamp.code == sealed.code,
+              stamp.deviceID == sealed.deviceID,
+              stamp.expiresAt == sealed.expiresAt,
+              constantTimeEquals(stamp.serverSignature, sealed.serverSignature) else {
+            revokeActiveProcessSession(clearKeychain: false)
+            return false
+        }
+
+        let stampPayload = Data("STAMP|\(stamp.code)|\(stamp.deviceID)|\(stamp.expiresAt)|\(stamp.serverSignature)".utf8)
+        let expectedMac = Data(HMAC<SHA256>.authenticationCode(for: stampPayload, using: processEphemeralKey))
+        guard stamp.mac.count == expectedMac.count else {
+            revokeActiveProcessSession(clearKeychain: false)
+            return false
+        }
+        var diff: UInt8 = 0
+        for i in 0..<stamp.mac.count {
+            diff |= (stamp.mac[i] ^ expectedMac[i])
+        }
+        guard diff == 0 else {
+            revokeActiveProcessSession(clearKeychain: false)
+            return false
+        }
+
+        return true
     }
 
     public static func loadVerifiedSealedLicense(expectedDeviceID: String) -> SealedLicense? {
+        guard !expectedDeviceID.isEmpty, expectedDeviceID != "UNKNOWN-DEVICE" else { return nil }
+
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
@@ -306,14 +461,36 @@ public enum R6X9SecurityVault {
             return nil
         }
 
-        // Verify device binding + HMAC seal integrity
-        guard record.deviceID == expectedDeviceID else { return nil }
-        let expectedSeal = computeHMAC(
-            message: "SEAL|\(record.code)|\(record.deviceID)|\(record.expiresAt)|\(record.verifiedAt)"
-        )
-        guard constantTimeEquals(expectedSeal, record.seal) else { return nil }
+        // 1. Verify device binding (identifierForVendor)
+        guard record.deviceID == expectedDeviceID else {
+            clearSealedLicense()
+            return nil
+        }
 
-        // Check expiration (0 means lifetime)
+        // 2. Verify original server HMAC-SHA256 signature stored inside Keychain
+        guard verifyServerSignature(
+            status: "valid",
+            code: record.code,
+            deviceID: record.deviceID,
+            expiresAt: record.expiresAt,
+            nonce: record.serverNonce,
+            timestamp: record.serverTimestamp,
+            providedHex: record.serverSignature
+        ) else {
+            clearSealedLicense()
+            return nil
+        }
+
+        // 3. Verify Keychain anti-tamper seal HMAC in constant time
+        let expectedSeal = computeHMAC(
+            message: "SEAL|\(record.code)|\(record.deviceID)|\(record.expiresAt)|\(record.serverNonce)|\(record.serverTimestamp)|\(record.serverSignature)|\(record.verifiedAt)"
+        )
+        guard constantTimeEquals(expectedSeal, record.seal) else {
+            clearSealedLicense()
+            return nil
+        }
+
+        // 4. Enforce expiration (0 means lifetime)
         if record.expiresAt > 0 && Int64(Date().timeIntervalSince1970) > record.expiresAt {
             clearSealedLicense()
             return nil
@@ -323,12 +500,14 @@ public enum R6X9SecurityVault {
     }
 
     public static func clearSealedLicense() {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount
-        ]
-        SecItemDelete(query as CFDictionary)
+        for account in [keychainAccount, legacyKeychainAccount] {
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: keychainService,
+                kSecAttrAccount as String: account
+            ]
+            SecItemDelete(query as CFDictionary)
+        }
     }
 }
 

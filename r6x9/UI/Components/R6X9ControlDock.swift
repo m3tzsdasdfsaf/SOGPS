@@ -253,6 +253,7 @@ public struct R6X9ControlDock: View {
         }
         .padding(13)
         .r6x9GlassCard(cornerRadius: 24, highlightAccent: appState.isSimulating || appState.isPickingDestination)
+        .environment(\.layoutDirection, .leftToRight)
         .contentShape(Rectangle())
         .onTapGesture {}
     }
@@ -414,6 +415,7 @@ public struct R6X9ControlDock: View {
                 Text(title)
                     .font(.system(size: 11.5, weight: .bold, design: .rounded))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.82)
                 if let badge {
                     Text(badge)
                         .font(.system(size: 9, weight: .heavy, design: .monospaced))

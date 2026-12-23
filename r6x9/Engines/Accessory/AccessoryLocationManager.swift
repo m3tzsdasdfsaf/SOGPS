@@ -13,6 +13,7 @@ public enum R6X9AccessoryError: LocalizedError {
     case mfiCredentialsUnavailable(String)
     case authenticationFailed(String)
     case transportUnavailable(String)
+    case authorizationRequired(String)
 
     public var errorDescription: String? {
         switch self {
@@ -21,6 +22,8 @@ public enum R6X9AccessoryError: LocalizedError {
         case .authenticationFailed(let detail):
             return detail
         case .transportUnavailable(let detail):
+            return detail
+        case .authorizationRequired(let detail):
             return detail
         }
     }
@@ -49,9 +52,9 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
     private let sleepCondition = NSCondition()
     private let logger = Logger(subsystem: R6X9Constants.appBundleIdentifier, category: "R6X9RealAccessory")
 
-    /// Sustained 4.5 Hz steady cadence (~36 frames / 8s) — prevents `locationd` fusion from
+    /// Sustained 4 Hz steady cadence (~32–34 frames / 8s) — prevents `locationd` fusion from
     /// outvoting the external GPS accessory after the initial acquisition window.
-    private static let steadyIntervalSeconds: TimeInterval = 0.22
+    private static let steadyIntervalSeconds: TimeInterval = 0.24
     /// High-priority 5 Hz anti-snapback burst cadence (~40 frames / 8s).
     private static let burstIntervalSeconds: TimeInterval = 0.20
 
@@ -646,8 +649,12 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     public var transportBackendName: String { "CoreAccessories iAP2 / MFi-v3" }
 
     private static let recoveryCooldownSeconds: TimeInterval = 45.0
-    private static let postStepGraceSeconds: TimeInterval = 10.0
+    /// Mandatory 12-second Grace Period after `StepTransition COMPLETED` during which Anti-Snapback is blocked.
+    private static let postStepGraceSeconds: TimeInterval = 12.0
     private static let maxRecoveriesPerTarget: Int = 2
+    /// Require 4 consecutive non-accessory readings (~10–12s) with Δ > 500m before treating as true snapback.
+    private static let requiredConsecutiveSnapbackReadings: Int = 4
+    private static let snapbackDistanceThresholdMeters: Double = 500.0
 
     private let mfiLoader: R6X9MFiCredentialLoader
     private let clManager = CLLocationManager()
@@ -664,6 +671,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     private var lastSnapbackRecoveryAt: TimeInterval = 0
     private var lastStepCompletedAt: TimeInterval = 0
     private var recoveryAttemptsForCurrentTarget: Int = 0
+    private var consecutiveSnapbackReadings: Int = 0
     private var pendingAuthContinuation: CheckedContinuation<Void, Error>?
 
     public override init() {
@@ -707,6 +715,14 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     }
 
     public func startSimulation(at coordinate: R6X9Coordinate) async throws {
+        // Fail-Closed Cryptographic License Gate: never start MFi transport without verified server-signed Keychain session
+        guard R6X9SecurityVault.verifyActiveSessionAuthorization() else {
+            status = .error
+            statusDetail = "Activation required"
+            NotificationCenter.default.post(name: R6X9SecurityVault.authorizationRevokedNotification, object: nil)
+            throw R6X9AccessoryError.authorizationRequired("Server-verified activation is required.")
+        }
+
         guard let signer = mfiLoader.signer else {
             status = .error
             statusDetail = mfiLoader.statusSummary
@@ -813,9 +829,13 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                 } else {
                     self.stepTransitionProgress = nil
                     self.lastStepCompletedAt = ProcessInfo.processInfo.systemUptime
+                    // Immediately reset reference anchor to the arrived destination so Anti-Snapback
+                    // can NEVER rewind to an old intermediate step (e.g. 65.9 km behind).
+                    self.lastAcceptedStepCoordinate = progress.destination
+                    self.consecutiveSnapbackReadings = 0
                     R6X9DiscordLogger.shared.log(
                         .iap2,
-                        "StepTransition COMPLETED | arrived at \(progress.destination.formattedString)"
+                        "StepTransition COMPLETED | arrived at \(progress.destination.formattedString) | anchor reset"
                     )
                 }
             }
@@ -891,6 +911,15 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         headingDegrees: Double,
         fastSwitch: Bool
     ) {
+        // Fail-Closed runtime check: if Keychain license was deleted/tampered mid-session, lock down immediately
+        guard R6X9SecurityVault.verifyActiveSessionAuthorization() else {
+            Task { @MainActor [weak self] in
+                await self?.stopSimulation()
+                NotificationCenter.default.post(name: R6X9SecurityVault.authorizationRevokedNotification, object: nil)
+            }
+            return
+        }
+
         let movedFar = currentTarget.map { $0.distance(to: coordinate) > 50.0 } ?? true
         currentTarget = coordinate
         if fastSwitch || movedFar {
@@ -975,10 +1004,17 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     private func scheduleLockWatchdog() {
         lockWatchdogTask?.cancel()
         lockWatchdogTask = Task { @MainActor [weak self] in
-            // Continuous programmatic priority maintenance without interrupting active transitions
+            // Continuous programmatic priority maintenance + Fail-Closed license integrity watchdog
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 6_000_000_000)
                 guard !Task.isCancelled, let self, self.isSimulating else { return }
+
+                if !R6X9SecurityVault.verifyActiveSessionAuthorization() {
+                    await self.stopSimulation()
+                    NotificationCenter.default.post(name: R6X9SecurityVault.authorizationRevokedNotification, object: nil)
+                    return
+                }
+
                 if self.isTransitioning { continue }
                 let now = ProcessInfo.processInfo.systemUptime
                 if (now - self.lastStepCompletedAt) < Self.postStepGraceSeconds { continue }
@@ -1037,6 +1073,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         lastAcceptedStepCoordinate = nil
         lastSnapbackRecoveryAt = 0
         lastStepCompletedAt = 0
+        consecutiveSnapbackReadings = 0
     }
 
     private func stopLocationMonitoring() {
@@ -1124,6 +1161,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
 
         // 1. NEVER trigger Anti-Snapback StepRecovery while a StepTransition is actively running
         if isTransitioning {
+            consecutiveSnapbackReadings = 0
             if produced && isFresh && !isDeadReckoningFrozen {
                 isAdoptedByLocationd = true
                 activeSession?.markCoreLocationConfirmed(true)
@@ -1131,9 +1169,14 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             return
         }
 
-        let confirmed = produced && isFresh && !isDeadReckoningFrozen && errorMeters <= 150.0
+        // Measure snapback strictly against the current final target once transition has finished
+        let finalTarget = currentTarget ?? expected
+        let deltaToFinalMeters = location.distance(from: CLLocation(latitude: finalTarget.latitude, longitude: finalTarget.longitude))
+        let confirmed = produced && isFresh && !isDeadReckoningFrozen && deltaToFinalMeters <= 150.0
 
         if confirmed {
+            consecutiveSnapbackReadings = 0
+            lastAcceptedStepCoordinate = finalTarget
             if !isAdoptedByLocationd {
                 isAdoptedByLocationd = true
                 activeSession?.markCoreLocationConfirmed(true)
@@ -1142,26 +1185,56 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             return
         }
 
-        guard !produced || errorMeters > 180.0 || isDeadReckoningFrozen else { return }
+        // If still produced by accessory or within 500m of final target, do NOT count as snapback
+        if produced && !isDeadReckoningFrozen {
+            consecutiveSnapbackReadings = 0
+            return
+        }
 
-        isAdoptedByLocationd = false
-        activeSession?.markCoreLocationConfirmed(false)
-        activeSession?.triggerFastBurst(seconds: 20.0)
+        if !produced && deltaToFinalMeters <= Self.snapbackDistanceThresholdMeters {
+            consecutiveSnapbackReadings = 0
+            return
+        }
 
         let now = ProcessInfo.processInfo.systemUptime
 
-        // 2. Respect post-transition settling grace period, 45s cooldown, and max 2 recoveries per target
-        guard (now - lastStepCompletedAt) >= Self.postStepGraceSeconds,
-              recoveryAttemptsForCurrentTarget < Self.maxRecoveriesPerTarget,
+        // 2. Mandatory 12-second Grace Period after StepTransition COMPLETED — never run Anti-Snapback inside it
+        if lastStepCompletedAt > 0 && (now - lastStepCompletedAt) < Self.postStepGraceSeconds {
+            consecutiveSnapbackReadings = 0
+            return
+        }
+
+        // 3. Debounce: require 4 consecutive non-accessory readings (~10–12s) with Δ > 500m vs final target
+        if !produced && deltaToFinalMeters > Self.snapbackDistanceThresholdMeters {
+            consecutiveSnapbackReadings += 1
+        } else if isDeadReckoningFrozen {
+            consecutiveSnapbackReadings += 1
+        } else {
+            consecutiveSnapbackReadings = 0
+            return
+        }
+
+        activeSession?.triggerFastBurst(seconds: 15.0)
+
+        guard consecutiveSnapbackReadings >= Self.requiredConsecutiveSnapbackReadings else {
+            return
+        }
+
+        isAdoptedByLocationd = false
+        activeSession?.markCoreLocationConfirmed(false)
+
+        // 4. Respect 45s cooldown and max 2 recoveries per target
+        guard recoveryAttemptsForCurrentTarget < Self.maxRecoveriesPerTarget,
               (now - lastSnapbackRecoveryAt) >= Self.recoveryCooldownSeconds else {
             return
         }
 
+        consecutiveSnapbackReadings = 0
         lastSnapbackRecoveryAt = now
         recoveryAttemptsForCurrentTarget += 1
 
-        // 3. Forward-only recovery: resume strictly from the last accepted step toward destination —
-        //    NEVER rewind coordinates back to the distant real location (e.g. 610 km back).
+        // 5. Forward-only recovery: only step forward if lastAcceptedStepCoordinate is genuinely behind destination
+        //    (after StepTransition COMPLETED, lastAcceptedStepCoordinate is reset to finalTarget, so it holds steadily).
         if !produced, let dest = currentTarget, let forwardAnchor = lastAcceptedStepCoordinate {
             let remainingMeters = forwardAnchor.distance(to: dest)
             let recoveryThreshold = min(max(1_500.0, stepDistanceKm * 1000.0), 10_000.0)
@@ -1185,14 +1258,14 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             }
         }
 
-        // Already at/past target (or no intermediate step accepted): hold target steadily & nudge priority
+        // Hold final destination steadily at 4–5 Hz & gently re-assert navigation priority without rewinding
         R6X9DiscordLogger.shared.log(
             .iap2,
             String(
                 format: "Anti-Snapback HoldTarget (%d/%d) | delta=%.1fm",
                 recoveryAttemptsForCurrentTarget,
                 Self.maxRecoveriesPerTarget,
-                errorMeters
+                deltaToFinalMeters
             )
         )
         nudgeCoreLocation(renewSession: isDeadReckoningFrozen || !produced)

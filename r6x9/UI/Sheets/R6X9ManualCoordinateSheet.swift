@@ -219,7 +219,7 @@ public struct R6X9ManualCoordinateSheet: View {
                 altInput = String(format: "%.0f", appState.activeCoordinate.altitude)
             }
         }
-        .environment(\.layoutDirection, loc.layoutDirection)
+        .environment(\.layoutDirection, .leftToRight)
     }
 
     private func autoSplitIfCoordinatePair(_ input: String) {

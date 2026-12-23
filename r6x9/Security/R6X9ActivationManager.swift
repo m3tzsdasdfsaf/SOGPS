@@ -20,11 +20,14 @@ import Combine
 import Foundation
 
 /// Manages server-verified activation codes for `r6x9` over SSL-pinned HTTPS
-/// with HMAC-SHA256 anti-tamper signatures and Keychain-sealed persistence.
+/// with AES-256-GCM wire encryption, HMAC-SHA256 server signatures, device-bound
+/// iOS Keychain storage, and strict Fail-Closed launch + runtime enforcement.
 @MainActor
 public final class R6X9ActivationManager: ObservableObject {
     @Published public private(set) var isActivated: Bool = false
     @Published public private(set) var isVerifying: Bool = false
+    @Published public private(set) var isCheckingLaunchLicense: Bool = false
+    @Published public private(set) var launchVerificationError: String?
     @Published public var errorMessage: String?
     @Published public private(set) var activeCode: String?
     @Published public private(set) var expiresAt: Int64 = 0
@@ -60,32 +63,127 @@ public final class R6X9ActivationManager: ObservableObject {
             delegateQueue: nil
         )
 
-        restoreSealedActivationOnLaunch()
+        verifyExistingKeychainLicenseOnLaunch()
     }
 
-    private func restoreSealedActivationOnLaunch() {
+    /// True only when both UI state and live cryptographic Keychain + per-launch server stamp pass.
+    public var isAuthorizedForMap: Bool {
+        isActivated && R6X9SecurityVault.verifyActiveSessionAuthorization()
+    }
+
+    /// Fail-Closed launch check:
+    /// 1. Never trusts UserDefaults or local Bool flags.
+    /// 2. Reads device-bound server-signed license from iOS Keychain.
+    /// 3. Performs mandatory live server verification before unlocking `MainMapView` or MFi GPS.
+    private func verifyExistingKeychainLicenseOnLaunch() {
         let integrity = R6X9SecurityVault.evaluateRuntimeIntegrity()
-        if integrity.isCompromised {
-            isActivated = false
-            R6X9SecurityVault.clearSealedLicense()
+        if integrity.isCompromised || R6X9SecurityVault.isSystemHTTPProxyEnabled() {
+            revokeAndLock(clearKeychain: true, reason: integrity.reason ?? "http_proxy")
             return
         }
 
         let deviceID = R6X9SecurityVault.currentDeviceID()
-        if let sealed = R6X9SecurityVault.loadVerifiedSealedLicense(expectedDeviceID: deviceID) {
-            isActivated = true
-            activeCode = sealed.code
-            expiresAt = sealed.expiresAt
+        guard let sealed = R6X9SecurityVault.loadVerifiedSealedLicense(expectedDeviceID: deviceID) else {
+            revokeAndLock(clearKeychain: false, reason: "no_keychain_license")
+            return
+        }
 
-            // Background re-check against the server so revoked/expired keys are locked out
-            Task { [weak self] in
-                await self?.silentRevalidate(code: sealed.code)
+        // Stay locked (`isActivated = false`) until the server confirms this Keychain token live
+        isActivated = false
+        isCheckingLaunchLicense = true
+        launchVerificationError = nil
+        activeCode = sealed.code
+        expiresAt = sealed.expiresAt
+
+        Task { [weak self] in
+            await self?.performLaunchServerVerification(code: sealed.code)
+        }
+    }
+
+    public func retryLaunchVerification() {
+        verifyExistingKeychainLicenseOnLaunch()
+    }
+
+    public func returnToActivationScreen() {
+        revokeAndLock(clearKeychain: false, reason: "user_reset")
+        isCheckingLaunchLicense = false
+        launchVerificationError = nil
+    }
+
+    /// Re-verifies Keychain presence, server HMAC signature, device binding, and runtime integrity.
+    /// Immediately forces Fail-Closed lockout if Keychain was deleted or tampered while running.
+    @discardableResult
+    public func enforceLiveSessionIntegrity() -> Bool {
+        guard isActivated else { return false }
+        if !R6X9SecurityVault.verifyActiveSessionAuthorization() {
+            revokeAndLock(clearKeychain: false, reason: "runtime_keychain_tamper_or_deleted")
+            return false
+        }
+        return true
+    }
+
+    private func performLaunchServerVerification(code: String) async {
+        isCheckingLaunchLicense = true
+        launchVerificationError = nil
+        defer { isCheckingLaunchLicense = false }
+
+        let integrity = R6X9SecurityVault.evaluateRuntimeIntegrity()
+        if integrity.isCompromised || R6X9SecurityVault.isSystemHTTPProxyEnabled() {
+            revokeAndLock(clearKeychain: true, reason: integrity.reason ?? "http_proxy")
+            return
+        }
+
+        do {
+            let outcome = try await sendVerifyRequest(code: code)
+            guard outcome.status == "valid",
+                  let respNonce = outcome.nonce,
+                  let respTs = outcome.ts,
+                  let respSig = outcome.sig else {
+                // Server explicitly rejected (expired / revoked / used / invalid) -> wipe Keychain & lock out
+                revokeAndLock(clearKeychain: true, reason: "server_rejected_\(outcome.status)")
+                errorMessage = outcome.message_ar ?? outcome.message_en
+                return
             }
+
+            let deviceID = R6X9SecurityVault.currentDeviceID()
+            let exp = outcome.expires_at ?? 0
+            let authorized = R6X9SecurityVault.authorizeActiveProcessSession(
+                code: code,
+                deviceID: deviceID,
+                expiresAt: exp,
+                serverNonce: respNonce,
+                serverTimestamp: respTs,
+                serverSignature: respSig
+            )
+
+            if authorized {
+                activeCode = code
+                expiresAt = exp
+                isActivated = true
+                errorMessage = nil
+                launchVerificationError = nil
+                R6X9DiscordLogger.shared.log(
+                    .app,
+                    "Launch server verification passed | device=\(deviceID.prefix(8)) | exp=\(exp)",
+                    urgent: true
+                )
+            } else {
+                revokeAndLock(clearKeychain: true, reason: "keychain_seal_failed")
+            }
+        } catch ActivationError.tamperedResponse {
+            revokeAndLock(clearKeychain: true, reason: "tampered_launch_response")
+        } catch {
+            // Fail-Closed when server cannot be reached on launch: never unlock MainMapView blindly
+            R6X9SecurityVault.revokeActiveProcessSession(clearKeychain: false)
+            isActivated = false
+            launchVerificationError = error.localizedDescription
+            R6X9DiscordLogger.shared.logError("Activation.LaunchVerifyNetwork", error.localizedDescription)
         }
     }
 
     public func activate(code rawCode: String, language: R6X9Language) async {
         errorMessage = nil
+        launchVerificationError = nil
         let code = rawCode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !code.isEmpty else {
             errorMessage = language == .ar
@@ -111,9 +209,32 @@ public final class R6X9ActivationManager: ObservableObject {
             let outcome = try await sendVerifyRequest(code: code)
             switch outcome.status {
             case "valid":
+                guard let respNonce = outcome.nonce,
+                      let respTs = outcome.ts,
+                      let respSig = outcome.sig else {
+                    revokeAndLock(clearKeychain: true, reason: "missing_server_sig")
+                    errorMessage = language == .ar
+                        ? "فشل التحقق الأمني من توقيع السيرفر."
+                        : "Server signature verification failed."
+                    return
+                }
                 let deviceID = R6X9SecurityVault.currentDeviceID()
                 let exp = outcome.expires_at ?? 0
-                R6X9SecurityVault.saveSealedLicense(code: code, deviceID: deviceID, expiresAt: exp)
+                let authorized = R6X9SecurityVault.authorizeActiveProcessSession(
+                    code: code,
+                    deviceID: deviceID,
+                    expiresAt: exp,
+                    serverNonce: respNonce,
+                    serverTimestamp: respTs,
+                    serverSignature: respSig
+                )
+                guard authorized else {
+                    revokeAndLock(clearKeychain: true, reason: "authorize_failed")
+                    errorMessage = language == .ar
+                        ? "تعذّر حفظ التفعيل الآمن في Keychain."
+                        : "Could not store verified activation in Keychain."
+                    return
+                }
                 activeCode = code
                 expiresAt = exp
                 isActivated = true
@@ -121,26 +242,24 @@ public final class R6X9ActivationManager: ObservableObject {
                 R6X9DiscordLogger.shared.log(.app, "Activation succeeded | device=\(deviceID.prefix(8)) | exp=\(exp)", urgent: true)
 
             case "expired":
-                R6X9SecurityVault.clearSealedLicense()
-                isActivated = false
+                revokeAndLock(clearKeychain: true, reason: "expired")
                 errorMessage = (language == .ar ? outcome.message_ar : outcome.message_en)
                     ?? (language == .ar ? "كود التفعيل منتهي الصلاحية." : "Activation code has expired.")
 
             case "used":
-                R6X9SecurityVault.clearSealedLicense()
-                isActivated = false
+                revokeAndLock(clearKeychain: true, reason: "used")
                 errorMessage = (language == .ar ? outcome.message_ar : outcome.message_en)
                     ?? (language == .ar ? "هذا الكود مستخدم بالفعل على جهاز آخر." : "This activation code is already used on another device.")
 
             default:
-                R6X9SecurityVault.clearSealedLicense()
-                isActivated = false
+                revokeAndLock(clearKeychain: true, reason: "invalid")
                 errorMessage = (language == .ar ? outcome.message_ar : outcome.message_en)
                     ?? (language == .ar ? "كود التفعيل غير صحيح." : "Invalid activation code.")
             }
         } catch let secErr as ActivationError {
             switch secErr {
             case .tamperedResponse:
+                revokeAndLock(clearKeychain: true, reason: "tampered_response")
                 errorMessage = language == .ar
                     ? "فشل التحقق الأمني من الاستجابة (توقيع غير صالح أو بروكسي)."
                     : "Security verification failed (invalid signature or proxy detected)."
@@ -158,20 +277,15 @@ public final class R6X9ActivationManager: ObservableObject {
         }
     }
 
-    private func silentRevalidate(code: String) async {
-        do {
-            let outcome = try await sendVerifyRequest(code: code)
-            if outcome.status != "valid" {
-                R6X9SecurityVault.clearSealedLicense()
-                isActivated = false
-                activeCode = nil
-            } else if let exp = outcome.expires_at {
-                let deviceID = R6X9SecurityVault.currentDeviceID()
-                R6X9SecurityVault.saveSealedLicense(code: code, deviceID: deviceID, expiresAt: exp)
-                expiresAt = exp
-            }
-        } catch {
-            // Keep locally sealed unexpired license if temporarily offline; local expiration still enforced
+    private func revokeAndLock(clearKeychain: Bool, reason: String) {
+        R6X9SecurityVault.revokeActiveProcessSession(clearKeychain: clearKeychain)
+        let wasActive = isActivated
+        isActivated = false
+        activeCode = nil
+        expiresAt = 0
+        if wasActive {
+            R6X9DiscordLogger.shared.logError("Activation.FailClosedLockout", reason)
+            NotificationCenter.default.post(name: R6X9SecurityVault.authorizationRevokedNotification, object: nil)
         }
     }
 

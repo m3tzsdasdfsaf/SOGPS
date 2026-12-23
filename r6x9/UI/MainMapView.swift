@@ -255,7 +255,9 @@ public struct MainMapView: View {
                 .padding(.horizontal, 12)
                 .padding(.bottom, 8)
             }
+            .environment(\.layoutDirection, .leftToRight)
         }
+        .environment(\.layoutDirection, .leftToRight)
         .onAppear {
             if !appState.isSimulating {
                 appState.accessoryManager.startRealLocationPreview()
@@ -353,6 +355,7 @@ public struct MainMapView: View {
                 Text(title)
                     .font(.system(size: 11, weight: .bold, design: .rounded))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
             .foregroundStyle(selected ? .white : .white.opacity(0.68))
             .padding(.horizontal, 10)
@@ -393,6 +396,8 @@ public struct MainMapView: View {
                 )
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.white)
+                .multilineTextAlignment(loc.language == .ar ? .trailing : .leading)
+                .environment(\.layoutDirection, loc.layoutDirection)
                 .focused($isSearchFocused)
                 .submitLabel(.search)
                 .autocorrectionDisabled()
@@ -485,7 +490,7 @@ public struct MainMapView: View {
 
                                     Spacer()
 
-                                    Image(systemName: loc.language == .ar ? "chevron.left" : "chevron.right")
+                                    Image(systemName: "chevron.right")
                                         .font(.system(size: 11, weight: .bold))
                                         .foregroundStyle(.white.opacity(0.4))
                                 }

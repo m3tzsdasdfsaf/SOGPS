@@ -103,12 +103,36 @@ public final class R6X9AppState: ObservableObject {
 
         bindCoordinateSources()
         forwardChildPublishers()
+        observeAuthorizationRevocation()
 
         R6X9DiscordLogger.shared.log(
             .app,
             "r6x9 launched | engine=\(selectedEngine.rawValue) | mfiReady=\(accMgr.isMFiReady)",
             urgent: true
         )
+    }
+
+    private func observeAuthorizationRevocation() {
+        NotificationCenter.default.publisher(for: R6X9SecurityVault.authorizationRevokedNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    await self.forceLockoutStop()
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    public func forceLockoutStop() async {
+        pendingTunnelStopTask?.cancel()
+        pendingTunnelStopTask = nil
+        stopAllCoordinateSources()
+        pendingCoordinate = nil
+        await accessoryManager.stopSimulation()
+        backgroundAudio.stop()
+        tunnelManager.stopTunnel()
+        isSimulating = false
     }
 
     public var currentEngine: R6X9LocationEngineProtocol {
@@ -285,6 +309,13 @@ public final class R6X9AppState: ObservableObject {
     }
 
     public func startSimulation() async {
+        // Fail-Closed Gate: never open r6x9Tunnel or Virtual MFi GPS without verified server-signed authorization
+        guard R6X9SecurityVault.verifyActiveSessionAuthorization() else {
+            await forceLockoutStop()
+            NotificationCenter.default.post(name: R6X9SecurityVault.authorizationRevokedNotification, object: nil)
+            return
+        }
+
         guard !isPreparingSimulation else { return }
         statusBannerMessage = nil
         pendingTunnelStopTask?.cancel()

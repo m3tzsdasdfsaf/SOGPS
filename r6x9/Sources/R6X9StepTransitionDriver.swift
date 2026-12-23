@@ -40,6 +40,7 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
     private var lastStepAdvanceTime: TimeInterval?
     private var totalDistanceMeters: Double = 0.0
     private var destination: R6X9Coordinate = R6X9Coordinate(latitude: 0, longitude: 0)
+    private var arrivedDestination: R6X9Coordinate?
     private var active: Bool = false
 
     private static let safeLocalMaxHopMeters: Double = 10_000.0
@@ -59,6 +60,13 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
         defer { lock.unlock() }
         guard active, waypoints.indices.contains(currentIndex) else { return nil }
         return waypoints[currentIndex].r6x9Coordinate
+    }
+
+    /// Returns the most recently completed destination anchor (reset on every completion).
+    public func lastArrivedDestination() -> R6X9Coordinate? {
+        lock.lock()
+        defer { lock.unlock() }
+        return arrivedDestination
     }
 
     @discardableResult
@@ -269,6 +277,11 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
 
         if isFinal {
             active = false
+            arrivedDestination = destination
+            waypoints.removeAll()
+            currentIndex = 0
+            lastStepAdvanceTime = nil
+            totalDistanceMeters = 0.0
         }
         return (current, progress, isFinal)
     }

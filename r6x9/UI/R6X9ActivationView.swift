@@ -204,7 +204,7 @@ public struct R6X9ActivationView: View {
                     .padding(.bottom, 14)
             }
         }
-        .environment(\.layoutDirection, loc.layoutDirection)
+        .environment(\.layoutDirection, .leftToRight)
         .onTapGesture {
             isCodeFocused = false
         }

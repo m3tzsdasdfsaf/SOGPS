@@ -41,6 +41,8 @@ public struct R6X9SavedLocationsSheet: View {
                             TextField(loc.t(.searchSavedPlaceholder), text: $searchText)
                                 .font(.system(size: 13.5, weight: .medium))
                                 .foregroundStyle(.white)
+                                .multilineTextAlignment(loc.language == .ar ? .trailing : .leading)
+                                .environment(\.layoutDirection, loc.layoutDirection)
                                 .autocorrectionDisabled()
                             if !searchText.isEmpty {
                                 Button { searchText = "" } label: {
@@ -126,6 +128,6 @@ public struct R6X9SavedLocationsSheet: View {
                 }
             }
         }
-        .environment(\.layoutDirection, loc.layoutDirection)
+        .environment(\.layoutDirection, .leftToRight)
     }
 }

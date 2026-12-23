@@ -50,7 +50,7 @@ public struct R6X9TunnelInspectorSheet: View {
                 Text("\(loc.t(.developerCreditLine))\n\(loc.t(.developerPhoneLabel)): 0581680248")
             }
         }
-        .environment(\.layoutDirection, loc.layoutDirection)
+        .environment(\.layoutDirection, .leftToRight)
     }
 
     private var stabilityCard: some View {
@@ -161,7 +161,7 @@ public struct R6X9TunnelInspectorSheet: View {
                     .font(.system(size: 14.5, weight: .bold, design: .rounded))
                     .foregroundStyle(.white)
                 Spacer()
-                Image(systemName: loc.language == .ar ? "chevron.left" : "chevron.right")
+                Image(systemName: "chevron.right")
                     .font(.system(size: 12, weight: .bold))
                     .foregroundStyle(.white.opacity(0.45))
             }

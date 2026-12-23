@@ -97,6 +97,7 @@ public struct R6X9TopStatusBar: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8.5)
         .r6x9GlassCard(cornerRadius: 20, highlightAccent: appState.isSimulating)
+        .environment(\.layoutDirection, .leftToRight)
         .contentShape(Rectangle())
         .onTapGesture {}
     }
