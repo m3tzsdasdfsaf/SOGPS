@@ -5,6 +5,7 @@
 
 import CoreLocation
 import Foundation
+import os
 
 public struct R6X9AccessoryTarget: Equatable, Sendable {
     public var latitude: Double
@@ -72,6 +73,81 @@ public enum R6X9NMEAValidationError: LocalizedError, Equatable, Sendable {
     }
 }
 
+public enum R6X9NMEASentenceChecksumError: LocalizedError, Equatable, Sendable {
+    case emptySentence
+    case missingLeadingDollar
+    case missingTrailingCRLF
+    case embeddedDelimiter(byteOffset: Int)
+    case exceedsMaxLength(byteCount: Int)
+    case missingAsterisk
+    case multipleAsterisks(secondByteOffset: Int)
+    case emptyBody
+    case invalidChecksumHexLength(actualBytes: Int)
+    case invalidChecksumHexCharacters
+    case checksumMismatch(expected: UInt8, computed: UInt8)
+
+    public var errorDescription: String? {
+        switch self {
+        case .emptySentence:
+            return "Empty NMEA sentence (0 bytes)"
+        case .missingLeadingDollar:
+            return "Missing leading '$' (0x24) start delimiter"
+        case .missingTrailingCRLF:
+            return "Missing trailing '\\r\\n' (0x0D 0x0A) line terminator (truncated sentence)"
+        case .embeddedDelimiter(let offset):
+            return "Embedded CR, LF, or '$' delimiter at byte \(offset) (merged or unframed sentence)"
+        case .exceedsMaxLength(let count):
+            return "NMEA sentence exceeds 82-byte NMEA-0183 limit (\(count)B > 82B)"
+        case .missingAsterisk:
+            return "Missing '*' (0x2A) checksum delimiter"
+        case .multipleAsterisks(let offset):
+            return "Multiple '*' (0x2A) delimiters found at byte \(offset)"
+        case .emptyBody:
+            return "Empty NMEA payload between '$' and '*'"
+        case .invalidChecksumHexLength(let actual):
+            return "Invalid checksum hex length before '\\r\\n' (expected 2 bytes, got \(actual))"
+        case .invalidChecksumHexCharacters:
+            return "Invalid non-hexadecimal character in 2-byte checksum field"
+        case .checksumMismatch(let expected, let computed):
+            return String(format: "NMEA XOR checksum mismatch (expected=%02X, computed=%02X)", expected, computed)
+        }
+    }
+}
+
+public struct R6X9NMEASelfTestFailure: Equatable, Sendable {
+    public let testName: String
+    public let detail: String
+
+    public init(testName: String, detail: String) {
+        self.testName = testName
+        self.detail = detail
+    }
+}
+
+private final class R6X9NMEAChecksumDiagnosticThrottle: @unchecked Sendable {
+    static let shared = R6X9NMEAChecksumDiagnosticThrottle()
+
+    private let lock = NSLock()
+    private var lastLoggedUptime: TimeInterval = 0
+    private var lastLoggedKey: String = ""
+    private var suppressedCount: UInt64 = 0
+
+    func shouldEmit(key: String, minIntervalSeconds: TimeInterval = 2.0) -> (emit: Bool, suppressed: UInt64) {
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        defer { lock.unlock() }
+        if key != lastLoggedKey || lastLoggedUptime == 0 || (now - lastLoggedUptime) >= minIntervalSeconds {
+            let skipped = suppressedCount
+            lastLoggedKey = key
+            lastLoggedUptime = now
+            suppressedCount = 0
+            return (true, skipped)
+        }
+        suppressedCount &+= 1
+        return (false, 0)
+    }
+}
+
 /// iAP2 Identification (`0x1D01`), TLV-framed LocationInformation (`0xFFFB`), and realistic
 /// NMEA-0183 (`$GPGGA` / `$GPRMC`) sentence generator with EGM96 geoid undulation.
 public enum R6X9AccessoryNMEA {
@@ -123,25 +199,228 @@ public enum R6X9AccessoryNMEA {
         return String(format: "$%@*%02X\r\n", body, checksum)
     }
 
-    /// Verifies NMEA-0183 framing (`$BODY*HH\r\n`), max length (`<= 82`), and XOR checksum.
+    private static let checksumLogger = Logger(subsystem: "com.r6x9.app", category: "NMEAValidator")
+
+    private static func decodeHexNibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39: return byte - 0x30
+        case 0x41...0x46: return byte - 0x41 + 10
+        case 0x61...0x66: return byte - 0x61 + 10
+        default: return nil
+        }
+    }
+
+    private static func extractSafeSentenceTag(from bytes: [UInt8]) -> String {
+        guard bytes.count > 1, bytes[0] == 0x24 else { return "UNKNOWN" }
+        var tagBytes: [UInt8] = []
+        tagBytes.reserveCapacity(8)
+        let upper = min(bytes.count, 9)
+        for idx in 1..<upper {
+            let b = bytes[idx]
+            if b == 0x2C || b == 0x2A || b == 0x0D || b == 0x0A { // ',', '*', '\r', '\n'
+                break
+            }
+            if (0x20...0x7E).contains(b) {
+                tagBytes.append(b)
+            }
+        }
+        return tagBytes.isEmpty ? "UNKNOWN" : String(decoding: tagBytes, as: UTF8.self)
+    }
+
+    /// Validates NMEA-0183 framing (`$BODY*HH\r\n`), max length (`<= 82` UTF-8 bytes),
+    /// delimiter integrity, and XOR checksum strictly on UTF-8 bytes (never `Character` indexing,
+    /// because Swift treats `\r\n` as one extended grapheme cluster).
+    public static func validateSentenceChecksum(_ rawSentence: String) -> Result<UInt8, R6X9NMEASentenceChecksumError> {
+        let bytes = Array(rawSentence.utf8)
+        guard !bytes.isEmpty else {
+            return .failure(.emptySentence)
+        }
+        guard bytes[0] == 0x24 else { // '$'
+            return .failure(.missingLeadingDollar)
+        }
+        guard bytes.count >= 2,
+              bytes[bytes.count - 2] == 0x0D, // '\r'
+              bytes[bytes.count - 1] == 0x0A else { // '\n'
+            return .failure(.missingTrailingCRLF)
+        }
+
+        let payloadEnd = bytes.count - 2
+        var starIdx: Int?
+        for idx in 1..<payloadEnd {
+            let b = bytes[idx]
+            if b == 0x0D || b == 0x0A || b == 0x24 { // embedded '\r', '\n', or '$'
+                return .failure(.embeddedDelimiter(byteOffset: idx))
+            }
+            if b == 0x2A { // '*'
+                if starIdx != nil {
+                    return .failure(.multipleAsterisks(secondByteOffset: idx))
+                }
+                starIdx = idx
+            }
+        }
+
+        guard bytes.count <= 82 else {
+            return .failure(.exceedsMaxLength(byteCount: bytes.count))
+        }
+        guard let asteriskIndex = starIdx else {
+            return .failure(.missingAsterisk)
+        }
+        guard asteriskIndex > 1 else {
+            return .failure(.emptyBody)
+        }
+
+        let hexStart = asteriskIndex + 1
+        let hexByteCount = payloadEnd - hexStart
+        guard hexByteCount == 2 else {
+            return .failure(.invalidChecksumHexLength(actualBytes: hexByteCount))
+        }
+        guard let hi = decodeHexNibble(bytes[hexStart]),
+              let lo = decodeHexNibble(bytes[hexStart + 1]) else {
+            return .failure(.invalidChecksumHexCharacters)
+        }
+        let expectedChecksum = (hi << 4) | lo
+
+        var computedChecksum: UInt8 = 0
+        for idx in 1..<asteriskIndex {
+            computedChecksum ^= bytes[idx]
+        }
+        guard computedChecksum == expectedChecksum else {
+            return .failure(.checksumMismatch(expected: expectedChecksum, computed: computedChecksum))
+        }
+        return .success(computedChecksum)
+    }
+
+    /// Returns a human-readable rejection reason when `rawSentence` fails NMEA-0183 validation, or `nil` when valid.
+    public static func sentenceRejectionReason(_ rawSentence: String) -> String? {
+        if case .failure(let err) = validateSentenceChecksum(rawSentence) {
+            return err.errorDescription ?? String(describing: err)
+        }
+        return nil
+    }
+
+    /// Verifies NMEA-0183 framing (`$BODY*HH\r\n`), max length (`<= 82`), and XOR checksum on UTF-8 bytes.
     public static func verifySentenceChecksum(_ rawSentence: String) -> Bool {
-        guard rawSentence.utf8.count <= 82,
-              rawSentence.hasPrefix("$"),
-              rawSentence.hasSuffix("\r\n"),
-              let starIdx = rawSentence.lastIndex(of: "*") else {
+        verifySentenceChecksum(rawSentence, logFailureReason: true)
+    }
+
+    /// Internal/testable checksum verifier allowing silent checks during unit/self tests.
+    public static func verifySentenceChecksum(_ rawSentence: String, logFailureReason: Bool) -> Bool {
+        switch validateSentenceChecksum(rawSentence) {
+        case .success:
+            return true
+        case .failure(let err):
+            if logFailureReason {
+                let bytes = Array(rawSentence.utf8)
+                let tag = extractSafeSentenceTag(from: bytes)
+                let reason = err.errorDescription ?? String(describing: err)
+                let throttleKey = "\(tag)|\(reason)"
+                let decision = R6X9NMEAChecksumDiagnosticThrottle.shared.shouldEmit(key: throttleKey)
+                if decision.emit {
+                    let suppressedSuffix = decision.suppressed > 0 ? " (suppressed=\(decision.suppressed))" : ""
+                    let msg = "Rejected NMEA sentence [\(tag), \(bytes.count)B]: \(reason)\(suppressedSuffix)"
+                    checksumLogger.error("\(msg, privacy: .public)")
+                    R6X9DiscordLogger.shared.logWarning("NMEA Checksum", msg, category: .iap2)
+                }
+            }
             return false
         }
-        let bodyStart = rawSentence.index(after: rawSentence.startIndex)
-        guard bodyStart < starIdx else { return false }
-        let body = rawSentence[bodyStart..<starIdx]
-        let crcStart = rawSentence.index(after: starIdx)
-        let crcEnd = rawSentence.index(rawSentence.endIndex, offsetBy: -2)
-        guard crcStart < crcEnd else { return false }
-        let hexStr = String(rawSentence[crcStart..<crcEnd])
-        guard hexStr.count == 2, let expected = UInt8(hexStr, radix: 16) else { return false }
-        var computed: UInt8 = 0
-        for b in body.utf8 { computed ^= b }
-        return computed == expected
+    }
+
+    /// Runs built-in self-tests covering valid, wrong, incomplete, merged, and truncated NMEA-0183 sentences.
+    public static func runChecksumSelfTests() -> [R6X9NMEASelfTestFailure] {
+        var failures: [R6X9NMEASelfTestFailure] = []
+
+        func expectValid(_ name: String, _ raw: String) {
+            switch validateSentenceChecksum(raw) {
+            case .success:
+                if !verifySentenceChecksum(raw, logFailureReason: false) {
+                    failures.append(R6X9NMEASelfTestFailure(testName: name, detail: "verifySentenceChecksum returned false"))
+                }
+            case .failure(let err):
+                failures.append(R6X9NMEASelfTestFailure(testName: name, detail: "Expected valid, got \(err)"))
+            }
+        }
+
+        func expectInvalid(_ name: String, _ raw: String, _ expectedError: R6X9NMEASentenceChecksumError) {
+            switch validateSentenceChecksum(raw) {
+            case .success(let sum):
+                failures.append(R6X9NMEASelfTestFailure(testName: name, detail: String(format: "Expected %@, got valid (%02X)", String(describing: expectedError), sum)))
+            case .failure(let err):
+                if err != expectedError {
+                    failures.append(R6X9NMEASelfTestFailure(testName: name, detail: "Expected \(expectedError), got \(err)"))
+                }
+                if verifySentenceChecksum(raw, logFailureReason: false) {
+                    failures.append(R6X9NMEASelfTestFailure(testName: name, detail: "verifySentenceChecksum returned true on invalid input"))
+                }
+            }
+        }
+
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let samples = locationSentences(
+            for: R6X9AccessoryTarget(latitude: 24.713552, longitude: 46.675296, altitude: 612.0, speedKnots: 12.5, courseDegrees: 145.2),
+            at: fixedDate
+        )
+        if let gga = samples[1] { expectValid("generated_gpgga_pos", gga) }
+        if let rmc = samples[2] { expectValid("generated_gprmc_pos", rmc) }
+
+        let negSamples = locationSentences(
+            for: R6X9AccessoryTarget(latitude: -33.86882, longitude: -151.209295, altitude: 18.0, speedKnots: 0.0, courseDegrees: 0.0),
+            at: fixedDate
+        )
+        if let gga = negSamples[1] { expectValid("generated_gpgga_neg", gga) }
+        if let rmc = negSamples[2] { expectValid("generated_gprmc_neg", rmc) }
+
+        let zeroSamples = locationSentences(
+            for: R6X9AccessoryTarget(latitude: 0.0, longitude: 0.0, altitude: 18.0, speedKnots: 0.0, courseDegrees: 0.0),
+            at: fixedDate
+        )
+        if let gga = zeroSamples[1] { expectValid("generated_gpgga_zero", gga) }
+        if let rmc = zeroSamples[2] { expectValid("generated_gprmc_zero", rmc) }
+
+        let voidSamples = voidLocationSentences(at: fixedDate)
+        if let gga = voidSamples[1] { expectValid("void_gpgga", gga) }
+        if let rmc = voidSamples[2] { expectValid("void_gprmc", rmc) }
+
+        // Valid hex checksum (0x64)
+        expectValid("valid_hex_64", "$GPGGA,120000.00,0000.0000,N,00000.0000,E,1,14,0.7,18.0,M,0.0,M,,*64\r\n")
+        // Lowercase alpha hex digit (0x2A -> "2a")
+        let alphaBody = "GPGGA,120000.00,0000.0000,N,00000.0000,E,1,14,0.7,18.0,M,0.0,M,b"
+        let alphaSum = alphaBody.utf8.reduce(UInt8(0), ^)
+        expectValid("lowercase_alpha_hex", String(format: "$%@*%02x\r\n", alphaBody, alphaSum))
+        // Exact 82-byte sentence (1 '$' + 76 body + 1 '*' + 2 hex + 2 CRLF = 82)
+        let exact82Body = "GPGGA," + String(repeating: "0", count: 70)
+        expectValid("exact_82_bytes", sentence(body: exact82Body))
+
+        // Wrong checksum & payload corruption
+        expectInvalid("wrong_checksum", "$GPGGA,120000.00,0000.0000,N,00000.0000,E,1,14,0.7,18.0,M,0.0,M,,*65\r\n", .checksumMismatch(expected: 0x65, computed: 0x64))
+        expectInvalid("corrupted_payload", "$GPGGA,120000.00,0000.0001,N,00000.0000,E,1,14,0.7,18.0,M,0.0,M,,*64\r\n", .checksumMismatch(expected: 0x64, computed: 0x65))
+        expectInvalid("non_hex_checksum_6G", "$GPGGA,120000.00,0000.0000,N,00000.0000,E,1,14,0.7,18.0,M,0.0,M,,*6G\r\n", .invalidChecksumHexCharacters)
+        expectInvalid("non_hex_checksum_ZZ", "$GPGGA,0*ZZ\r\n", .invalidChecksumHexCharacters)
+
+        // Over-length (83 bytes) & merged sentences & multiple '*'
+        let over83Body = "GPGGA," + String(repeating: "0", count: 71)
+        expectInvalid("over_82_bytes", sentence(body: over83Body), .exceedsMaxLength(byteCount: 83))
+        if let gga = zeroSamples[1], let rmc = zeroSamples[2] {
+            expectInvalid("merged_two_sentences", gga + rmc, .embeddedDelimiter(byteOffset: gga.utf8.count - 2))
+        }
+        expectInvalid("multiple_asterisks", "$GPGGA,0*57*57\r\n", .multipleAsterisks(secondByteOffset: 11))
+
+        // Incomplete sentences
+        expectInvalid("missing_leading_dollar", "GPGGA,0*57\r\n", .missingLeadingDollar)
+        expectInvalid("missing_asterisk", "$GPGGA,0\r\n", .missingAsterisk)
+        expectInvalid("empty_body", "$*00\r\n", .emptyBody)
+        expectInvalid("zero_hex_digits", "$GPGGA,0*\r\n", .invalidChecksumHexLength(actualBytes: 0))
+        expectInvalid("one_hex_digit", "$GPGGA,0*5\r\n", .invalidChecksumHexLength(actualBytes: 1))
+        expectInvalid("three_hex_digits", "$GPGGA,0*057\r\n", .invalidChecksumHexLength(actualBytes: 3))
+
+        // Truncated sentences
+        expectInvalid("empty_string", "", .emptySentence)
+        expectInvalid("truncated_mid_body", "$GPGGA,120000.00,2442", .missingTrailingCRLF)
+        expectInvalid("truncated_after_first_hex", "$GPGGA,120000.00*6", .missingTrailingCRLF)
+        expectInvalid("cr_only_terminator", "$GPGGA,0*57\r", .missingTrailingCRLF)
+        expectInvalid("lf_only_terminator", "$GPGGA,0*57\n", .missingTrailingCRLF)
+
+        return failures
     }
 
     /// Validates target coordinates, speed, course, freshness, and timestamp monotonicity before NMEA encoding.
