@@ -40,6 +40,38 @@ public struct R6X9AccessoryTarget: Equatable, Sendable {
     }
 }
 
+public enum R6X9NMEAValidationError: LocalizedError, Equatable, Sendable {
+    case nonFiniteCoordinate
+    case latitudeOutOfRange(Double)
+    case longitudeOutOfRange(Double)
+    case altitudeOutOfRange(Double)
+    case negativeSpeed(Double)
+    case nonFiniteCourse
+    case staleTimestamp(ageSeconds: Double)
+    case nonMonotonicTimestamp
+
+    public var errorDescription: String? {
+        switch self {
+        case .nonFiniteCoordinate:
+            return "Non-finite coordinate value (NaN/Inf)"
+        case .latitudeOutOfRange(let lat):
+            return "Latitude out of range (-90...90): \(lat)"
+        case .longitudeOutOfRange(let lon):
+            return "Longitude out of range (-180...180): \(lon)"
+        case .altitudeOutOfRange(let alt):
+            return "Altitude out of range (-500...50000): \(alt)"
+        case .negativeSpeed(let spd):
+            return "Negative speedKnots: \(spd)"
+        case .nonFiniteCourse:
+            return "Non-finite courseDegrees (NaN/Inf)"
+        case .staleTimestamp(let age):
+            return String(format: "Stale NMEA timestamp (age=%.2fs)", age)
+        case .nonMonotonicTimestamp:
+            return "Non-monotonic NMEA timestamp"
+        }
+    }
+}
+
 /// iAP2 Identification (`0x1D01`), TLV-framed LocationInformation (`0xFFFB`), and realistic
 /// NMEA-0183 (`$GPGGA` / `$GPRMC`) sentence generator with EGM96 geoid undulation.
 public enum R6X9AccessoryNMEA {
@@ -89,6 +121,64 @@ public enum R6X9AccessoryNMEA {
         var checksum: UInt8 = 0
         for byte in body.utf8 { checksum ^= byte }
         return String(format: "$%@*%02X\r\n", body, checksum)
+    }
+
+    /// Verifies NMEA-0183 framing (`$BODY*HH\r\n`), max length (`<= 82`), and XOR checksum.
+    public static func verifySentenceChecksum(_ rawSentence: String) -> Bool {
+        guard rawSentence.utf8.count <= 82,
+              rawSentence.hasPrefix("$"),
+              rawSentence.hasSuffix("\r\n"),
+              let starIdx = rawSentence.lastIndex(of: "*") else {
+            return false
+        }
+        let bodyStart = rawSentence.index(after: rawSentence.startIndex)
+        guard bodyStart < starIdx else { return false }
+        let body = rawSentence[bodyStart..<starIdx]
+        let crcStart = rawSentence.index(after: starIdx)
+        let crcEnd = rawSentence.index(rawSentence.endIndex, offsetBy: -2)
+        guard crcStart < crcEnd else { return false }
+        let hexStr = String(rawSentence[crcStart..<crcEnd])
+        guard hexStr.count == 2, let expected = UInt8(hexStr, radix: 16) else { return false }
+        var computed: UInt8 = 0
+        for b in body.utf8 { computed ^= b }
+        return computed == expected
+    }
+
+    /// Validates target coordinates, speed, course, freshness, and timestamp monotonicity before NMEA encoding.
+    public static func validateTarget(
+        _ target: R6X9AccessoryTarget,
+        at date: Date,
+        previousEpoch: TimeInterval? = nil,
+        now: Date = Date(),
+        maxStalenessSeconds: TimeInterval = 5.0
+    ) -> Result<Void, R6X9NMEAValidationError> {
+        guard target.latitude.isFinite && target.longitude.isFinite && target.altitude.isFinite else {
+            return .failure(.nonFiniteCoordinate)
+        }
+        guard (-90.0...90.0).contains(target.latitude) else {
+            return .failure(.latitudeOutOfRange(target.latitude))
+        }
+        guard (-180.0...180.0).contains(target.longitude) else {
+            return .failure(.longitudeOutOfRange(target.longitude))
+        }
+        guard (-500.0...50_000.0).contains(target.altitude) else {
+            return .failure(.altitudeOutOfRange(target.altitude))
+        }
+        guard target.speedKnots.isFinite && target.speedKnots >= 0.0 else {
+            return .failure(.negativeSpeed(target.speedKnots))
+        }
+        guard target.courseDegrees.isFinite else {
+            return .failure(.nonFiniteCourse)
+        }
+        let epoch = date.timeIntervalSince1970
+        let age = abs(now.timeIntervalSince(date))
+        if age > maxStalenessSeconds {
+            return .failure(.staleTimestamp(ageSeconds: age))
+        }
+        if let prev = previousEpoch, epoch <= prev {
+            return .failure(.nonMonotonicTimestamp)
+        }
+        return .success(())
     }
 
     private static func utcTimestampStrings(for date: Date) -> (clock: String, ddmmyy: String) {

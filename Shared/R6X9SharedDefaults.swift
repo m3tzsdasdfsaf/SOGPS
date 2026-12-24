@@ -304,34 +304,71 @@ public final class R6X9SharedDefaults: @unchecked Sendable {
         }
     }
 
-    /// Returns real persisted tunnel stats ONLY when a shared App Group container is verified accessible;
-    /// otherwise returns `nil` so local main-app defaults are never mistaken for extension telemetry.
-    public var verifiedSharedTunnelStats: R6X9TunnelStats? {
-        guard isAppGroupContainerAvailable else { return nil }
-        lock.lock()
-        defer { lock.unlock() }
-        guard let data = defaults.data(forKey: Keys.tunnelStats),
-              let decoded = try? JSONDecoder().decode(R6X9TunnelStats.self, from: data),
-              !decoded.isFallbackDefault else {
-            return nil
+    /// Note: `isAppGroupContainerAvailable == true` only confirms shared filesystem / UserDefaults access.
+    /// Live XPC IPC (`NETunnelProviderSession.sendProviderMessage`) is verified independently.
+    public static let maxFreshSharedStatsAgeSeconds: TimeInterval = 12.0
+
+    /// Evaluates whether persisted App Group tunnel telemetry is accessible, live (`isRunning == true`),
+    /// non-fallback, and fresh (`<= maxAgeSeconds`). Prevents displaying stale counts from a dead run.
+    public func evaluateSharedTunnelStatsFreshness(
+        maxAgeSeconds: TimeInterval = maxFreshSharedStatsAgeSeconds,
+        now: Date = Date()
+    ) -> (stats: R6X9TunnelStats?, rejectionReason: String?) {
+        guard isAppGroupContainerAvailable else {
+            return (nil, "app_group_unavailable")
         }
-        return decoded
+        lock.lock()
+        let rawData = defaults.data(forKey: Keys.tunnelStats)
+        lock.unlock()
+        guard let rawData else {
+            return (nil, "empty_or_fallback_default")
+        }
+        let decoded: R6X9TunnelStats
+        if let v2 = try? R6X9TunnelIPCSnapshot.makeDecoder().decode(R6X9TunnelStats.self, from: rawData) {
+            decoded = v2
+        } else if let legacy = try? JSONDecoder().decode(R6X9TunnelStats.self, from: rawData) {
+            decoded = legacy
+        } else {
+            return (nil, "empty_or_fallback_default")
+        }
+        guard !decoded.isFallbackDefault else {
+            return (nil, "empty_or_fallback_default")
+        }
+        guard decoded.isRunning else {
+            return (nil, "extension_marked_stopped")
+        }
+        let age = now.timeIntervalSince(decoded.lastUpdated)
+        if age > maxAgeSeconds || age < -5.0 {
+            return (nil, "stale_stats_age_\(Int(age))s")
+        }
+        return (decoded, nil)
+    }
+
+    /// Returns real, fresh persisted tunnel stats ONLY when the shared App Group container is accessible
+    /// AND the extension heartbeat is recent; otherwise returns `nil` so stale/local defaults are never trusted.
+    public var verifiedSharedTunnelStats: R6X9TunnelStats? {
+        evaluateSharedTunnelStatsFreshness().stats
     }
 
     public var tunnelStats: R6X9TunnelStats {
         get {
             lock.lock()
             defer { lock.unlock() }
-            guard let data = defaults.data(forKey: Keys.tunnelStats),
-                  let decoded = try? JSONDecoder().decode(R6X9TunnelStats.self, from: data) else {
+            guard let data = defaults.data(forKey: Keys.tunnelStats) else {
                 return R6X9TunnelStats(isFallbackDefault: true)
             }
-            return decoded
+            if let decoded = try? R6X9TunnelIPCSnapshot.makeDecoder().decode(R6X9TunnelStats.self, from: data) {
+                return decoded
+            }
+            if let legacy = try? JSONDecoder().decode(R6X9TunnelStats.self, from: data) {
+                return legacy
+            }
+            return R6X9TunnelStats(isFallbackDefault: true)
         }
         set {
             lock.lock()
             defer { lock.unlock() }
-            if let data = try? JSONEncoder().encode(newValue) {
+            if let data = try? R6X9TunnelIPCSnapshot.makeEncoder().encode(newValue) {
                 defaults.set(data, forKey: Keys.tunnelStats)
             }
         }
@@ -347,17 +384,22 @@ public final class R6X9SharedDefaults: @unchecked Sendable {
         get {
             lock.lock()
             defer { lock.unlock() }
-            guard let data = defaults.data(forKey: Keys.tunnelLogs),
-                  let decoded = try? JSONDecoder().decode([R6X9TunnelLogEntry].self, from: data) else {
+            guard let data = defaults.data(forKey: Keys.tunnelLogs) else {
                 return []
             }
-            return decoded
+            if let decoded = try? R6X9TunnelIPCSnapshot.makeDecoder().decode([R6X9TunnelLogEntry].self, from: data) {
+                return decoded
+            }
+            if let legacy = try? JSONDecoder().decode([R6X9TunnelLogEntry].self, from: data) {
+                return legacy
+            }
+            return []
         }
         set {
             lock.lock()
             defer { lock.unlock() }
             let trimmed = Array(newValue.prefix(80))
-            if let data = try? JSONEncoder().encode(trimmed) {
+            if let data = try? R6X9TunnelIPCSnapshot.makeEncoder().encode(trimmed) {
                 defaults.set(data, forKey: Keys.tunnelLogs)
             }
         }

@@ -380,6 +380,12 @@ public enum R6X9HoldRecoveryState: Equatable, Sendable {
     }
 }
 
+public enum R6X9LogLevel: String, Sendable {
+    case info = "INFO"
+    case warning = "WARN"
+    case error = "ERROR"
+}
+
 public struct R6X9TunnelStats: Codable, Sendable {
     public var isRunning: Bool
     public var dnsBlockedCount: Int
@@ -395,6 +401,12 @@ public struct R6X9TunnelStats: Codable, Sendable {
     public var startTunnelCount: Int
     public var isFallbackDefault: Bool
     public var ipcMessagesHandled: UInt64
+    public var loopbackReflectedCount: UInt64
+    public var unhandledDroppedCount: UInt64
+    public var dnsRepliesWrittenCount: UInt64
+    public var extensionPID: Int32
+    public var statsSequence: UInt64
+    public var providerLifecycleState: String
 
     enum CodingKeys: String, CodingKey {
         case isRunning
@@ -411,6 +423,12 @@ public struct R6X9TunnelStats: Codable, Sendable {
         case startTunnelCount
         case isFallbackDefault
         case ipcMessagesHandled
+        case loopbackReflectedCount
+        case unhandledDroppedCount
+        case dnsRepliesWrittenCount
+        case extensionPID
+        case statsSequence
+        case providerLifecycleState
     }
 
     public init(
@@ -427,7 +445,13 @@ public struct R6X9TunnelStats: Codable, Sendable {
         readLoopIterations: UInt64 = 0,
         startTunnelCount: Int = 0,
         isFallbackDefault: Bool = false,
-        ipcMessagesHandled: UInt64 = 0
+        ipcMessagesHandled: UInt64 = 0,
+        loopbackReflectedCount: UInt64 = 0,
+        unhandledDroppedCount: UInt64 = 0,
+        dnsRepliesWrittenCount: UInt64 = 0,
+        extensionPID: Int32 = 0,
+        statsSequence: UInt64 = 0,
+        providerLifecycleState: String = "idle"
     ) {
         self.isRunning = isRunning
         self.dnsBlockedCount = dnsBlockedCount
@@ -443,6 +467,12 @@ public struct R6X9TunnelStats: Codable, Sendable {
         self.startTunnelCount = startTunnelCount
         self.isFallbackDefault = isFallbackDefault
         self.ipcMessagesHandled = ipcMessagesHandled
+        self.loopbackReflectedCount = loopbackReflectedCount
+        self.unhandledDroppedCount = unhandledDroppedCount
+        self.dnsRepliesWrittenCount = dnsRepliesWrittenCount
+        self.extensionPID = extensionPID
+        self.statsSequence = statsSequence
+        self.providerLifecycleState = providerLifecycleState
     }
 
     public init(from decoder: Decoder) throws {
@@ -461,6 +491,12 @@ public struct R6X9TunnelStats: Codable, Sendable {
         self.startTunnelCount = try container.decodeIfPresent(Int.self, forKey: .startTunnelCount) ?? 0
         self.isFallbackDefault = try container.decodeIfPresent(Bool.self, forKey: .isFallbackDefault) ?? false
         self.ipcMessagesHandled = try container.decodeIfPresent(UInt64.self, forKey: .ipcMessagesHandled) ?? 0
+        self.loopbackReflectedCount = try container.decodeIfPresent(UInt64.self, forKey: .loopbackReflectedCount) ?? 0
+        self.unhandledDroppedCount = try container.decodeIfPresent(UInt64.self, forKey: .unhandledDroppedCount) ?? 0
+        self.dnsRepliesWrittenCount = try container.decodeIfPresent(UInt64.self, forKey: .dnsRepliesWrittenCount) ?? 0
+        self.extensionPID = try container.decodeIfPresent(Int32.self, forKey: .extensionPID) ?? 0
+        self.statsSequence = try container.decodeIfPresent(UInt64.self, forKey: .statsSequence) ?? 0
+        self.providerLifecycleState = try container.decodeIfPresent(String.self, forKey: .providerLifecycleState) ?? "unknown"
     }
 }
 

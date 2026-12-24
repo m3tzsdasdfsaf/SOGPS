@@ -149,10 +149,16 @@ jobs:
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/r6x9.app
 
-          # Ad-hoc embed target entitlements so both .appex and .app Mach-O headers carry
-          # matching com.apple.security.application-groups and packet-tunnel-provider.
-          codesign --force --sign "-" --entitlements r6x9Tunnel/r6x9Tunnel.entitlements --timestamp=none Payload/r6x9.app/PlugIns/r6x9Tunnel.appex
-          codesign --force --sign "-" --entitlements r6x9/r6x9.entitlements --timestamp=none Payload/r6x9.app
+          # Ad-hoc embed target entitlements with stable bundle-identifier designated requirements
+          # (note: macOS codesign short option -r requires a space separator, not -r=).
+          codesign --force --sign "-" -i com.r6x9.app.tunnel -r 'designated => identifier "com.r6x9.app.tunnel"' --entitlements r6x9Tunnel/r6x9Tunnel.entitlements --timestamp=none Payload/r6x9.app/PlugIns/r6x9Tunnel.appex
+          codesign --force --sign "-" -i com.r6x9.app -r 'designated => identifier "com.r6x9.app"' --entitlements r6x9/r6x9.entitlements --timestamp=none Payload/r6x9.app
+
+          echo "--- Designated Requirements & Strict Signature Verification ---"
+          codesign -d -r- Payload/r6x9.app/PlugIns/r6x9Tunnel.appex
+          codesign -d -r- Payload/r6x9.app
+          codesign --verify --strict --verbose=2 Payload/r6x9.app/PlugIns/r6x9Tunnel.appex
+          codesign --verify --deep --strict --verbose=2 Payload/r6x9.app
 
           echo "--- Embedded Entitlements (r6x9Tunnel.appex) ---"
           codesign -d --entitlements :- Payload/r6x9.app/PlugIns/r6x9Tunnel.appex

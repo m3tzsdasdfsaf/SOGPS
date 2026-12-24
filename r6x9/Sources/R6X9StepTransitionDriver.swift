@@ -43,12 +43,24 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
         return Int((Double(stepFractions.count - 1) * stepDurationSeconds).rounded())
     }
 
+    /// Validates that a coordinate has finite latitude (`-90...90`), longitude (`-180...180`), and altitude.
+    public static func isValidCoordinate(_ coord: R6X9Coordinate) -> Bool {
+        coord.latitude.isFinite
+            && coord.longitude.isFinite
+            && coord.altitude.isFinite
+            && (-90.0...90.0).contains(coord.latitude)
+            && (-180.0...180.0).contains(coord.longitude)
+    }
+
     /// Generates the 7 Great-Circle waypoints (`[0.05, 0.12, 0.25, 0.45, 0.70, 0.88, 1.0]`)
     /// with geodesic course (`courseDegrees`) and plausible transit speed (`speedKnots`).
     public static func buildSevenStepWaypoints(
         from origin: R6X9Coordinate,
         to destination: R6X9Coordinate
     ) -> [R6X9AccessoryTarget] {
+        guard isValidCoordinate(origin), isValidCoordinate(destination) else {
+            return []
+        }
         var result: [R6X9AccessoryTarget] = []
         result.reserveCapacity(stepFractions.count)
 
@@ -119,6 +131,26 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
             return (lat1 + (lat2 - lat1) * f, lon1 + (lon2 - lon1) * f)
         }
         let sinOmega = sin(omega)
+        if abs(sinOmega) < 1e-6 {
+            // Near-antipodal endpoints: rotate along a deterministic orthogonal great-circle axis to avoid NaN.
+            var ox = -y1
+            var oy = x1
+            var oz = 0.0
+            let norm = sqrt(ox * ox + oy * oy)
+            if norm < 1e-6 {
+                ox = 0.0
+                oy = -z1
+                oz = y1
+            } else {
+                ox /= norm
+                oy /= norm
+            }
+            let theta = f * omega
+            let x = cos(theta) * x1 + sin(theta) * ox
+            let y = cos(theta) * y1 + sin(theta) * oy
+            let z = cos(theta) * z1 + sin(theta) * oz
+            return (atan2(z, hypot(x, y)) * 180.0 / .pi, atan2(y, x) * 180.0 / .pi)
+        }
         let a = sin((1.0 - f) * omega) / sinOmega
         let b = sin(f * omega) / sinOmega
         let x = a * x1 + b * x2

@@ -71,15 +71,21 @@ public final class R6X9DiscordLogger: @unchecked Sendable {
     // MARK: - Public Logging API
 
     public func log(_ category: R6X9LogCategory, _ message: String, urgent: Bool = false) {
+        let inferredLevel: R6X9LogLevel = (category == .error) ? .error : .info
+        log(category, level: inferredLevel, message, urgent: urgent)
+    }
+
+    public func log(_ category: R6X9LogCategory, level: R6X9LogLevel, _ message: String, urgent: Bool = false) {
         let cleaned = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
 
         queue.async { [weak self] in
             guard let self else { return }
             let stamp = self.timeFormatter.string(from: Date())
-            let line = "[\(stamp)] [\(category.rawValue)] \(cleaned)"
+            let levelTag = level == .info ? "" : " [\(level.rawValue)]"
+            let line = "[\(stamp)] [\(category.rawValue)]\(levelTag) \(cleaned)"
             self.enqueueLineLocked(line)
-            if urgent || self.bufferByteCountLocked() >= 1350 {
+            if urgent || level == .error || self.bufferByteCountLocked() >= 1350 {
                 self.flushLocked()
             }
         }
@@ -93,8 +99,12 @@ public final class R6X9DiscordLogger: @unchecked Sendable {
         }
     }
 
+    public func logWarning(_ context: String, _ message: String, category: R6X9LogCategory = .app, urgent: Bool = false) {
+        log(category, level: .warning, "\(context): \(message)", urgent: urgent)
+    }
+
     public func logError(_ context: String, _ message: String) {
-        log(.error, "\(context): \(message)", urgent: true)
+        log(.error, level: .error, "\(context): \(message)", urgent: true)
     }
 
     /// Returns the last `limit` (default 100) log lines formatted for copying or sharing in Support.
@@ -192,7 +202,7 @@ public final class R6X9DiscordLogger: @unchecked Sendable {
         }
         let stamp = timeFormatter.string(from: now)
         let tunnelStr = latestTunnelUp ? "UP" : "DOWN"
-        let line = "[\(stamp)] [IAP2] NMEA TX: +\(delta) frames (total=\(latestNMEATotal), state=\(latestSessionState), sentences=\(latestActiveSentences), lastTxAge=\(txAgeStr)) | CL_RX: isProducedByAccessory=\(latestAccessoryProduced), Δ=\(distStr), tunnel=\(tunnelStr)"
+        let line = "[\(stamp)] [IAP2] NMEA TX: +\(delta) frames (txAck=\(latestNMEATotal), state=\(latestSessionState), sentences=\(latestActiveSentences), lastTxAge=\(txAgeStr)) | CL_RX: isProducedByAccessory=\(latestAccessoryProduced), Δ=\(distStr), tunnel=\(tunnelStr)"
         enqueueLineLocked(line)
     }
 

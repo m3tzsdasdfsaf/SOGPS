@@ -69,6 +69,10 @@ public final class R6X9TunnelManager: ObservableObject {
     @Published public private(set) var lastError: String?
 
     private static let ipcTimeoutSeconds: TimeInterval = 3.0
+    private static let ipcSteadyPollIntervalSeconds: TimeInterval = 4.0
+    private static let ipcRetryBackoffSchedule: [TimeInterval] = [2.0, 5.0, 12.0, 30.0]
+    private static let maxAutomaticIPCRetries: Int = 4
+    private static let postConnectSettleNanoseconds: UInt64 = 350_000_000
     private static let maxManagerReloadAttempts: Int = 1
     private static let maxInheritedSessionRecycles: Int = 1
 
@@ -77,7 +81,12 @@ public final class R6X9TunnelManager: ObservableObject {
     private var statsTimer: Timer?
     private var postConnectInspectTask: Task<Void, Never>?
     private var postConnectHandshakeTask: Task<Void, Never>?
-    private var isPollingIPC: Bool = false
+    private var isIPCRequestInFlight: Bool = false
+    private var activeIPCGeneration: UInt64 = 0
+    private var nextIPCPollAllowedAt: TimeInterval = 0
+    private var ipcRetryAttempt: Int = 0
+    private var ipcAutoPollingPaused: Bool = false
+    private var loggedAutoPollingPaused: Bool = false
     private var consecutiveIPCNilCount: Int = 0
     private var managerReloadAttempts: Int = 0
     private var inheritedSessionRecycleAttempts: Int = 0
@@ -85,6 +94,7 @@ public final class R6X9TunnelManager: ObservableObject {
     private var inheritedPreExistingConnection: Bool = false
     private var loggedRecoveryExhausted: Bool = false
     private var loggedFirstIPCVerification: Bool = false
+    private var lastStaleAppGroupLogReason: String? = nil
     private var lastProfileReloadForIPCAt: TimeInterval = 0
     private var lastIPCErrorLogAt: TimeInterval = 0
     private var forwardedTunnelLogIDs = Set<UUID>()
@@ -93,6 +103,10 @@ public final class R6X9TunnelManager: ObservableObject {
     private var lastLoggedPacketsRead: UInt64 = 0
     private var lastStatsLogAt: TimeInterval = 0
     private let logger = Logger(subsystem: R6X9Constants.resolvedAppBundleIdentifier, category: "R6X9TunnelManager")
+
+    private var isPollingIPC: Bool {
+        isIPCRequestInFlight
+    }
 
     public var isConnectedOrConnecting: Bool {
         connectionState == .connected || connectionState == .connecting
@@ -140,9 +154,50 @@ public final class R6X9TunnelManager: ObservableObject {
         managerReloadAttempts = 0
         inheritedSessionRecycleAttempts = 0
         loggedRecoveryExhausted = false
+        ipcRetryAttempt = 0
+        ipcAutoPollingPaused = false
+        loggedAutoPollingPaused = false
+        nextIPCPollAllowedAt = 0
+        lastStaleAppGroupLogReason = nil
         if resetHandshakeFlag {
             loggedFirstIPCVerification = false
         }
+    }
+
+    private func advanceIPCBadBackoff() {
+        ipcRetryAttempt += 1
+        let now = ProcessInfo.processInfo.systemUptime
+        if ipcRetryAttempt >= Self.maxAutomaticIPCRetries {
+            ipcAutoPollingPaused = true
+            nextIPCPollAllowedAt = .infinity
+            if !loggedAutoPollingPaused {
+                loggedAutoPollingPaused = true
+                R6X9DiscordLogger.shared.logWarning(
+                    "TunnelIPC",
+                    "IPC automatic polling paused after \(ipcRetryAttempt)/\(Self.maxAutomaticIPCRetries) failed attempts — using fresh App Group telemetry until next session change or manual probeIPC()",
+                    category: .tunnel,
+                    urgent: true
+                )
+            }
+            return
+        }
+        let idx = max(0, min(Self.ipcRetryBackoffSchedule.count - 1, ipcRetryAttempt - 1))
+        nextIPCPollAllowedAt = now + Self.ipcRetryBackoffSchedule[idx]
+    }
+
+    public func buildDiagnosticSummaryLine() -> String {
+        let shared = R6X9SharedDefaults.shared
+        let s = verifiedTunnelStats
+        let extState = s?.providerLifecycleState ?? "unknown"
+        let pktsR = s.map { String($0.packetsRead) } ?? "n/a"
+        let pktsW = s.map { String($0.packetsWritten) } ?? "n/a"
+        let loopCnt = s.map { String($0.loopbackReflectedCount) } ?? "n/a"
+        let dnsBlk = s.map { String($0.dnsBlockedCount) } ?? "n/a"
+        let ipBlk = s.map { String($0.ipBlockedCount) } ?? "n/a"
+        let dnsFwd = s.map { String($0.dnsForwardedCount) } ?? "n/a"
+        let dropCnt = s.map { String($0.unhandledDroppedCount) } ?? "n/a"
+        let ipcCnt = s.map { String($0.ipcMessagesHandled) } ?? "n/a"
+        return "TUNNEL SUMMARY | vpn=\(rawNEVPNStatusLabel) | utun=\(detectedTunnelInterfaceSummary) | appGroup=\(shared.isAppGroupContainerAvailable) | ipc=\(ipcState.rawValue) | dataSrc=\(telemetrySourceLabel) | extState=\(extState) | pktsRead=\(pktsR) | pktsWritten=\(pktsW) | loop=\(loopCnt) | dnsBlk=\(dnsBlk) | ipBlk=\(ipBlk) | dnsFwd=\(dnsFwd) | drop=\(dropCnt) | ipcHandled=\(ipcCnt)"
     }
 
     public func refreshStatus() async {
@@ -213,8 +268,12 @@ public final class R6X9TunnelManager: ObservableObject {
     }
 
     public func stopTunnel() {
+        activeIPCGeneration &+= 1
         postConnectHandshakeTask?.cancel()
         postConnectHandshakeTask = nil
+        postConnectInspectTask?.cancel()
+        postConnectInspectTask = nil
+        isIPCRequestInFlight = false
         manager?.connection.stopVPNTunnel()
         if let status = manager?.connection.status {
             syncState(from: status)
@@ -245,10 +304,7 @@ public final class R6X9TunnelManager: ObservableObject {
     public func clearLogs() {
         R6X9SharedDefaults.shared.tunnelLogs = []
         logs = []
-        if let session = manager?.connection as? NETunnelProviderSession,
-           connectionState == .connected {
-            try? session.sendProviderMessage(Data("CLEAR_LOGS".utf8)) { _ in }
-        }
+        sendControlCommandIfConnected(.clearLogs)
     }
 
     private func loadOrCreateProfile() async {
@@ -363,9 +419,31 @@ public final class R6X9TunnelManager: ObservableObject {
 
     private func persistAndNotifyRules() {
         R6X9SharedDefaults.shared.blockedDomains = blockedDomains
-        if let session = manager?.connection as? NETunnelProviderSession,
-           connectionState == .connected {
-            try? session.sendProviderMessage(Data("RELOAD_RULES".utf8)) { _ in }
+        sendControlCommandIfConnected(.reloadRules)
+    }
+
+    /// Sends versioned IPC control commands (`RELOAD_RULES` / `CLEAR_LOGS`) through the single-flight queue
+    /// only when IPC is healthy; otherwise relies on shared App Group persistence without racing XPC.
+    private func sendControlCommandIfConnected(_ command: R6X9TunnelIPCCommand) {
+        guard ipcHealthy,
+              !isIPCRequestInFlight,
+              let session = manager?.connection as? NETunnelProviderSession,
+              connectionState == .connected,
+              session.status == .connected else {
+            return
+        }
+        let protoID = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier ?? "nil"
+        let request = R6X9TunnelIPCRequest(command: command)
+        let capturedGen = activeIPCGeneration
+        isIPCRequestInFlight = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await self.sendTimedIPCRequest(request, session: session, protoID: protoID, timeoutSeconds: Self.ipcTimeoutSeconds)
+            guard self.activeIPCGeneration == capturedGen else { return }
+            self.isIPCRequestInFlight = false
+            if case .failure(let failure) = outcome {
+                self.logIPCWarningIfNeeded("\(command.rawValue) failed: \(failure.detail)")
+            }
         }
     }
 
@@ -375,9 +453,16 @@ public final class R6X9TunnelManager: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] notification in
-            let notifiedStatus = (notification.object as? NEVPNConnection)?.status
+            let notifiedConn = notification.object as? NEVPNConnection
+            let notifiedStatus = notifiedConn?.status
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                // Ignore status changes belonging to unrelated VPN configurations.
+                if let currentConn = self.manager?.connection,
+                   let notifiedConn,
+                   notifiedConn !== currentConn {
+                    return
+                }
                 self.inspectActiveTunnelInterfaces()
                 let resolvedStatus = self.manager?.connection.status ?? notifiedStatus
                 if let resolvedStatus {
@@ -391,9 +476,13 @@ public final class R6X9TunnelManager: ObservableObject {
                             self.inspectActiveTunnelInterfaces()
                         }
                         if !wasAlreadyConnected {
+                            self.activeIPCGeneration &+= 1
+                            self.resetIPCRecoveryBudget()
                             self.triggerPostConnectHandshake()
                         }
                     } else {
+                        self.activeIPCGeneration &+= 1
+                        self.isIPCRequestInFlight = false
                         self.postConnectInspectTask?.cancel()
                         self.postConnectInspectTask = nil
                         self.postConnectHandshakeTask?.cancel()
@@ -409,19 +498,25 @@ public final class R6X9TunnelManager: ObservableObject {
 
     private func triggerPostConnectHandshake() {
         postConnectHandshakeTask?.cancel()
+        let capturedGen = activeIPCGeneration
         postConnectHandshakeTask = Task { @MainActor [weak self] in
-            guard let self, !Task.isCancelled else { return }
-            await self.performPostConnectIPCHandshake()
+            // Allow neagent / PacketTunnelProvider IPC listener to settle before first XPC probe.
+            try? await Task.sleep(nanoseconds: Self.postConnectSettleNanoseconds)
+            guard !Task.isCancelled, let self, self.activeIPCGeneration == capturedGen else { return }
+            await self.performPostConnectIPCHandshake(expectedGeneration: capturedGen)
         }
     }
 
-    private func performPostConnectIPCHandshake() async {
-        guard let session = manager?.connection as? NETunnelProviderSession,
+    private func performPostConnectIPCHandshake(expectedGeneration: UInt64) async {
+        guard !isIPCRequestInFlight,
+              let session = manager?.connection as? NETunnelProviderSession,
               session.status == .connected else {
-            ipcHealthy = false
-            ipcState = .unavailable
-            telemetrySourceLabel = "IPC_UNAVAILABLE"
-            ipcDiagnosticDetail = "IPC stage \(R6X9TunnelIPCStage.createSession.rawValue) FAILED: session nil or status != 3"
+            if connectionState == .connected && !isIPCRequestInFlight {
+                ipcHealthy = false
+                ipcState = .unavailable
+                ipcDiagnosticDetail = "IPC stage \(R6X9TunnelIPCStage.createSession.rawValue) FAILED: session nil or status != 3"
+                applyFallbackSharedTelemetry()
+            }
             return
         }
         let protoID = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier ?? "nil"
@@ -429,17 +524,22 @@ public final class R6X9TunnelManager: ObservableObject {
             .tunnel,
             "IPC stage \(R6X9TunnelIPCStage.createSession.rawValue) | sessionStatus=\(session.status.rawValue) | protoExtID=\(protoID) | resolvedExtID=\(R6X9Constants.resolvedTunnelBundleIdentifier)"
         )
+        isIPCRequestInFlight = true
         let pingReq = R6X9TunnelIPCRequest(command: .ping)
         let pingOutcome = await sendTimedIPCRequest(pingReq, session: session, protoID: protoID, timeoutSeconds: Self.ipcTimeoutSeconds)
+        guard activeIPCGeneration == expectedGeneration else { return }
+
         switch pingOutcome {
         case .success(let resp):
+            isIPCRequestInFlight = false
+            nextIPCPollAllowedAt = 0
             if let pong = resp.pong, !pong.isEmpty {
                 R6X9DiscordLogger.shared.log(
                     .tunnel,
                     "IPC handshake PING OK | reqID=\(pingReq.requestID.uuidString.prefix(8)) | respID=\(resp.responseID.uuidString.prefix(8)) | \(pong)"
                 )
             }
-            refreshSharedTelemetry()
+            refreshSharedTelemetry(forceIPC: true)
         case .failure(let failure):
             ipcHealthy = false
             ipcState = failure.state
@@ -447,9 +547,43 @@ public final class R6X9TunnelManager: ObservableObject {
             logIPCWarningIfNeeded(failure.detail)
             if failure.rawReplyWasNil {
                 consecutiveIPCNilCount += 1
-                sendOneShotPingDiagnostic(session: session, protoID: protoID)
+                // Run legacy plain-text PING sequentially under the same single-flight lock.
+                await sendLegacyPingProbeSequentially(session: session, expectedGeneration: expectedGeneration)
+                guard activeIPCGeneration == expectedGeneration else { return }
             }
-            refreshSharedTelemetry()
+            isIPCRequestInFlight = false
+            advanceIPCBadBackoff()
+            if failure.rawReplyWasNil {
+                rebindProfileIfNeededAfterIPCFailures(sessionStatus: session.status.rawValue, protoID: protoID)
+            }
+            applyFallbackSharedTelemetry()
+        }
+    }
+
+    private func sendLegacyPingProbeSequentially(session: NETunnelProviderSession, expectedGeneration: UInt64) async {
+        let legacyReply: R6X9TimedIPCReply = await withCheckedContinuation { continuation in
+            let gate = R6X9IPCReplyGate { reply in
+                continuation.resume(returning: reply)
+            }
+            let timeoutWork = DispatchWorkItem { gate.resolve(.timedOut) }
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 2.0, execute: timeoutWork)
+            do {
+                try session.sendProviderMessage(Data("PING".utf8)) { data in
+                    timeoutWork.cancel()
+                    gate.resolve(.data(data))
+                }
+            } catch {
+                timeoutWork.cancel()
+                gate.resolve(.data(nil))
+            }
+        }
+        guard activeIPCGeneration == expectedGeneration else { return }
+        switch legacyReply {
+        case .timedOut:
+            R6X9DiscordLogger.shared.logWarning("IPC LEGACY_PING", "reply=<timeout>", category: .tunnel)
+        case .data(let data):
+            let txt = data.flatMap { String(data: $0, encoding: .utf8) } ?? "<nil>"
+            R6X9DiscordLogger.shared.log(.tunnel, "IPC LEGACY_PING probe | reply=\(txt)")
         }
     }
 
@@ -479,9 +613,10 @@ public final class R6X9TunnelManager: ObservableObject {
             rawNEVPNStatusLabel = "NEVPNStatus.unknown(\(vpnStatus.rawValue))"
         }
         if rawNEVPNStatusLabel != previousLabel {
+            let note = (vpnStatus == .connected) ? " (transport up; IPC & packet flow verified separately)" : ""
             R6X9DiscordLogger.shared.log(
                 .tunnel,
-                "Status changed: \(previousLabel) -> \(rawNEVPNStatusLabel) | state=\(connectionState.rawValue) | ipc=\(ipcState.rawValue) | utun=\(detectedTunnelInterfaceSummary) | extID=\(resolvedExtensionBundleID)"
+                "VPN status -> \(rawNEVPNStatusLabel)\(note) | prev=\(previousLabel) | state=\(connectionState.rawValue) | ipc=\(ipcState.rawValue) | utun=\(detectedTunnelInterfaceSummary) | extID=\(resolvedExtensionBundleID)"
             )
         }
         if refreshTelemetry {
@@ -491,7 +626,7 @@ public final class R6X9TunnelManager: ObservableObject {
 
     private func startStatsPolling() {
         statsTimer?.invalidate()
-        statsTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.inspectActiveTunnelInterfaces()
@@ -699,94 +834,125 @@ public final class R6X9TunnelManager: ObservableObject {
         }
     }
 
-    /// On-demand diagnostic IPC probe (`PING` + `GET_STATS`) using versioned `R6X9TunnelIPCRequest` with timeout.
+    /// On-demand diagnostic IPC probe (`PING` -> `GET_STATS`), resetting paused automatic retries.
     public func probeIPC() {
+        guard !isIPCRequestInFlight else {
+            R6X9DiscordLogger.shared.log(.tunnel, "IPC PROBE skipped: another IPC request is already in flight")
+            return
+        }
         guard let session = manager?.connection as? NETunnelProviderSession else {
             ipcState = .unavailable
             ipcDiagnosticDetail = "IPC stage \(R6X9TunnelIPCStage.createSession.rawValue) FAILED: no NETunnelProviderSession"
-            R6X9DiscordLogger.shared.log(.tunnel, "IPC PROBE: no NETunnelProviderSession")
+            R6X9DiscordLogger.shared.logWarning("IPC PROBE", "no NETunnelProviderSession", category: .tunnel)
             return
         }
+        ipcRetryAttempt = 0
+        ipcAutoPollingPaused = false
+        loggedAutoPollingPaused = false
+        nextIPCPollAllowedAt = 0
+
+        let capturedGen = activeIPCGeneration
         let protoID = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier ?? "nil"
         let request = R6X9TunnelIPCRequest(command: .ping)
+        isIPCRequestInFlight = true
         Task { @MainActor [weak self] in
             guard let self else { return }
             let outcome = await self.sendTimedIPCRequest(request, session: session, protoID: protoID, timeoutSeconds: Self.ipcTimeoutSeconds)
+            guard self.activeIPCGeneration == capturedGen else { return }
             switch outcome {
             case .success(let resp):
+                self.isIPCRequestInFlight = false
                 R6X9DiscordLogger.shared.log(
                     .tunnel,
                     "IPC PROBE PING OK | status=\(session.status.rawValue) | protoExtID=\(protoID) | reqID=\(request.requestID.uuidString.prefix(8)) | respID=\(resp.responseID.uuidString.prefix(8)) | reply=\(resp.pong ?? "ok")"
                 )
+                self.refreshSharedTelemetry(forceIPC: true)
             case .failure(let failure):
-                R6X9DiscordLogger.shared.log(
-                    .tunnel,
-                    "IPC PROBE PING FAIL [\(failure.state.rawValue)] | \(failure.detail)"
+                R6X9DiscordLogger.shared.logWarning(
+                    "IPC PROBE PING FAIL",
+                    "[\(failure.state.rawValue)] \(failure.detail)",
+                    category: .tunnel
                 )
                 if failure.rawReplyWasNil {
-                    self.sendOneShotPingDiagnostic(session: session, protoID: protoID)
+                    await self.sendLegacyPingProbeSequentially(session: session, expectedGeneration: capturedGen)
+                    guard self.activeIPCGeneration == capturedGen else { return }
                 }
+                self.isIPCRequestInFlight = false
+                self.advanceIPCBadBackoff()
+                self.applyFallbackSharedTelemetry()
             }
-            self.refreshSharedTelemetry()
         }
     }
 
-    private func refreshSharedTelemetry() {
-        // Primary: live versioned JSON IPC directly from `r6x9Tunnel` over `NETunnelProviderSession.sendProviderMessage`.
+    private func refreshSharedTelemetry(forceIPC: Bool = false) {
+        // Primary: single-flight versioned JSON IPC from `r6x9Tunnel` over `NETunnelProviderSession.sendProviderMessage`.
         if let session = manager?.connection as? NETunnelProviderSession,
            connectionState == .connected,
            session.status == .connected {
-            guard !isPollingIPC else { return }
-            isPollingIPC = true
-            let protoID = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier ?? "nil"
-            let request = R6X9TunnelIPCRequest(command: .getStats)
+            let now = ProcessInfo.processInfo.systemUptime
+            let maySendIPC = forceIPC || (!ipcAutoPollingPaused && now >= nextIPCPollAllowedAt)
+            if maySendIPC && !isIPCRequestInFlight {
+                isIPCRequestInFlight = true
+                let capturedGen = activeIPCGeneration
+                let protoID = (manager?.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier ?? "nil"
+                let request = R6X9TunnelIPCRequest(command: .getStats)
 
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                let outcome = await self.sendTimedIPCRequest(
-                    request,
-                    session: session,
-                    protoID: protoID,
-                    timeoutSeconds: Self.ipcTimeoutSeconds,
-                    requireSnapshot: true
-                )
-                self.isPollingIPC = false
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let outcome = await self.sendTimedIPCRequest(
+                        request,
+                        session: session,
+                        protoID: protoID,
+                        timeoutSeconds: Self.ipcTimeoutSeconds,
+                        requireSnapshot: true
+                    )
+                    guard self.activeIPCGeneration == capturedGen else { return }
+                    self.isIPCRequestInFlight = false
 
-                switch outcome {
-                case .success(let resp):
-                    if let decoded = resp.snapshot {
-                        self.ipcHealthy = true
-                        self.ipcState = .connected
-                        self.lastExtensionPID = decoded.extensionPID
-                        self.resetIPCRecoveryBudget(resetHandshakeFlag: false)
-                        self.loggedFirstIPCVerification = true
-                        self.telemetrySourceLabel = "IPC"
-                        let extGroup = decoded.extensionAppGroupID ?? "none"
-                        self.ipcDiagnosticDetail = "OK (v\(decoded.schemaVersion), pid=\(decoded.extensionPID), ext=\(decoded.extensionBundleID), extAppGroup=\(decoded.extensionAppGroupAvailable), group=\(extGroup))"
-                        self.verifiedTunnelStats = decoded.stats
-                        self.stats = decoded.stats
-                        self.logs = decoded.logs
-                        self.forwardTunnelExtensionLogsToAppLogger(stats: decoded.stats, entries: decoded.logs)
-                    } else {
+                    switch outcome {
+                    case .success(let resp):
+                        if let decoded = resp.snapshot {
+                            self.ipcHealthy = true
+                            self.ipcState = .connected
+                            self.lastExtensionPID = decoded.extensionPID
+                            self.resetIPCRecoveryBudget(resetHandshakeFlag: false)
+                            self.nextIPCPollAllowedAt = ProcessInfo.processInfo.systemUptime + Self.ipcSteadyPollIntervalSeconds
+                            self.loggedFirstIPCVerification = true
+                            self.telemetrySourceLabel = "IPC"
+                            let extGroup = decoded.extensionAppGroupID ?? "none"
+                            self.ipcDiagnosticDetail = "OK (v\(decoded.schemaVersion), pid=\(decoded.extensionPID), ext=\(decoded.extensionBundleID), extAppGroup=\(decoded.extensionAppGroupAvailable), group=\(extGroup))"
+                            self.verifiedTunnelStats = decoded.stats
+                            self.stats = decoded.stats
+                            self.logs = decoded.logs
+                            self.forwardTunnelExtensionLogsToAppLogger(stats: decoded.stats, entries: decoded.logs)
+                        } else {
+                            self.ipcHealthy = false
+                            self.ipcState = .validationError
+                            self.ipcDiagnosticDetail = "GET_STATS validated OK without snapshot"
+                            self.advanceIPCBadBackoff()
+                            self.logIPCWarningIfNeeded(self.ipcDiagnosticDetail)
+                            self.applyFallbackSharedTelemetry()
+                        }
+                    case .failure(let failure):
                         self.ipcHealthy = false
-                        self.ipcState = .validationError
-                        self.ipcDiagnosticDetail = "GET_STATS validated OK without snapshot"
-                        self.logIPCWarningIfNeeded(self.ipcDiagnosticDetail)
+                        self.ipcState = failure.state
+                        self.ipcDiagnosticDetail = failure.detail
+                        self.advanceIPCBadBackoff()
+                        self.logIPCWarningIfNeeded(failure.detail)
+                        if failure.rawReplyWasNil {
+                            self.consecutiveIPCNilCount += 1
+                            self.rebindProfileIfNeededAfterIPCFailures(sessionStatus: session.status.rawValue, protoID: protoID)
+                        }
                         self.applyFallbackSharedTelemetry()
                     }
-                case .failure(let failure):
-                    self.ipcHealthy = false
-                    self.ipcState = failure.state
-                    self.ipcDiagnosticDetail = failure.detail
-                    self.logIPCWarningIfNeeded(failure.detail)
-                    if failure.rawReplyWasNil {
-                        self.consecutiveIPCNilCount += 1
-                        self.sendOneShotPingDiagnostic(session: session, protoID: protoID)
-                        self.rebindProfileIfNeededAfterIPCFailures(sessionStatus: session.status.rawValue, protoID: protoID)
-                    }
-                    self.applyFallbackSharedTelemetry()
                 }
+                return
             }
+            if isIPCRequestInFlight {
+                return
+            }
+            // Backoff or paused: refresh fresh App Group fallback without spamming XPC.
+            applyFallbackSharedTelemetry()
             return
         } else {
             ipcHealthy = false
@@ -906,7 +1072,9 @@ public final class R6X9TunnelManager: ObservableObject {
     }
 
     private func applyFallbackSharedTelemetry() {
-        if let sharedStats = R6X9SharedDefaults.shared.verifiedSharedTunnelStats {
+        let evaluation = R6X9SharedDefaults.shared.evaluateSharedTunnelStatsFreshness()
+        if let sharedStats = evaluation.stats {
+            lastStaleAppGroupLogReason = nil
             let sharedLogs = R6X9SharedDefaults.shared.verifiedSharedTunnelLogs
             telemetrySourceLabel = "APP_GROUP"
             verifiedTunnelStats = sharedStats
@@ -914,7 +1082,19 @@ public final class R6X9TunnelManager: ObservableObject {
             logs = sharedLogs
             forwardTunnelExtensionLogsToAppLogger(stats: sharedStats, entries: sharedLogs)
         } else {
-            // Never present placeholder zeros as real tunnel statistics.
+            if connectionState == .connected,
+               let reason = evaluation.rejectionReason,
+               reason != "empty_or_fallback_default",
+               reason != "app_group_unavailable",
+               reason != lastStaleAppGroupLogReason {
+                lastStaleAppGroupLogReason = reason
+                R6X9DiscordLogger.shared.logWarning(
+                    "AppGroup",
+                    "Rejected shared tunnel stats (\(reason)) — not treating stale/stopped data as live",
+                    category: .tunnel
+                )
+            }
+            // Never present placeholder zeros or stale stopped counts as real tunnel statistics.
             telemetrySourceLabel = connectionState == .connected ? "IPC_UNAVAILABLE" : "IDLE"
             verifiedTunnelStats = nil
             stats = R6X9TunnelStats(isFallbackDefault: true)
@@ -927,7 +1107,7 @@ public final class R6X9TunnelManager: ObservableObject {
         let now = ProcessInfo.processInfo.systemUptime
         guard (now - lastIPCErrorLogAt) >= 30.0 else { return }
         lastIPCErrorLogAt = now
-        R6X9DiscordLogger.shared.log(.tunnel, "IPC WARNING [\(ipcState.rawValue)]: \(message)")
+        R6X9DiscordLogger.shared.log(.tunnel, level: .warning, "IPC WARNING [\(ipcState.rawValue)]: \(message)")
     }
 
     /// Mirrors `r6x9Tunnel` extension entries into the main app's `R6X9DiscordLogger`.
@@ -950,6 +1130,7 @@ public final class R6X9TunnelManager: ObservableObject {
                 lastStatsLogAt = now
                 R6X9DiscordLogger.shared.log(
                     .tunnel,
+                    level: .warning,
                     "Tunnel IPC: IPC_UNAVAILABLE | utun=\(detectedTunnelInterfaceSummary) | vpnStatus=\(rawNEVPNStatusLabel) | appGroupAvailable=\(R6X9SharedDefaults.shared.isAppGroupContainerAvailable) | reason=\(ipcDiagnosticDetail)"
                 )
             }
@@ -966,8 +1147,9 @@ public final class R6X9TunnelManager: ObservableObject {
             lastStatsLogAt = now
             R6X9DiscordLogger.shared.log(
                 .tunnel,
-                "Tunnel stats | utun=\(detectedTunnelInterfaceSummary) | vpnStatus=\(rawNEVPNStatusLabel) | ipc=\(ipcState.rawValue) | dataSrc=\(telemetrySourceLabel) | readLoop=\(stats.readLoopActive) (iters=\(stats.readLoopIterations)) | pktsRead=\(stats.packetsRead) | pktsWritten=\(stats.packetsWritten) | dnsBlocked=\(stats.dnsBlockedCount) | ipBlocked=\(stats.ipBlockedCount) | dnsFwd=\(stats.dnsForwardedCount) | ipcHandled=\(stats.ipcMessagesHandled) | cachedIPs=\(stats.resolvedBlockedIPCount)"
+                "Tunnel stats | utun=\(detectedTunnelInterfaceSummary) | vpnStatus=\(rawNEVPNStatusLabel) | ipc=\(ipcState.rawValue) | dataSrc=\(telemetrySourceLabel) | extState=\(stats.providerLifecycleState) | seq=\(stats.statsSequence) | readLoop=\(stats.readLoopActive) (iters=\(stats.readLoopIterations)) | pktsRead=\(stats.packetsRead) | pktsWritten=\(stats.packetsWritten) | loop=\(stats.loopbackReflectedCount) | dnsBlocked=\(stats.dnsBlockedCount) | ipBlocked=\(stats.ipBlockedCount) | dnsFwd=\(stats.dnsForwardedCount) | dnsReplies=\(stats.dnsRepliesWrittenCount) | drop=\(stats.unhandledDroppedCount) | ipcHandled=\(stats.ipcMessagesHandled) | cachedIPs=\(stats.resolvedBlockedIPCount)"
             )
+            R6X9DiscordLogger.shared.log(.tunnel, buildDiagnosticSummaryLine())
         }
     }
 }
