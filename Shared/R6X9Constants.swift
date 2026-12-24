@@ -10,28 +10,91 @@ public enum R6X9Constants {
     public static let tunnelBundleIdentifier = "com.r6x9.app.tunnel"
     public static let appGroupIdentifier = "group.com.r6x9.shared"
 
-    /// Dynamically resolves the active app bundle identifier (supports UDID re-signing stores
-    /// that rewrite CFBundleIdentifier at install time).
-    public static var resolvedAppBundleIdentifier: String {
-        Bundle.main.bundleIdentifier ?? appBundleIdentifier
+    /// True when executing inside an `.appex` Network Extension bundle (e.g., `r6x9Tunnel.appex`).
+    public static var isRunningInAppExtension: Bool {
+        Bundle.main.bundleURL.pathExtension.lowercased() == "appex"
     }
 
-    /// Dynamically resolves the embedded `r6x9Tunnel.appex` bundle identifier from `PlugIns/`,
-    /// falling back to `<appBundleID>.tunnel`. Fixes tunnel profile mismatches after UDID re-signing.
-    public static var resolvedTunnelBundleIdentifier: String {
-        if let plugInsURL = Bundle.main.builtInPlugInsURL,
-           let items = try? FileManager.default.contentsOfDirectory(
-               at: plugInsURL,
-               includingPropertiesForKeys: nil,
-               options: [.skipsHiddenFiles]
-           ) {
-            for item in items where item.pathExtension.lowercased() == "appex" {
-                if let extBundle = Bundle(url: item),
-                   let extID = extBundle.bundleIdentifier,
-                   !extID.isEmpty {
-                    return extID
-                }
+    /// Raw bundle identifier of the current process (`.app` when in main app, `.appex` when in extension).
+    public static var currentProcessBundleIdentifier: String {
+        if let bid = Bundle.main.bundleIdentifier, !bid.isEmpty {
+            return bid
+        }
+        return isRunningInAppExtension ? tunnelBundleIdentifier : appBundleIdentifier
+    }
+
+    /// URL of the parent host `.app` bundle (both from the main app and from inside `PlugIns/*.appex`).
+    public static var hostAppBundleURL: URL? {
+        if !isRunningInAppExtension {
+            return Bundle.main.bundleURL
+        }
+        let parent = Bundle.main.bundleURL
+            .deletingLastPathComponent() // PlugIns
+            .deletingLastPathComponent() // *.app
+        return parent.pathExtension.lowercased() == "app" ? parent : nil
+    }
+
+    /// URL of the embedded packet-tunnel `.appex` bundle (scans `PlugIns/` from main app, or returns `Bundle.main.bundleURL` inside `.appex`).
+    public static var embeddedTunnelBundleURL: URL? {
+        if isRunningInAppExtension {
+            return Bundle.main.bundleURL
+        }
+        guard let plugInsURL = Bundle.main.builtInPlugInsURL,
+              let items = try? FileManager.default.contentsOfDirectory(
+                  at: plugInsURL,
+                  includingPropertiesForKeys: nil,
+                  options: [.skipsHiddenFiles]
+              ) else {
+            return nil
+        }
+        let appexItems = items.filter { $0.pathExtension.lowercased() == "appex" }
+        // Prefer the bundle explicitly registered as a packet-tunnel provider.
+        for item in appexItems {
+            if let extBundle = Bundle(url: item),
+               let nsExt = extBundle.infoDictionary?["NSExtension"] as? [String: Any],
+               (nsExt["NSExtensionPointIdentifier"] as? String) == "com.apple.networkextension.packet-tunnel" {
+                return item
             }
+        }
+        return appexItems.first
+    }
+
+    /// Dynamically resolves the host app bundle identifier identically in BOTH the main app
+    /// and the embedded `r6x9Tunnel.appex` extension (supports re-signed bundle identifiers).
+    public static var resolvedAppBundleIdentifier: String {
+        if !isRunningInAppExtension {
+            if let bid = Bundle.main.bundleIdentifier, !bid.isEmpty {
+                return bid
+            }
+            return appBundleIdentifier
+        }
+        if let hostURL = hostAppBundleURL,
+           let hostBundle = Bundle(url: hostURL),
+           let hostID = hostBundle.bundleIdentifier,
+           !hostID.isEmpty {
+            return hostID
+        }
+        if let extID = Bundle.main.bundleIdentifier, !extID.isEmpty,
+           let lastDot = extID.lastIndex(of: ".") {
+            let stripped = String(extID[..<lastDot])
+            if !stripped.isEmpty {
+                return stripped
+            }
+        }
+        return appBundleIdentifier
+    }
+
+    /// Dynamically resolves the embedded `r6x9Tunnel.appex` bundle identifier from `PlugIns/`
+    /// (or returns `Bundle.main.bundleIdentifier` when executing inside the extension).
+    public static var resolvedTunnelBundleIdentifier: String {
+        if isRunningInAppExtension {
+            return Bundle.main.bundleIdentifier ?? "\(resolvedAppBundleIdentifier).tunnel"
+        }
+        if let extURL = embeddedTunnelBundleURL,
+           let extBundle = Bundle(url: extURL),
+           let extID = extBundle.bundleIdentifier,
+           !extID.isEmpty {
+            return extID
         }
         return "\(resolvedAppBundleIdentifier).tunnel"
     }

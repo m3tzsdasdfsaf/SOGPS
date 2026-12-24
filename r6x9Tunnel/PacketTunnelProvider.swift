@@ -59,9 +59,25 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var startTunnelCount: Int = 0
     private var tunnelStartedAt: TimeInterval = 0
     private var lastStartError: String? = nil
+    private let extensionPID: Int32 = getpid()
     private var ipcMessagesHandled: UInt64 = 0
+    private var lastIPCCommand: String? = nil
+    private var lastIPCMessageAt: Date? = nil
     private var isStopping: Bool = false
     private var loggedLoopbackHandshake: Bool = false
+
+    public override init() {
+        super.init()
+        let extID = Bundle.main.bundleIdentifier ?? R6X9Constants.tunnelBundleIdentifier
+        let hostID = R6X9Constants.resolvedAppBundleIdentifier
+        let agDiag = R6X9SharedDefaults.shared.appGroupDiagnosticSummary
+        let entry = R6X9TunnelLogEntry(
+            action: "EXTENSION_INIT",
+            target: "pid=\(extensionPID) | ext=\(extID) | host=\(hostID) | appGroup=\(agDiag)"
+        )
+        inMemoryLogs.insert(entry, at: 0)
+        logger.notice("EXTENSION_INIT pid=\(self.extensionPID) ext=\(extID, privacy: .public) host=\(hostID, privacy: .public) appGroup=\(agDiag, privacy: .public)")
+    }
 
     private func isTunnelStopping() -> Bool {
         statsLock.lock()
@@ -82,14 +98,26 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         readLoopActive = false
         readLoopIterations = 0
         startTunnelCount += 1
+        let attempt = startTunnelCount
         tunnelStartedAt = ProcessInfo.processInfo.systemUptime
         lastStartError = nil
         ipcMessagesHandled = 0
+        lastIPCCommand = nil
+        lastIPCMessageAt = nil
         packetsRead = 0
         packetsWritten = 0
         lastPacketAt = nil
         lastUpstreamResetAt = 0
         statsLock.unlock()
+
+        let extID = Bundle.main.bundleIdentifier ?? R6X9Constants.tunnelBundleIdentifier
+        let agOK = R6X9SharedDefaults.shared.isAppGroupContainerAvailable
+        let agID = R6X9SharedDefaults.shared.resolvedAppGroupIdentifier ?? "none"
+        appendLog(
+            action: "EXTENSION_START_BEGIN",
+            target: "attempt=\(attempt) | pid=\(extensionPID) | ext=\(extID) | appGroupAvailable=\(agOK) | group=\(agID)"
+        )
+        logger.notice("EXTENSION_START_BEGIN attempt=\(attempt) pid=\(self.extensionPID) ext=\(extID, privacy: .public) appGroupAvailable=\(agOK) group=\(agID, privacy: .public)")
 
         let domains = R6X9SharedDefaults.shared.blockedDomains
         matcher.updatePatterns(domains)
@@ -123,6 +151,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     self.readLoopActive = false
                     self.statsLock.unlock()
                     self.publishStats(isRunning: false)
+                    self.appendLog(action: "EXTENSION_START_FAILED", target: "pid=\(self.extensionPID) | err=\(error.localizedDescription)")
                     self.logger.error("setTunnelNetworkSettings failed: \(error.localizedDescription)")
                     R6X9DiscordLogger.shared.logError("PacketTunnelProvider.setTunnelNetworkSettings", error.localizedDescription)
                     completionHandler(error)
@@ -137,11 +166,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let activeUtun = self.detectLocalTunnelInterface()
                 self.appendLog(
                     action: "TUNNEL UP",
-                    target: "\(activeUtun) | v4=\(resolved.ips.count) v6=\(resolved.ipv6s.count)"
+                    target: "\(activeUtun) | pid=\(self.extensionPID) | appGroup=\(R6X9SharedDefaults.shared.isAppGroupContainerAvailable) | v4=\(resolved.ips.count) v6=\(resolved.ipv6s.count)"
                 )
                 R6X9DiscordLogger.shared.log(
                     .tunnel,
-                    "PacketTunnelProvider UP | \(activeUtun) | dns=\(R6X9Constants.tunnelVirtualDNSIP) | blockedV4=\(resolved.ips.count) blockedV6=\(resolved.ipv6s.count)",
+                    "PacketTunnelProvider UP | pid=\(self.extensionPID) | \(activeUtun) | dns=\(R6X9Constants.tunnelVirtualDNSIP) | appGroup=\(R6X9SharedDefaults.shared.isAppGroupContainerAvailable) | blockedV4=\(resolved.ips.count) blockedV6=\(resolved.ipv6s.count)",
                     urgent: true
                 )
 
@@ -151,6 +180,17 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    public override func sleep(completionHandler: @escaping () -> Void) {
+        appendLog(action: "EXTENSION_SLEEP", target: "pid=\(extensionPID)")
+        logger.notice("EXTENSION_SLEEP pid=\(self.extensionPID)")
+        completionHandler()
+    }
+
+    public override func wake() {
+        appendLog(action: "EXTENSION_WAKE", target: "pid=\(extensionPID)")
+        logger.notice("EXTENSION_WAKE pid=\(self.extensionPID)")
+    }
+
     public override func stopTunnel(
         with reason: NEProviderStopReason,
         completionHandler: @escaping () -> Void
@@ -158,6 +198,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         statsLock.lock()
         isStopping = true
         readLoopActive = false
+        let handled = ipcMessagesHandled
+        let pktsR = packetsRead
+        let pktsW = packetsWritten
         statsLock.unlock()
 
         upstreamDNSSession?.cancel()
@@ -167,10 +210,41 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         pendingDNSQueries.removeAll()
         pendingLock.unlock()
 
+        let reasonName = Self.stopReasonName(reason)
         publishStats(isRunning: false)
-        appendLog(action: "TUNNEL DOWN", target: "Reason \(reason.rawValue)")
-        R6X9DiscordLogger.shared.log(.tunnel, "PacketTunnelProvider DOWN | reason=\(reason.rawValue)", urgent: true)
+        appendLog(
+            action: "TUNNEL DOWN",
+            target: "pid=\(extensionPID) | reason=\(reasonName)(\(reason.rawValue)) | ipcHandled=\(handled) | pktsRead=\(pktsR) | pktsWritten=\(pktsW)"
+        )
+        R6X9DiscordLogger.shared.log(
+            .tunnel,
+            "PacketTunnelProvider DOWN | pid=\(extensionPID) | reason=\(reasonName)(\(reason.rawValue)) | ipcHandled=\(handled) | pktsRead=\(pktsR) | pktsWritten=\(pktsW)",
+            urgent: true
+        )
         completionHandler()
+    }
+
+    private static func stopReasonName(_ reason: NEProviderStopReason) -> String {
+        switch reason {
+        case .none: return "none"
+        case .userInitiated: return "userInitiated"
+        case .providerFailed: return "providerFailed"
+        case .noNetworkAvailable: return "noNetworkAvailable"
+        case .unrecoverableNetworkChange: return "unrecoverableNetworkChange"
+        case .providerDisabled: return "providerDisabled"
+        case .authenticationCanceled: return "authenticationCanceled"
+        case .configurationFailed: return "configurationFailed"
+        case .idleTimeout: return "idleTimeout"
+        case .configurationDisabled: return "configurationDisabled"
+        case .configurationRemoved: return "configurationRemoved"
+        case .superceded: return "superceded"
+        case .userLogout: return "userLogout"
+        case .userSwitch: return "userSwitch"
+        case .connectionFailed: return "connectionFailed"
+        case .sleep: return "sleep"
+        case .appUpdate: return "appUpdate"
+        @unknown default: return "unknown"
+        }
     }
 
     private var inMemoryLogs: [R6X9TunnelLogEntry] = []
@@ -179,63 +253,115 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         statsLock.lock()
         ipcMessagesHandled &+= 1
         let handledCount = ipcMessagesHandled
+        lastIPCMessageAt = Date()
         statsLock.unlock()
 
         guard !messageData.isEmpty else {
+            appendLog(action: "IPC RECV ERR", target: "Empty payload (0B)")
             completionHandler?(encodeIPCResponse(R6X9TunnelIPCResponse(
                 version: 2,
                 messageID: UUID(),
+                responseID: UUID(),
                 ok: false,
                 errorDetail: "Empty IPC message payload"
             )))
             return
         }
 
-        // 1. Primary: Versioned JSON R6X9TunnelIPCRequest (correlated via messageID)
-        if let request = try? R6X9TunnelIPCSnapshot.makeDecoder().decode(R6X9TunnelIPCRequest.self, from: messageData) {
-            let response: R6X9TunnelIPCResponse
-            switch request.command {
-            case .ping:
-                response = R6X9TunnelIPCResponse(
-                    version: 2,
-                    messageID: request.messageID,
-                    ok: true,
-                    pong: buildPongString(handledCount: handledCount)
-                )
-            case .getStats:
-                let env = buildIPCSnapshotEnvelope()
-                response = R6X9TunnelIPCResponse(
-                    version: 2,
-                    messageID: request.messageID,
-                    ok: true,
-                    snapshot: env
-                )
-            case .clearLogs:
+        // 1. Primary: Versioned JSON R6X9TunnelIPCRequest (correlated via requestID/messageID + responseID)
+        if messageData.first == 0x7B { // '{'
+            do {
+                let request = try R6X9TunnelIPCSnapshot.makeDecoder().decode(R6X9TunnelIPCRequest.self, from: messageData)
                 statsLock.lock()
-                inMemoryLogs.removeAll()
+                lastIPCCommand = request.command.rawValue
                 statsLock.unlock()
-                R6X9SharedDefaults.shared.tunnelLogs = []
-                response = R6X9TunnelIPCResponse(version: 2, messageID: request.messageID, ok: true)
-            case .reloadRules:
-                reloadDomainRulesAsync()
-                response = R6X9TunnelIPCResponse(version: 2, messageID: request.messageID, ok: true)
+
+                if handledCount == 1 {
+                    appendLog(
+                        action: "IPC VERIFIED",
+                        target: "cmd=\(request.command.rawValue) | reqID=\(request.requestID.uuidString.prefix(8)) | pid=\(extensionPID)"
+                    )
+                    logger.notice("IPC VERIFIED cmd=\(request.command.rawValue, privacy: .public) reqID=\(request.requestID.uuidString, privacy: .public) pid=\(self.extensionPID)")
+                }
+
+                let response: R6X9TunnelIPCResponse
+                switch request.command {
+                case .ping:
+                    response = R6X9TunnelIPCResponse(
+                        version: 2,
+                        messageID: request.messageID,
+                        responseID: UUID(),
+                        command: .ping,
+                        ok: true,
+                        pong: buildPongString(handledCount: handledCount)
+                    )
+                case .getStats:
+                    let env = buildIPCSnapshotEnvelope()
+                    response = R6X9TunnelIPCResponse(
+                        version: 2,
+                        messageID: request.messageID,
+                        responseID: UUID(),
+                        command: .getStats,
+                        ok: true,
+                        snapshot: env
+                    )
+                case .clearLogs:
+                    statsLock.lock()
+                    inMemoryLogs.removeAll()
+                    statsLock.unlock()
+                    R6X9SharedDefaults.shared.tunnelLogs = []
+                    response = R6X9TunnelIPCResponse(
+                        version: 2,
+                        messageID: request.messageID,
+                        responseID: UUID(),
+                        command: .clearLogs,
+                        ok: true
+                    )
+                case .reloadRules:
+                    reloadDomainRulesAsync()
+                    response = R6X9TunnelIPCResponse(
+                        version: 2,
+                        messageID: request.messageID,
+                        responseID: UUID(),
+                        command: .reloadRules,
+                        ok: true
+                    )
+                }
+                completionHandler?(encodeIPCResponse(response))
+                return
+            } catch {
+                let errDetail = "Request JSON decode error: \(error.localizedDescription)"
+                let preview = String(decoding: messageData.prefix(120), as: UTF8.self)
+                logger.error("handleAppMessage decode failed (\(messageData.count)B): \(errDetail, privacy: .public) | preview=\(preview, privacy: .public)")
+                appendLog(action: "IPC DECODE ERR", target: "\(messageData.count)B | \(errDetail)")
+                completionHandler?(encodeIPCResponse(R6X9TunnelIPCResponse(
+                    version: 2,
+                    messageID: UUID(),
+                    responseID: UUID(),
+                    ok: false,
+                    errorDetail: errDetail
+                )))
+                return
             }
-            completionHandler?(encodeIPCResponse(response))
-            return
         }
 
         // 2. Legacy plain-text UTF-8 command compatibility
         guard let rawCommand = String(data: messageData, encoding: .utf8) else {
             logger.error("handleAppMessage received undecodable payload (\(messageData.count)B)")
+            appendLog(action: "IPC DECODE ERR", target: "Non-UTF8 payload (\(messageData.count)B)")
             completionHandler?(encodeIPCResponse(R6X9TunnelIPCResponse(
                 version: 2,
                 messageID: UUID(),
+                responseID: UUID(),
                 ok: false,
                 errorDetail: "Undecodable IPC message (\(messageData.count)B)"
             )))
             return
         }
         let command = rawCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        statsLock.lock()
+        lastIPCCommand = "LEGACY:\(command)"
+        statsLock.unlock()
 
         if command == "PING" {
             completionHandler?(Data(buildPongString(handledCount: handledCount).utf8))
@@ -265,6 +391,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         completionHandler?(encodeIPCResponse(R6X9TunnelIPCResponse(
             version: 2,
             messageID: UUID(),
+            responseID: UUID(),
             ok: false,
             errorDetail: "Unknown IPC command: \(command)"
         )))
@@ -278,7 +405,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         statsLock.unlock()
         let extID = Bundle.main.bundleIdentifier ?? R6X9Constants.tunnelBundleIdentifier
         let appGroupOK = R6X9SharedDefaults.shared.isAppGroupContainerAvailable
-        return "PONG|ext=\(extID)|appGroup=\(appGroupOK)|readLoop=\(active)|iters=\(iters)|pkts=\(pkts)|ipcHandled=\(handledCount)"
+        let groupID = R6X9SharedDefaults.shared.resolvedAppGroupIdentifier ?? "none"
+        return "PONG|pid=\(extensionPID)|ext=\(extID)|appGroup=\(appGroupOK)|group=\(groupID)|readLoop=\(active)|iters=\(iters)|pkts=\(pkts)|ipcHandled=\(handledCount)"
     }
 
     private func reloadDomainRulesAsync() {
@@ -301,6 +429,8 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             let fallback = R6X9TunnelIPCResponse(
                 version: 2,
                 messageID: response.messageID,
+                responseID: UUID(),
+                command: response.command,
                 ok: false,
                 errorDetail: "encode_error: \(error.localizedDescription)"
             )
@@ -330,9 +460,12 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         let uptime = tunnelStartedAt > 0 ? max(0.0, nowUptime - tunnelStartedAt) : 0.0
         let errCopy = lastStartError
         let logsCopy = Array(inMemoryLogs.prefix(60))
+        let lastCmdCopy = lastIPCCommand
+        let lastMsgAtCopy = lastIPCMessageAt
         statsLock.unlock()
 
         let extID = Bundle.main.bundleIdentifier ?? R6X9Constants.tunnelBundleIdentifier
+        let shared = R6X9SharedDefaults.shared
         return R6X9TunnelIPCSnapshot(
             schemaVersion: 2,
             stats: snapshot,
@@ -340,7 +473,13 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             extensionBundleID: extID,
             uptimeSeconds: uptime,
             lastStartError: errCopy,
-            extensionAppGroupAvailable: R6X9SharedDefaults.shared.isAppGroupContainerAvailable
+            extensionAppGroupAvailable: shared.isAppGroupContainerAvailable,
+            extensionPID: extensionPID,
+            extensionAppGroupID: shared.resolvedAppGroupIdentifier,
+            extensionSignedAppGroups: shared.entitlementReport.currentSignedAppGroups,
+            extensionAppGroupDiagnostic: shared.appGroupDiagnosticSummary,
+            lastIPCCommand: lastCmdCopy,
+            lastIPCMessageAt: lastMsgAtCopy
         )
     }
 
@@ -357,7 +496,13 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 extensionBundleID: envelope.extensionBundleID,
                 uptimeSeconds: envelope.uptimeSeconds,
                 lastStartError: "encode_error: \(error.localizedDescription)",
-                extensionAppGroupAvailable: envelope.extensionAppGroupAvailable
+                extensionAppGroupAvailable: envelope.extensionAppGroupAvailable,
+                extensionPID: envelope.extensionPID,
+                extensionAppGroupID: envelope.extensionAppGroupID,
+                extensionSignedAppGroups: envelope.extensionSignedAppGroups,
+                extensionAppGroupDiagnostic: envelope.extensionAppGroupDiagnostic,
+                lastIPCCommand: envelope.lastIPCCommand,
+                lastIPCMessageAt: envelope.lastIPCMessageAt
             )
             return try? R6X9TunnelIPCSnapshot.makeEncoder().encode(minimal)
         }

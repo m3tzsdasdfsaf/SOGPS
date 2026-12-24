@@ -473,6 +473,12 @@ public struct R6X9TunnelIPCSnapshot: Codable, Sendable {
     public let uptimeSeconds: Double
     public let lastStartError: String?
     public let extensionAppGroupAvailable: Bool
+    public let extensionPID: Int32
+    public let extensionAppGroupID: String?
+    public let extensionSignedAppGroups: [String]
+    public let extensionAppGroupDiagnostic: String?
+    public let lastIPCCommand: String?
+    public let lastIPCMessageAt: Date?
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion
@@ -482,6 +488,12 @@ public struct R6X9TunnelIPCSnapshot: Codable, Sendable {
         case uptimeSeconds
         case lastStartError
         case extensionAppGroupAvailable
+        case extensionPID
+        case extensionAppGroupID
+        case extensionSignedAppGroups
+        case extensionAppGroupDiagnostic
+        case lastIPCCommand
+        case lastIPCMessageAt
     }
 
     public init(
@@ -491,7 +503,13 @@ public struct R6X9TunnelIPCSnapshot: Codable, Sendable {
         extensionBundleID: String = "",
         uptimeSeconds: Double = 0,
         lastStartError: String? = nil,
-        extensionAppGroupAvailable: Bool = false
+        extensionAppGroupAvailable: Bool = false,
+        extensionPID: Int32 = 0,
+        extensionAppGroupID: String? = nil,
+        extensionSignedAppGroups: [String] = [],
+        extensionAppGroupDiagnostic: String? = nil,
+        lastIPCCommand: String? = nil,
+        lastIPCMessageAt: Date? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.stats = stats
@@ -500,6 +518,12 @@ public struct R6X9TunnelIPCSnapshot: Codable, Sendable {
         self.uptimeSeconds = uptimeSeconds
         self.lastStartError = lastStartError
         self.extensionAppGroupAvailable = extensionAppGroupAvailable
+        self.extensionPID = extensionPID
+        self.extensionAppGroupID = extensionAppGroupID
+        self.extensionSignedAppGroups = extensionSignedAppGroups
+        self.extensionAppGroupDiagnostic = extensionAppGroupDiagnostic
+        self.lastIPCCommand = lastIPCCommand
+        self.lastIPCMessageAt = lastIPCMessageAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -511,6 +535,12 @@ public struct R6X9TunnelIPCSnapshot: Codable, Sendable {
         self.uptimeSeconds = try container.decodeIfPresent(Double.self, forKey: .uptimeSeconds) ?? 0
         self.lastStartError = try container.decodeIfPresent(String.self, forKey: .lastStartError)
         self.extensionAppGroupAvailable = try container.decodeIfPresent(Bool.self, forKey: .extensionAppGroupAvailable) ?? false
+        self.extensionPID = try container.decodeIfPresent(Int32.self, forKey: .extensionPID) ?? 0
+        self.extensionAppGroupID = try container.decodeIfPresent(String.self, forKey: .extensionAppGroupID)
+        self.extensionSignedAppGroups = try container.decodeIfPresent([String].self, forKey: .extensionSignedAppGroups) ?? []
+        self.extensionAppGroupDiagnostic = try container.decodeIfPresent(String.self, forKey: .extensionAppGroupDiagnostic)
+        self.lastIPCCommand = try container.decodeIfPresent(String.self, forKey: .lastIPCCommand)
+        self.lastIPCMessageAt = try container.decodeIfPresent(Date.self, forKey: .lastIPCMessageAt)
     }
 
     public func isValid() -> Bool {
@@ -537,6 +567,15 @@ public struct R6X9TunnelIPCSnapshot: Codable, Sendable {
     }
 }
 
+public enum R6X9TunnelIPCStage: String, Sendable {
+    case loadManager = "1_LOAD_MANAGER"
+    case selectProvider = "2_SELECT_PROVIDER"
+    case createSession = "3_CREATE_SESSION"
+    case sendMessage = "4_SEND_MESSAGE"
+    case receiveReply = "5_RECEIVE_REPLY"
+    case decodeResponse = "6_DECODE_RESPONSE"
+}
+
 public enum R6X9TunnelIPCCommand: String, Codable, Sendable {
     case ping = "PING"
     case getStats = "GET_STATS"
@@ -548,6 +587,7 @@ public enum R6X9TunnelIPCState: String, Equatable, Sendable {
     case idle = "IDLE"
     case connected = "CONNECTED"
     case unavailable = "IPC_UNAVAILABLE"
+    case timeout = "IPC_TIMEOUT"
     case decodeError = "IPC_DECODE_ERROR"
     case validationError = "IPC_VALIDATION_ERROR"
 }
@@ -555,6 +595,7 @@ public enum R6X9TunnelIPCState: String, Equatable, Sendable {
 public enum R6X9TunnelIPCValidationError: LocalizedError, Equatable, Sendable {
     case unsupportedVersion(Int)
     case messageIDMismatch(expected: UUID, actual: UUID)
+    case commandMismatch(expected: R6X9TunnelIPCCommand, actual: R6X9TunnelIPCCommand)
     case remoteError(String)
     case missingSnapshot
     case invalidSnapshot
@@ -564,7 +605,9 @@ public enum R6X9TunnelIPCValidationError: LocalizedError, Equatable, Sendable {
         case .unsupportedVersion(let v):
             return "Unsupported IPC schema version: \(v)"
         case .messageIDMismatch(let expected, let actual):
-            return "IPC messageID mismatch (expected=\(expected.uuidString.prefix(8)), actual=\(actual.uuidString.prefix(8)))"
+            return "IPC request/messageID mismatch (expected=\(expected.uuidString.prefix(8)), actual=\(actual.uuidString.prefix(8)))"
+        case .commandMismatch(let expected, let actual):
+            return "IPC command mismatch (expected=\(expected.rawValue), actual=\(actual.rawValue))"
         case .remoteError(let detail):
             return "Extension IPC error: \(detail)"
         case .missingSnapshot:
@@ -578,8 +621,17 @@ public enum R6X9TunnelIPCValidationError: LocalizedError, Equatable, Sendable {
 public struct R6X9TunnelIPCRequest: Codable, Sendable {
     public let version: Int
     public let messageID: UUID
+    public var requestID: UUID { messageID }
     public let command: R6X9TunnelIPCCommand
     public let sentAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case version
+        case messageID
+        case requestID
+        case command
+        case sentAt
+    }
 
     public init(
         version: Int = 2,
@@ -592,20 +644,59 @@ public struct R6X9TunnelIPCRequest: Codable, Sendable {
         self.command = command
         self.sentAt = sentAt
     }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try container.decode(Int.self, forKey: .version)
+        if let reqID = try container.decodeIfPresent(UUID.self, forKey: .requestID) {
+            self.messageID = reqID
+        } else {
+            self.messageID = try container.decode(UUID.self, forKey: .messageID)
+        }
+        self.command = try container.decode(R6X9TunnelIPCCommand.self, forKey: .command)
+        self.sentAt = try container.decode(Date.self, forKey: .sentAt)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(version, forKey: .version)
+        try container.encode(messageID, forKey: .messageID)
+        try container.encode(messageID, forKey: .requestID)
+        try container.encode(command, forKey: .command)
+        try container.encode(sentAt, forKey: .sentAt)
+    }
 }
 
 public struct R6X9TunnelIPCResponse: Codable, Sendable {
     public let version: Int
     public let messageID: UUID
+    public var requestID: UUID { messageID }
+    public let responseID: UUID
+    public let command: R6X9TunnelIPCCommand?
     public let ok: Bool
     public let errorDetail: String?
     public let pong: String?
     public let snapshot: R6X9TunnelIPCSnapshot?
     public let respondedAt: Date
 
+    enum CodingKeys: String, CodingKey {
+        case version
+        case messageID
+        case requestID
+        case responseID
+        case command
+        case ok
+        case errorDetail
+        case pong
+        case snapshot
+        case respondedAt
+    }
+
     public init(
         version: Int = 2,
         messageID: UUID,
+        responseID: UUID = UUID(),
+        command: R6X9TunnelIPCCommand? = nil,
         ok: Bool,
         errorDetail: String? = nil,
         pong: String? = nil,
@@ -614,6 +705,8 @@ public struct R6X9TunnelIPCResponse: Codable, Sendable {
     ) {
         self.version = version
         self.messageID = messageID
+        self.responseID = responseID
+        self.command = command
         self.ok = ok
         self.errorDetail = errorDetail
         self.pong = pong
@@ -621,12 +714,50 @@ public struct R6X9TunnelIPCResponse: Codable, Sendable {
         self.respondedAt = respondedAt
     }
 
-    public func validate(expectedMessageID: UUID, requireSnapshot: Bool = false) -> Result<Void, R6X9TunnelIPCValidationError> {
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try container.decode(Int.self, forKey: .version)
+        if let reqID = try container.decodeIfPresent(UUID.self, forKey: .requestID) {
+            self.messageID = reqID
+        } else {
+            self.messageID = try container.decode(UUID.self, forKey: .messageID)
+        }
+        self.responseID = try container.decodeIfPresent(UUID.self, forKey: .responseID) ?? UUID()
+        self.command = try container.decodeIfPresent(R6X9TunnelIPCCommand.self, forKey: .command)
+        self.ok = try container.decode(Bool.self, forKey: .ok)
+        self.errorDetail = try container.decodeIfPresent(String.self, forKey: .errorDetail)
+        self.pong = try container.decodeIfPresent(String.self, forKey: .pong)
+        self.snapshot = try container.decodeIfPresent(R6X9TunnelIPCSnapshot.self, forKey: .snapshot)
+        self.respondedAt = try container.decodeIfPresent(Date.self, forKey: .respondedAt) ?? Date()
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(version, forKey: .version)
+        try container.encode(messageID, forKey: .messageID)
+        try container.encode(messageID, forKey: .requestID)
+        try container.encode(responseID, forKey: .responseID)
+        try container.encodeIfPresent(command, forKey: .command)
+        try container.encode(ok, forKey: .ok)
+        try container.encodeIfPresent(errorDetail, forKey: .errorDetail)
+        try container.encodeIfPresent(pong, forKey: .pong)
+        try container.encodeIfPresent(snapshot, forKey: .snapshot)
+        try container.encode(respondedAt, forKey: .respondedAt)
+    }
+
+    public func validate(
+        expectedMessageID: UUID,
+        expectedCommand: R6X9TunnelIPCCommand? = nil,
+        requireSnapshot: Bool = false
+    ) -> Result<Void, R6X9TunnelIPCValidationError> {
         guard version >= 1 && version <= 2 else {
             return .failure(.unsupportedVersion(version))
         }
         guard messageID == expectedMessageID else {
             return .failure(.messageIDMismatch(expected: expectedMessageID, actual: messageID))
+        }
+        if let expectedCommand, let actualCommand = command, actualCommand != expectedCommand {
+            return .failure(.commandMismatch(expected: expectedCommand, actual: actualCommand))
         }
         guard ok else {
             return .failure(.remoteError(errorDetail ?? "unknown"))
