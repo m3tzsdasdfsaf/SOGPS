@@ -545,6 +545,25 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
 /// with deterministic single-Task 7-step Great-Circle transition (`> 15 km`, 1.5s/step), instant jump (`<= 15 km`),
 /// strict verified-lock indicator (`isProducedByAccessory && Δ < 100m`), background `CLBackgroundActivitySession`
 /// keep-alive, and 4-reading / 12s-grace Anti-Snapback.
+private final class R6X9SessionGenerationBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: UInt64 = 0
+
+    func current() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    @discardableResult
+    func advance() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        value &+= 1
+        return value
+    }
+}
+
 @MainActor
 public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9LocationEngineProtocol {
     public let engineType: R6X9EngineType = .virtualAccessory
@@ -644,22 +663,16 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     private var pendingAttemptOutcomeCheck: Int? = nil
     private var isRecoveryAttemptInFlight: Bool = false
     private var isLocationMonitorActive: Bool = false
-    private let sessionGenerationLock = NSLock()
-    private var _sessionGeneration: UInt64 = 0
+    private let sessionGenerationBox = R6X9SessionGenerationBox()
     private var consecutiveSnapbackReadings: Int = 0
 
     private nonisolated func currentSessionGeneration() -> UInt64 {
-        sessionGenerationLock.lock()
-        defer { sessionGenerationLock.unlock() }
-        return _sessionGeneration
+        sessionGenerationBox.current()
     }
 
     @discardableResult
     private func advanceSessionGeneration() -> UInt64 {
-        sessionGenerationLock.lock()
-        defer { sessionGenerationLock.unlock() }
-        _sessionGeneration &+= 1
-        return _sessionGeneration
+        sessionGenerationBox.advance()
     }
     private var lastLoggedCLProduced: Bool? = nil
     private var lastLoggedCLSimulated: Bool? = nil

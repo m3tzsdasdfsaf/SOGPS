@@ -149,9 +149,7 @@ public final class R6X9IAP2Link: @unchecked Sendable {
     public func connectAndAuthenticate() async throws {
         setState(.openingChannel)
         let endpoint = UUID().uuidString
-        lock.lock()
-        _sequenceNumber = 0
-        lock.unlock()
+        resetSequenceNumber()
 
         try bridge.openVirtualChannel(endpointID: endpoint)
 
@@ -231,6 +229,12 @@ public final class R6X9IAP2Link: @unchecked Sendable {
         var sum: UInt8 = 0
         for byte in bytes { sum &+= byte }
         return UInt8(0 &- sum)
+    }
+
+    private func resetSequenceNumber() {
+        lock.lock()
+        _sequenceNumber = 0
+        lock.unlock()
     }
 
     private func setState(_ newState: R6X9IAP2LinkState) {

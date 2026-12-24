@@ -73,6 +73,22 @@ jobs:
       - name: Install XcodeGen
         run: |
           if ! command -v xcodegen >/dev/null 2>&1; then
+            XG_DIR="$HOME/.local/xcodegen"
+            rm -rf "$XG_DIR"
+            mkdir -p "$XG_DIR"
+            if curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.artifactbundle.zip" -o "$XG_DIR/xcodegen.artifactbundle.zip" \
+              && unzip -q "$XG_DIR/xcodegen.artifactbundle.zip" -d "$XG_DIR"; then
+              XG_BIN="$(find "$XG_DIR" -type f -path '*/bin/xcodegen' | head -n 1)"
+              if [ -n "$XG_BIN" ]; then
+                chmod +x "$XG_BIN"
+                if "$XG_BIN" --version >/dev/null 2>&1; then
+                  echo "$(dirname "$XG_BIN")" >> "$GITHUB_PATH"
+                  export PATH="$(dirname "$XG_BIN"):$PATH"
+                fi
+              fi
+            fi
+          fi
+          if ! command -v xcodegen >/dev/null 2>&1; then
             brew install xcodegen
           fi
           xcodegen --version
@@ -89,6 +105,7 @@ jobs:
             -scheme r6x9 \
             -configuration Release \
             -sdk iphoneos \
+            -destination "generic/platform=iOS" \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
