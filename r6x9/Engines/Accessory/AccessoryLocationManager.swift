@@ -37,6 +37,7 @@ public struct R6X9AccessorySessionSnapshot: Equatable, Sendable {
     public var authenticated: Bool = false
     public var activeSentences: [UInt16] = []
     public var packetsAcknowledged: UInt64 = 0
+    public var droppedInvalidFrames: UInt64 = 0
     public var lastError: String? = nil
     public var sessionState: String = "idle"
     public var lastSuccessfulTransmissionAt: Date? = nil
@@ -67,14 +68,26 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
 
     private var cancelled: Bool = false
     private var wakeReconnectRequested: Bool = false
-    private var fastBurstUntil: TimeInterval = 0
+    private var sessionLoopExited: Bool = true
+    private var isSessionOfficiallySubscribed: Bool = false
+    // Note: `fastBurstUntil` was audited and removed from timing because `steadyIntervalSeconds` (0.20s / 5 Hz)
+    // exclusively governed `pollSlice` and `due`; public compatibility properties remain as safe no-ops.
     private var lastEmittedUTCEpoch: TimeInterval = 0
+    private var lastEmittedMonotonicUptime: TimeInterval = 0
+    private var lastEmittedFrameReference: R6X9NMEAFrameReference?
+    private var emittedFrameSequence: UInt64 = 0
+    private var activeTrajectory: R6X9StepTransitionTrajectory?
+    private var activeTrajectoryStartedAt: TimeInterval?
+    private var pendingKinematicAnchorReset: Bool = false
+    private var lastTargetUpdatedAt: TimeInterval = 0
     private var activeLink: R6X9RealIAP2Link?
     private var activeSocket: RLStreamSocket?
     private var activeTransport: RLVirtualAccessoryTransport?
 
     public var onSnapshot: (@Sendable (R6X9AccessorySessionSnapshot) -> Void)?
     public var onSentencesEmitted: (@Sendable ([String], Bool, UInt64, Date) -> Void)?
+    public var onFrameDiagnostics: (@Sendable (R6X9NMEAFrameDiagnostics) -> Void)?
+    public var onTrajectoryProgress: (@Sendable (UUID, R6X9StepTransitionProgress?) -> Void)?
     public var onLifecycleEvent: (@Sendable (String, Bool) -> Void)?
     public var onAuthenticated: (@Sendable () -> Void)?
     public var onLocationSubscribed: (@Sendable () -> Void)?
@@ -83,19 +96,76 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
     public init(initialTarget: R6X9AccessoryTarget, microJitterEnabled: Bool) {
         self.target = initialTarget
         self.microJitterEnabled = microJitterEnabled
+        self.lastTargetUpdatedAt = Self.monotonicNow
     }
 
     private static var monotonicNow: TimeInterval {
         ProcessInfo.processInfo.systemUptime
     }
 
-    private func nextMonotonicUTCDate() -> Date {
+    private struct CandidateUTCTimestamp {
+        let date: Date
+        let epoch: TimeInterval
+        let monotonicNow: TimeInterval
+        let requiresEpochReanchor: Bool
+    }
+
+    /// Computes a candidate UTC timestamp without mutating `lastEmittedUTCEpoch` or `lastEmittedMonotonicUptime`.
+    /// Callers commit those values only after frame validation and transport send succeed.
+    private func computeCandidateUTCTimestamp(
+        nowWall: TimeInterval = Date().timeIntervalSince1970,
+        nowMono: TimeInterval = Self.monotonicNow
+    ) -> CandidateUTCTimestamp {
         stateLock.lock()
         defer { stateLock.unlock() }
-        let now = Date().timeIntervalSince1970
-        let next = now > lastEmittedUTCEpoch ? now : (lastEmittedUTCEpoch + 0.01)
-        lastEmittedUTCEpoch = next
-        return Date(timeIntervalSince1970: next)
+        if lastEmittedUTCEpoch <= 0 || lastEmittedMonotonicUptime <= 0 {
+            return CandidateUTCTimestamp(
+                date: Date(timeIntervalSince1970: nowWall),
+                epoch: nowWall,
+                monotonicNow: nowMono,
+                requiresEpochReanchor: false
+            )
+        }
+        let minNext = R6X9AccessoryNMEA.nextDistinctCentisecondEpoch(after: lastEmittedUTCEpoch)
+        let monoDt = max(0.01, nowMono - lastEmittedMonotonicUptime)
+        let expectedWall = lastEmittedUTCEpoch + monoDt
+        if nowWall >= minNext {
+            let chosen: TimeInterval
+            if nowWall >= expectedWall - 0.25 {
+                // Immediately tracks real UTC wall clock (including after >5s iOS sleep or forward NTP jump).
+                chosen = nowWall
+            } else {
+                chosen = min(expectedWall, nowWall + 1.0)
+            }
+            return CandidateUTCTimestamp(
+                date: Date(timeIntervalSince1970: chosen),
+                epoch: chosen,
+                monotonicNow: nowMono,
+                requiresEpochReanchor: false
+            )
+        } else if (minNext - nowWall) <= 4.5 {
+            // Small backward NTP slew (<= 4.5s): preserve strict monotonicity while staying within 5.0s freshness window.
+            return CandidateUTCTimestamp(
+                date: Date(timeIntervalSince1970: minNext),
+                epoch: minNext,
+                monotonicNow: nowMono,
+                requiresEpochReanchor: false
+            )
+        } else {
+            // Large backward manual clock jump (> 4.5s): re-anchor epoch & kinematic reference cleanly to new wall clock.
+            return CandidateUTCTimestamp(
+                date: Date(timeIntervalSince1970: nowWall),
+                epoch: nowWall,
+                monotonicNow: nowMono,
+                requiresEpochReanchor: true
+            )
+        }
+    }
+
+    public func isCurrentlySubscribed() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return isSessionOfficiallySubscribed && !cancelled
     }
 
     public func setFallbackRealLocation(_ coord: R6X9Coordinate?) {
@@ -119,38 +189,108 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
     public func currentEmittedCoordinate() -> R6X9Coordinate {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return target.r6x9Coordinate
+        return lastEmittedFrameReference?.coordinate ?? target.r6x9Coordinate
     }
 
     /// Updates the live emitted NMEA target (coordinate + `$GPRMC` speed/course) seamlessly
     /// inside the active iAP2 session without Void/RST teardown.
-    public func setEmittedTarget(_ newTarget: R6X9AccessoryTarget, burstSeconds: TimeInterval = 8.0) {
+    /// `burstSeconds` is kept solely for signature stability; cadence remains fixed at 5 Hz (`0.20s`).
+    public func setEmittedTarget(
+        _ newTarget: R6X9AccessoryTarget,
+        burstSeconds: TimeInterval = 0.0,
+        resetKinematicAnchor: Bool = false
+    ) {
+        _ = burstSeconds
         stateLock.lock()
+        activeTrajectory = nil
+        activeTrajectoryStartedAt = nil
         target = newTarget
-        if burstSeconds > 0 {
-            fastBurstUntil = max(fastBurstUntil, Self.monotonicNow + burstSeconds)
+        lastTargetUpdatedAt = Self.monotonicNow
+        if resetKinematicAnchor {
+            pendingKinematicAnchorReset = true
         }
         let sock = activeSocket
         stateLock.unlock()
         sock?.nudge()
     }
 
-    public func triggerFastBurst(seconds: TimeInterval = 15.0) {
+    /// Arms a continuous, kinematically bounded 7-stage Great-Circle trajectory evaluated at every 5 Hz tick.
+    /// Returns `false` if the session is cancelled or no longer subscribed (`0xFFFA`), preventing check-then-act races.
+    @discardableResult
+    public func startStepTrajectory(
+        _ trajectory: R6X9StepTransitionTrajectory,
+        minStageDurationSeconds: TimeInterval = R6X9StepTransitionDriver.stepDurationSeconds
+    ) -> Bool {
         stateLock.lock()
-        fastBurstUntil = max(fastBurstUntil, Self.monotonicNow + max(1.0, seconds))
+        guard !cancelled, isSessionOfficiallySubscribed else {
+            stateLock.unlock()
+            return false
+        }
+        var effectiveTrajectory = trajectory
+        if let prev = lastEmittedFrameReference,
+           prev.coordinate.distance(to: trajectory.origin) > 0.5,
+           let reanchored = R6X9StepTransitionDriver.makeTrajectory(
+               id: trajectory.id,
+               from: prev.coordinate,
+               to: trajectory.destination,
+               minStageDurationSeconds: minStageDurationSeconds
+           ) {
+            effectiveTrajectory = reanchored
+        }
+        activeTrajectory = effectiveTrajectory
+        activeTrajectoryStartedAt = nil
+        pendingKinematicAnchorReset = false
+        target = R6X9AccessoryTarget(
+            latitude: effectiveTrajectory.origin.latitude,
+            longitude: effectiveTrajectory.origin.longitude,
+            altitude: effectiveTrajectory.origin.altitude,
+            speedKnots: 0.0,
+            courseDegrees: R6X9AccessoryNMEA.normalizeCourseDegrees(effectiveTrajectory.origin.bearing(to: effectiveTrajectory.destination))
+        )
+        lastTargetUpdatedAt = Self.monotonicNow
         let sock = activeSocket
         stateLock.unlock()
         sock?.nudge()
+        return true
+    }
+
+    public func cancelStepTrajectory() {
+        stateLock.lock()
+        activeTrajectory = nil
+        activeTrajectoryStartedAt = nil
+        stateLock.unlock()
+    }
+
+    /// Retained for API stability; emission cadence is locked to steady 5 Hz (`0.20s`).
+    public func triggerFastBurst(seconds: TimeInterval = 0.0) {
+        _ = seconds
     }
 
     public func start(mfiSigner: RLMFiSigner) {
         stateLock.lock()
         cancelled = false
+        isSessionOfficiallySubscribed = false
         lastEmittedUTCEpoch = 0
+        lastEmittedMonotonicUptime = 0
+        lastEmittedFrameReference = nil
+        emittedFrameSequence = 0
+        activeTrajectory = nil
+        activeTrajectoryStartedAt = nil
+        pendingKinematicAnchorReset = false
         stateLock.unlock()
+
+        sleepCondition.lock()
+        sessionLoopExited = false
+        sleepCondition.unlock()
 
         queue.async { [weak self] in
             guard let self else { return }
+            defer {
+                self.sleepCondition.lock()
+                self.sessionLoopExited = true
+                self.sleepCondition.broadcast()
+                self.sleepCondition.unlock()
+            }
             var snap = R6X9AccessorySessionSnapshot(isRunning: true, sessionState: "connecting_transport")
             self.onSnapshot?(snap)
             self.onLifecycleEvent?("Session starting (connecting virtual accessory transport)", false)
@@ -287,9 +427,30 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
             return
         }
 
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.85) { [weak self] in
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.60) { [weak self] in
             self?.forceCloseTransports()
         }
+    }
+
+    /// Requests session stop and waits until the socket loop exits (or `maxWaitSeconds` elapses)
+    /// so back-to-back restarts never open two overlapping virtual transports.
+    public func stopAndWait(maxWaitSeconds: TimeInterval = 0.90) async {
+        stop()
+        let deadline = Self.monotonicNow + max(0.05, maxWaitSeconds)
+        var forcedClose = false
+        let forceAt = Self.monotonicNow + min(0.55, maxWaitSeconds * 0.7)
+        while Self.monotonicNow < deadline {
+            sleepCondition.lock()
+            let exited = sessionLoopExited
+            sleepCondition.unlock()
+            if exited { return }
+            if !forcedClose && Self.monotonicNow >= forceAt {
+                forcedClose = true
+                forceCloseTransports()
+            }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        forceCloseTransports()
     }
 
     private func forceCloseTransports() {
@@ -352,6 +513,9 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
         defer {
             link.close()
             stateLock.lock()
+            isSessionOfficiallySubscribed = false
+            activeTrajectory = nil
+            activeTrajectoryStartedAt = nil
             activeLink = nil
             activeSocket = nil
             stateLock.unlock()
@@ -368,6 +532,7 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
             var activeSentences = Set<UInt16>()
             var lastSent: [UInt16: TimeInterval] = [:]
             var lastPacketSnapshotAt: TimeInterval = 0
+            var consecutiveBlockedFrames: Int = 0
             var telemetryProfile = R6X9NMEATelemetryProfile()
 
             while !isCancelled() {
@@ -431,15 +596,29 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
 
                     case 0xFFFA: // StartLocationInformation
                         activeSentences = Set(
-                            fields
-                                .filter { ($0.identifier == 1 || $0.identifier == 2) && $0.data.isEmpty }
-                                .map(\.identifier)
+                            fields.compactMap { field -> UInt16? in
+                                guard field.data.isEmpty else { return nil }
+                                switch field.identifier {
+                                case 1, 11, 17: return 1 // GPGGA
+                                case 2, 12, 18: return 2 // GPRMC
+                                default: return nil
+                                }
+                            }
                         )
                         if activeSentences.isEmpty {
                             activeSentences = [1, 2]
                         }
                         lastSent.removeAll()
-                        triggerFastBurst(seconds: 20.0)
+                        consecutiveBlockedFrames = 0
+                        stateLock.lock()
+                        isSessionOfficiallySubscribed = snapshot.linkReady && snapshot.identified && snapshot.authenticated && !activeSentences.isEmpty
+                        lastEmittedFrameReference = nil
+                        lastEmittedUTCEpoch = 0
+                        lastEmittedMonotonicUptime = 0
+                        emittedFrameSequence = 0
+                        activeTrajectoryStartedAt = nil
+                        pendingKinematicAnchorReset = false
+                        stateLock.unlock()
                         snapshot.activeSentences = activeSentences.sorted()
                         snapshot.sessionState = "streaming"
                         onSnapshot?(snapshot)
@@ -448,6 +627,16 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
 
                     case 0xFFFC: // StopLocationInformation
                         activeSentences.removeAll()
+                        consecutiveBlockedFrames = 0
+                        stateLock.lock()
+                        isSessionOfficiallySubscribed = false
+                        activeTrajectory = nil
+                        activeTrajectoryStartedAt = nil
+                        lastEmittedFrameReference = nil
+                        lastEmittedUTCEpoch = 0
+                        lastEmittedMonotonicUptime = 0
+                        pendingKinematicAnchorReset = false
+                        stateLock.unlock()
                         snapshot.activeSentences = []
                         snapshot.sessionState = "location_stopped"
                         onSnapshot?(snapshot)
@@ -459,14 +648,8 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
                     }
                 }
 
-                if snapshot.identified && snapshot.authenticated && !activeSentences.isEmpty && !isCancelled() {
-                    stateLock.lock()
-                    let burstActive = Self.monotonicNow < fastBurstUntil
-                    let confirmed = coreLocationConfirmed
-                    let jitterOn = microJitterEnabled
-                    let rawTarget = target
-                    stateLock.unlock()
-
+                let subscriptionActive = snapshot.linkReady && snapshot.identified && snapshot.authenticated && !activeSentences.isEmpty
+                if subscriptionActive && !isCancelled() {
                     let tickNow = Self.monotonicNow
                     let due = activeSentences.sorted().filter { id in
                         let last = lastSent[id] ?? -.infinity
@@ -474,29 +657,236 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
                     }
 
                     if !due.isEmpty {
+                        let wallNowDate = Date()
+                        stateLock.lock()
+                        let confirmed = coreLocationConfirmed
+                        let jitterOn = microJitterEnabled
+                        let rawTarget = target
+                        var prevRef = lastEmittedFrameReference
+                        var prevEpochSnapshot: TimeInterval? = lastEmittedUTCEpoch > 0 ? lastEmittedUTCEpoch : nil
+                        let trajectory = activeTrajectory
+                        var trajStartedAt = activeTrajectoryStartedAt
+                        let anchorResetRequested = pendingKinematicAnchorReset
+                        let targetUpdatedAtSnapshot = lastTargetUpdatedAt
+                        let nextFrameSeq = emittedFrameSequence &+ 1
+                        stateLock.unlock()
+
+                        let candidateUTC = computeCandidateUTCTimestamp(
+                            nowWall: wallNowDate.timeIntervalSince1970,
+                            nowMono: tickNow
+                        )
+                        var isAnchorReset = anchorResetRequested
+                        if candidateUTC.requiresEpochReanchor {
+                            onLifecycleEvent?("NMEA UTC backward clock jump >4.5s — re-anchoring epoch & kinematic frame", true)
+                            prevRef = nil
+                            prevEpochSnapshot = nil
+                            isAnchorReset = true
+                        }
+                        let utcDate = candidateUTC.date
+                        let utcEpoch = candidateUTC.epoch
+                        let actualIntervalSeconds = prevRef.map { max(0.0, tickNow - $0.monotonicUptime) } ?? 0.0
+                        let utcIntervalSeconds = prevRef.map { max(0.0, utcEpoch - $0.utcEpoch) } ?? 0.0
+                        let subscriptionStateDesc = "subscribed(link=\(snapshot.linkReady),ident=\(snapshot.identified),auth=\(snapshot.authenticated),sentences=\(activeSentences.sorted()))"
+
                         var emitTarget = rawTarget
-                        if jitterOn && emitTarget.speedKnots < 0.05 {
-                            emitTarget = R6X9AccessoryNMEA.applyMicroJitter(to: emitTarget, radiusMeters: 0.65)
+                        var pendingTrajStartCommit: TimeInterval? = nil
+                        var shouldSettleStoppedMovingTarget = false
+                        var trajectoryProgressUpdate: R6X9StepTransitionProgress? = nil
+                        var completedTrajectory: R6X9StepTransitionTrajectory? = nil
+                        var shouldEmitProgressUpdate = false
+
+                        if let traj = trajectory {
+                            isAnchorReset = false
+                            if prevRef == nil {
+                                // Emit stationary origin anchor as Frame #1 and commit start timestamp after send
+                                emitTarget = R6X9AccessoryTarget(
+                                    latitude: traj.origin.latitude,
+                                    longitude: traj.origin.longitude,
+                                    altitude: traj.origin.altitude,
+                                    speedKnots: 0.0,
+                                    courseDegrees: R6X9AccessoryNMEA.normalizeCourseDegrees(traj.origin.bearing(to: traj.destination))
+                                )
+                                pendingTrajStartCommit = tickNow
+                                shouldEmitProgressUpdate = true
+                                trajectoryProgressUpdate = R6X9StepTransitionProgress(
+                                    trajectoryID: traj.id,
+                                    currentCoordinate: traj.origin,
+                                    destination: traj.destination,
+                                    currentStep: 1,
+                                    totalSteps: traj.totalSteps,
+                                    remainingDistanceMeters: traj.totalDistanceMeters,
+                                    totalDistanceMeters: traj.totalDistanceMeters,
+                                    headingDegrees: emitTarget.courseDegrees,
+                                    isActive: true,
+                                    continuousFraction: 0.0
+                                )
+                            } else {
+                                let startUptime: TimeInterval
+                                if let existingStart = trajStartedAt {
+                                    startUptime = existingStart
+                                } else {
+                                    startUptime = max(prevRef!.monotonicUptime, tickNow - Self.steadyIntervalSeconds)
+                                    trajStartedAt = startUptime
+                                    pendingTrajStartCommit = startUptime
+                                }
+                                let elapsed = max(0.0, tickNow - startUptime)
+                                let sample = traj.sample(atElapsedSeconds: elapsed)
+                                let dtForSpeed = max(0.01, utcIntervalSeconds > 0 ? utcIntervalSeconds : actualIntervalSeconds)
+                                let stepMeters = prevRef!.coordinate.distance(to: sample.coordinate)
+                                let derivedSpeedKnots = min(
+                                    R6X9AccessoryNMEA.maxValidNMEASpeedKnots,
+                                    (stepMeters / dtForSpeed) * R6X9AccessoryNMEA.knotsPerMeterPerSecond
+                                )
+                                let derivedCourse = stepMeters >= 0.05
+                                    ? R6X9AccessoryNMEA.normalizeCourseDegrees(prevRef!.coordinate.bearing(to: sample.coordinate))
+                                    : R6X9AccessoryNMEA.normalizeCourseDegrees(sample.instantaneousCourseDegrees)
+                                emitTarget = R6X9AccessoryTarget(
+                                    latitude: sample.coordinate.latitude,
+                                    longitude: sample.coordinate.longitude,
+                                    altitude: sample.coordinate.altitude,
+                                    speedKnots: derivedSpeedKnots,
+                                    courseDegrees: derivedCourse
+                                )
+                                shouldEmitProgressUpdate = true
+                                if sample.isCompleted {
+                                    completedTrajectory = traj
+                                    trajectoryProgressUpdate = nil
+                                } else {
+                                    trajectoryProgressUpdate = R6X9StepTransitionProgress(
+                                        trajectoryID: traj.id,
+                                        currentCoordinate: sample.coordinate,
+                                        destination: traj.destination,
+                                        currentStep: sample.currentStep,
+                                        totalSteps: sample.totalSteps,
+                                        remainingDistanceMeters: sample.remainingDistanceMeters,
+                                        totalDistanceMeters: traj.totalDistanceMeters,
+                                        headingDegrees: derivedCourse,
+                                        isActive: true,
+                                        continuousFraction: sample.fractionCompleted
+                                    )
+                                }
+                            }
+                        } else if isAnchorReset {
+                            emitTarget.speedKnots = 0.0
+                            emitTarget.courseDegrees = R6X9AccessoryNMEA.normalizeCourseDegrees(emitTarget.courseDegrees)
+                        } else if rawTarget.speedKnots > 0.05 {
+                            if let prev = prevRef {
+                                let dtForMotion = max(0.01, utcIntervalSeconds > 0 ? utcIntervalSeconds : actualIntervalSeconds)
+                                let sinceTargetUpdate = max(0.0, tickNow - targetUpdatedAtSnapshot)
+                                let maxCoastAge: TimeInterval = rawTarget.speedKnots <= 2.5 ? 1.15 : 0.38
+                                let courseNorm = R6X9AccessoryNMEA.normalizeCourseDegrees(rawTarget.courseDegrees)
+                                var nextCoord = prev.coordinate
+                                if sinceTargetUpdate <= maxCoastAge {
+                                    let speedMps = rawTarget.speedKnots / R6X9AccessoryNMEA.knotsPerMeterPerSecond
+                                    let projected = rawTarget.r6x9Coordinate.offset(
+                                        distanceMeters: speedMps * sinceTargetUpdate,
+                                        bearingDegrees: courseNorm
+                                    )
+                                    let projDist = prev.coordinate.distance(to: projected)
+                                    // Avoid stepping backward when a moving source decelerates or overshoots slightly.
+                                    if projDist >= 0.02 && R6X9AccessoryNMEA.shortestAngularDifferenceDegrees(prev.coordinate.bearing(to: projected), courseNorm) > 90.0 {
+                                        nextCoord = prev.coordinate
+                                    } else {
+                                        nextCoord = projected
+                                    }
+                                } else {
+                                    // Moving source stopped sending updates: hold smoothly at prev without reversing to rawTarget.
+                                    nextCoord = prev.coordinate
+                                    shouldSettleStoppedMovingTarget = true
+                                }
+                                let movedMeters = prev.coordinate.distance(to: nextCoord)
+                                let derivedSpeedKnots = min(
+                                    R6X9AccessoryNMEA.maxValidNMEASpeedKnots,
+                                    (movedMeters / dtForMotion) * R6X9AccessoryNMEA.knotsPerMeterPerSecond
+                                )
+                                let derivedCourse = movedMeters >= 0.05
+                                    ? R6X9AccessoryNMEA.normalizeCourseDegrees(prev.coordinate.bearing(to: nextCoord))
+                                    : courseNorm
+                                emitTarget = R6X9AccessoryTarget(
+                                    latitude: nextCoord.latitude,
+                                    longitude: nextCoord.longitude,
+                                    altitude: nextCoord.altitude,
+                                    speedKnots: derivedSpeedKnots,
+                                    courseDegrees: derivedCourse
+                                )
+                            } else {
+                                emitTarget.speedKnots = 0.0
+                                emitTarget.courseDegrees = R6X9AccessoryNMEA.normalizeCourseDegrees(rawTarget.courseDegrees)
+                            }
+                        } else {
+                            if let prev = prevRef {
+                                let dtForMotion = max(0.01, utcIntervalSeconds > 0 ? utcIntervalSeconds : actualIntervalSeconds)
+                                let rawDist = prev.coordinate.distance(to: rawTarget.r6x9Coordinate)
+                                let maxPlausibleStep = (R6X9AccessoryNMEA.maxValidNMEASpeedKnots / R6X9AccessoryNMEA.knotsPerMeterPerSecond) * dtForMotion * 0.98
+                                if !jitterOn && rawDist >= 0.15 && rawDist <= maxPlausibleStep {
+                                    emitTarget.speedKnots = min(
+                                        R6X9AccessoryNMEA.maxValidNMEASpeedKnots,
+                                        (rawDist / dtForMotion) * R6X9AccessoryNMEA.knotsPerMeterPerSecond
+                                    )
+                                    emitTarget.courseDegrees = R6X9AccessoryNMEA.normalizeCourseDegrees(
+                                        prev.coordinate.bearing(to: rawTarget.r6x9Coordinate)
+                                    )
+                                } else if rawDist > maxPlausibleStep {
+                                    emitTarget.speedKnots = 0.0
+                                    emitTarget.courseDegrees = R6X9AccessoryNMEA.normalizeCourseDegrees(emitTarget.courseDegrees)
+                                } else {
+                                    if jitterOn {
+                                        emitTarget = R6X9AccessoryNMEA.applyMicroJitter(to: emitTarget, radiusMeters: 0.20)
+                                    }
+                                    emitTarget.speedKnots = 0.0
+                                    emitTarget.courseDegrees = R6X9AccessoryNMEA.normalizeCourseDegrees(emitTarget.courseDegrees)
+                                }
+                            } else {
+                                if jitterOn {
+                                    emitTarget = R6X9AccessoryNMEA.applyMicroJitter(to: emitTarget, radiusMeters: 0.20)
+                                }
+                                emitTarget.speedKnots = 0.0
+                                emitTarget.courseDegrees = R6X9AccessoryNMEA.normalizeCourseDegrees(emitTarget.courseDegrees)
+                            }
                         }
 
-                        let frame = telemetryProfile.synthesize(
+                        var frame = telemetryProfile.synthesize(
                             for: emitTarget,
                             confirmed: confirmed,
-                            microJitterEnabled: jitterOn
+                            microJitterEnabled: jitterOn && trajectory == nil
                         )
-                        let prevEpochSnapshot: TimeInterval?
-                        stateLock.lock()
-                        prevEpochSnapshot = lastEmittedUTCEpoch > 0 ? lastEmittedUTCEpoch : nil
-                        stateLock.unlock()
-                        let utcDate = nextMonotonicUTCDate()
+                        if trajectory == nil && !isAnchorReset && jitterOn && emitTarget.speedKnots < 0.05,
+                           let prev = prevRef {
+                            let jitterDist = prev.coordinate.distance(to: frame.location.r6x9Coordinate)
+                            if jitterDist >= 0.05 {
+                                frame.location.courseDegrees = R6X9AccessoryNMEA.normalizeCourseDegrees(
+                                    prev.coordinate.bearing(to: frame.location.r6x9Coordinate)
+                                )
+                            }
+                        }
+
+                        func handleRejectedFrame(_ baseLogMessage: String) {
+                            snapshot.droppedInvalidFrames &+= 1
+                            let throttledAt = Self.monotonicNow
+                            for id in due { lastSent[id] = throttledAt }
+                            consecutiveBlockedFrames += 1
+                            var logMessage = baseLogMessage
+                            if consecutiveBlockedFrames >= 3 {
+                                consecutiveBlockedFrames = 0
+                                stateLock.lock()
+                                pendingKinematicAnchorReset = true
+                                stateLock.unlock()
+                                logMessage += " [auto-reanchoring next tick]"
+                            }
+                            onSnapshot?(snapshot)
+                            onLifecycleEvent?(logMessage, true)
+                        }
+
                         if case .failure(let validationErr) = R6X9AccessoryNMEA.validateTarget(
                             frame.location,
                             at: utcDate,
-                            previousEpoch: prevEpochSnapshot
+                            previousEpoch: prevEpochSnapshot,
+                            now: wallNowDate
                         ) {
-                            onLifecycleEvent?("NMEA VALIDATION ERROR: \(validationErr.localizedDescription)", true)
+                            handleRejectedFrame("NMEA VALIDATION ERROR: \(validationErr.localizedDescription)")
                             continue
                         }
+
                         let allSentences = R6X9AccessoryNMEA.locationSentences(
                             for: frame.location,
                             at: utcDate,
@@ -506,25 +896,117 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
                             geoidSeparation: frame.geoidSeparation
                         )
                         let outgoing = due.compactMap { allSentences[$0] }
-                        if !outgoing.isEmpty {
-                            let allValidChecksums = outgoing.allSatisfy { R6X9AccessoryNMEA.verifySentenceChecksum($0) }
-                            guard allValidChecksums else {
-                                onLifecycleEvent?("NMEA CHECKSUM ERROR: malformed sentence skipped", true)
-                                continue
-                            }
-                            let msg = try R6X9AccessoryNMEA.locationMessage(sentences: outgoing)
-                            try link.send(msg)
-                            let sentAt = Self.monotonicNow
-                            let txWallDate = Date()
-                            for id in due { lastSent[id] = sentAt }
-                            snapshot.packetsAcknowledged &+= 1
-                            snapshot.lastSuccessfulTransmissionAt = txWallDate
-                            if (sentAt - lastPacketSnapshotAt) >= 1.0 {
-                                lastPacketSnapshotAt = sentAt
-                                onSnapshot?(snapshot)
-                            }
-                            onSentencesEmitted?(outgoing, burstActive, snapshot.packetsAcknowledged, txWallDate)
+                        guard !outgoing.isEmpty else { continue }
+
+                        let allValidChecksums = outgoing.allSatisfy { R6X9AccessoryNMEA.verifySentenceChecksum($0) }
+                        guard allValidChecksums else {
+                            handleRejectedFrame("NMEA CHECKSUM ERROR: malformed sentence skipped")
+                            continue
                         }
+
+                        let distFromPrev = prevRef.map { $0.coordinate.distance(to: frame.location.r6x9Coordinate) } ?? 0.0
+                        let impliedKnots = (prevRef != nil && utcIntervalSeconds > 0.0)
+                            ? (distFromPrev / utcIntervalSeconds) * R6X9AccessoryNMEA.knotsPerMeterPerSecond
+                            : 0.0
+                        let diagnostics = R6X9NMEAFrameDiagnostics(
+                            frameIndex: nextFrameSeq,
+                            utcTimestamp: utcDate,
+                            nmeaUTCClock: R6X9AccessoryNMEA.utcClockString(for: utcDate),
+                            distanceFromPreviousMeters: distFromPrev,
+                            declaredSpeedKnots: frame.location.speedKnots,
+                            impliedSpeedKnots: impliedKnots,
+                            declaredCourseDegrees: frame.location.courseDegrees,
+                            actualIntervalSeconds: actualIntervalSeconds,
+                            utcIntervalSeconds: utcIntervalSeconds,
+                            subscriptionState: subscriptionStateDesc,
+                            isSubscribed: subscriptionActive,
+                            isAnchorReset: isAnchorReset
+                        )
+
+                        if case .failure(let integrityErr) = R6X9AccessoryNMEA.validateFrameConsistency(
+                            target: frame.location,
+                            utcDate: utcDate,
+                            previousFrame: prevRef,
+                            actualIntervalSeconds: actualIntervalSeconds,
+                            isSubscribed: subscriptionActive,
+                            subscriptionState: subscriptionStateDesc,
+                            fixQuality: 1,
+                            satellites: frame.satellites,
+                            hdop: frame.hdop,
+                            outgoingSentences: outgoing,
+                            isAnchorReset: isAnchorReset,
+                            now: wallNowDate
+                        ) {
+                            handleRejectedFrame("NMEA FRAME BLOCKED: \(integrityErr.localizedDescription) | \(diagnostics.formattedSummary)")
+                            continue
+                        }
+
+                        let msg = try R6X9AccessoryNMEA.locationMessage(sentences: outgoing)
+                        try link.send(msg)
+                        consecutiveBlockedFrames = 0
+                        let sentAt = Self.monotonicNow
+                        let txWallDate = Date()
+                        for id in due {
+                            let nextBase = lastSent[id].map { $0 + Self.steadyIntervalSeconds } ?? tickNow
+                            lastSent[id] = (sentAt - nextBase) < Self.steadyIntervalSeconds ? nextBase : sentAt
+                        }
+                        stateLock.lock()
+                        lastEmittedUTCEpoch = utcEpoch
+                        lastEmittedMonotonicUptime = tickNow
+                        emittedFrameSequence = nextFrameSeq
+                        lastEmittedFrameReference = R6X9NMEAFrameReference(
+                            coordinate: frame.location.r6x9Coordinate,
+                            utcEpoch: utcEpoch,
+                            monotonicUptime: tickNow,
+                            speedKnots: frame.location.speedKnots,
+                            courseDegrees: frame.location.courseDegrees
+                        )
+                        if let startCommit = pendingTrajStartCommit,
+                           activeTrajectory?.id == trajectory?.id,
+                           activeTrajectoryStartedAt == nil {
+                            activeTrajectoryStartedAt = startCommit
+                        }
+                        if isAnchorReset {
+                            pendingKinematicAnchorReset = false
+                        }
+                        if shouldSettleStoppedMovingTarget && activeTrajectory == nil {
+                            target = R6X9AccessoryTarget(
+                                latitude: frame.location.latitude,
+                                longitude: frame.location.longitude,
+                                altitude: frame.location.altitude,
+                                speedKnots: 0.0,
+                                courseDegrees: frame.location.courseDegrees
+                            )
+                            lastTargetUpdatedAt = sentAt
+                        }
+                        if let doneTraj = completedTrajectory, activeTrajectory?.id == doneTraj.id {
+                            activeTrajectory = nil
+                            activeTrajectoryStartedAt = nil
+                            target = R6X9AccessoryTarget(
+                                latitude: doneTraj.destination.latitude,
+                                longitude: doneTraj.destination.longitude,
+                                altitude: doneTraj.destination.altitude,
+                                speedKnots: 0.0,
+                                courseDegrees: frame.location.courseDegrees
+                            )
+                            lastTargetUpdatedAt = sentAt
+                        }
+                        stateLock.unlock()
+
+                        snapshot.packetsAcknowledged &+= 1
+                        snapshot.lastSuccessfulTransmissionAt = txWallDate
+                        if (sentAt - lastPacketSnapshotAt) >= 1.0 {
+                            lastPacketSnapshotAt = sentAt
+                            onSnapshot?(snapshot)
+                        }
+                        onFrameDiagnostics?(diagnostics)
+                        if shouldEmitProgressUpdate, let trajID = trajectory?.id {
+                            onTrajectoryProgress?(trajID, trajectoryProgressUpdate)
+                        }
+                        if nextFrameSeq == 1 || isAnchorReset || completedTrajectory != nil || (nextFrameSeq % 20 == 0) {
+                            onLifecycleEvent?("NMEA DIAG: \(diagnostics.formattedSummary)", completedTrajectory != nil)
+                        }
+                        onSentencesEmitted?(outgoing, false, snapshot.packetsAcknowledged, txWallDate)
                     }
                 }
             }
@@ -550,7 +1032,8 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
     private func flushVoidAndReset(link: R6X9RealIAP2Link, activeSentences: Set<UInt16>) {
         onLifecycleEvent?("iAP2 flushVoidAndReset (closing session)", false)
         if !activeSentences.isEmpty {
-            let voidMap = R6X9AccessoryNMEA.voidLocationSentences(at: nextMonotonicUTCDate())
+            let voidCandidate = computeCandidateUTCTimestamp()
+            let voidMap = R6X9AccessoryNMEA.voidLocationSentences(at: voidCandidate.date)
             let voidList = activeSentences.sorted().compactMap { voidMap[$0] }
             if !voidList.isEmpty, let voidMsg = try? R6X9AccessoryNMEA.locationMessage(sentences: voidList) {
                 link.sendBestEffort(voidMsg, timeout: 0.2)
@@ -593,6 +1076,10 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     @Published public private(set) var linkState: R6X9IAP2LinkState = .disconnected
     @Published public private(set) var latestNMEASentences: [String] = []
     @Published public private(set) var framesSent: UInt64 = 0
+    @Published public private(set) var droppedInvalidFrames: UInt64 = 0
+    @Published public private(set) var latestFrameDiagnostics: R6X9NMEAFrameDiagnostics? = nil
+    public private(set) var recentFrameDiagnostics: [R6X9NMEAFrameDiagnostics] = []
+    /// Retained for API stability; emission cadence is strictly steady 5 Hz (`0.20s`).
     @Published public private(set) var isFastBursting: Bool = false
 
     @Published public private(set) var isMFiReady: Bool = false
@@ -632,6 +1119,21 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
 
     public var isSimulating: Bool { status == .active }
     public var isTransitioning: Bool { stepTransitionProgress?.isActive == true }
+    private var effectiveLongJumpThresholdMeters: Double {
+        let km = stepDistanceKm.isFinite ? max(1.0, stepDistanceKm) : 15.0
+        return km * 1_000.0
+    }
+    private var effectiveMinStageDurationSeconds: TimeInterval {
+        stepIntervalSeconds.isFinite ? max(0.20, stepIntervalSeconds) : R6X9StepTransitionDriver.stepDurationSeconds
+    }
+    /// True only once iAP2 identification, MFi authentication, and `0xFFFA` subscription are all active.
+    public var isOfficialSubscriptionComplete: Bool {
+        isSimulating
+            && isAuthenticated
+            && isSubscribedByLocationd
+            && accessoryConnectionState == .connected
+            && !activeSubscribedSentences.isEmpty
+    }
     /// Strict lock check: Green ONLY when session is connected AND CoreLocation reports `isProducedByAccessory && Δ < 100m`.
     public var isVerifiedLocked: Bool {
         isSimulating
@@ -675,7 +1177,11 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     private var activeSession: R6X9RealAccessorySession?
     private var stepTransitionTask: Task<Void, Never>?
     private var activeStepTransitionID: UUID? = nil
+    private var activeTransitionStartedAt: TimeInterval = 0
+    private var activeTransitionDestination: R6X9Coordinate? = nil
+    private var lastLoggedTransitionStage: Int = 0
     private var currentTarget: R6X9Coordinate?
+    private var hadKnownOriginAtSessionStart: Bool = false
     private var authTimeoutTask: Task<Void, Never>?
     private var nudgeTask: Task<Void, Never>?
     private var subscriptionPulseTask: Task<Void, Never>?
@@ -782,8 +1288,10 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
 
         cancelWatchdogs()
         cancelStepTransition()
-        activeSession?.stop()
-        activeSession = nil
+        if let previousSession = activeSession {
+            activeSession = nil
+            await previousSession.stopAndWait()
+        }
 
         status = .connecting
         linkState = .openingChannel
@@ -798,8 +1306,9 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
 
         let cachedCLCoord = clManager.location.map { R6X9Coordinate($0.coordinate, altitude: $0.altitude) }
         let origin = lastKnownRealLocation ?? cachedCLCoord
+        hadKnownOriginAtSessionStart = (origin != nil)
         let jumpMeters = origin?.distance(to: coordinate) ?? 0.0
-        let needsSevenStep = steppedTransitionEnabled && (origin != nil) && jumpMeters > R6X9StepTransitionDriver.longJumpThresholdMeters
+        let needsSevenStep = steppedTransitionEnabled && (origin != nil) && jumpMeters > effectiveLongJumpThresholdMeters
         _ = advanceSessionGeneration()
         activePhaseWallStart = Date()
         officialEAAccessoryCount = EAAccessoryManager.shared().connectedAccessories.count
@@ -828,9 +1337,22 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             )
         )
 
-        // If >15km, seed session at step 1/7 immediately so the very first NMEA frame starts smoothly along the Great Circle
-        let initialWaypoints = needsSevenStep ? R6X9StepTransitionDriver.buildSevenStepWaypoints(from: origin!, to: coordinate) : []
-        let firstEmitTarget = initialWaypoints.first ?? R6X9AccessoryTarget(coordinate: coordinate)
+        // Never pre-jump before official 0xFFFA subscription completes; seed stationary at origin when >15km.
+        let firstEmitTarget: R6X9AccessoryTarget
+        if needsSevenStep, let startOrigin = origin {
+            firstEmitTarget = R6X9AccessoryTarget(
+                latitude: startOrigin.latitude,
+                longitude: startOrigin.longitude,
+                altitude: startOrigin.altitude,
+                speedKnots: 0.0,
+                courseDegrees: R6X9AccessoryNMEA.normalizeCourseDegrees(startOrigin.bearing(to: coordinate))
+            )
+        } else {
+            firstEmitTarget = R6X9AccessoryTarget(coordinate: coordinate)
+        }
+        droppedInvalidFrames = 0
+        latestFrameDiagnostics = nil
+        recentFrameDiagnostics.removeAll()
 
         let session = R6X9RealAccessorySession(
             initialTarget: firstEmitTarget,
@@ -855,6 +1377,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             Task { @MainActor [weak self] in
                 guard let self, self.activeSession?.sessionID == session.sessionID else { return }
                 self.framesSent = snap.packetsAcknowledged
+                self.droppedInvalidFrames = snap.droppedInvalidFrames
                 self.isAuthenticated = snap.authenticated
                 self.activeSubscribedSentences = snap.activeSentences
                 self.isSubscribedByLocationd = !snap.activeSentences.isEmpty
@@ -870,6 +1393,9 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                     self.cancelHoldRecoveryTasks(reason: "accessory_error")
                 } else if !snap.isRunning || snap.sessionState == "location_stopped" || snap.sessionState == "reconnecting" {
                     self.accessoryConnectionState = .disconnected
+                    if snap.sessionState == "reconnecting" && self.activeStepTransitionID != nil && self.stepTransitionTask == nil {
+                        self.cancelStepTransition()
+                    }
                     self.cancelHoldRecoveryTasks(reason: "accessory_disconnected")
                 } else if snap.authenticated && snap.identified && !snap.activeSentences.isEmpty {
                     self.accessoryConnectionState = .connected
@@ -909,7 +1435,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             Task { @MainActor [weak self] in
                 guard let self, self.activeSession?.sessionID == session.sessionID else { return }
                 self.latestNMEASentences = sentences
-                self.isFastBursting = isBurst
+                self.isFastBursting = false
                 self.framesSent = totalAck
                 self.lastSuccessfulTransmissionAt = txDate
                 // Track last transmitted coordinate strictly separate from CoreLocation's lastReceivedCoordinate
@@ -923,6 +1449,70 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                     activeSentences: self.activeSubscribedSentences,
                     lastTransmissionAt: txDate
                 )
+            }
+        }
+
+        session.onFrameDiagnostics = { [weak self] diag in
+            Task { @MainActor [weak self] in
+                guard let self, self.activeSession?.sessionID == session.sessionID else { return }
+                self.latestFrameDiagnostics = diag
+                self.recentFrameDiagnostics.append(diag)
+                if self.recentFrameDiagnostics.count > 60 {
+                    self.recentFrameDiagnostics.removeFirst(self.recentFrameDiagnostics.count - 60)
+                }
+            }
+        }
+
+        session.onTrajectoryProgress = { [weak self] trajID, progress in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.activeSession?.sessionID == session.sessionID,
+                      self.activeStepTransitionID == trajID else { return }
+                if let progress {
+                    self.activeHeadingDegrees = progress.headingDegrees
+                    self.stepTransitionProgress = progress
+                    if progress.currentStep != self.lastLoggedTransitionStage {
+                        self.lastLoggedTransitionStage = progress.currentStep
+                        let shortID = String(trajID.uuidString.prefix(8))
+                        R6X9DiscordLogger.shared.log(
+                            .iap2,
+                            String(
+                                format: "StepTransition step %d/%d | id=%@ | coord=%@ | rem=%.1fkm | crs=%.1f",
+                                progress.currentStep,
+                                progress.totalSteps,
+                                shortID,
+                                progress.currentCoordinate.formattedString,
+                                progress.remainingDistanceMeters / 1000.0,
+                                progress.headingDegrees
+                            )
+                        )
+                    }
+                } else if let arrived = self.activeTransitionDestination {
+                    let shortID = String(trajID.uuidString.prefix(8))
+                    let startedAt = self.activeTransitionStartedAt
+                    self.stepTransitionTask?.cancel()
+                    self.stepTransitionTask = nil
+                    self.activeStepTransitionID = nil
+                    self.activeTransitionDestination = nil
+                    self.activeTransitionStartedAt = 0
+                    self.lastLoggedTransitionStage = 0
+                    self.stepTransitionProgress = nil
+                    _ = self.advanceSessionGeneration()
+                    self.activePhaseWallStart = Date()
+                    self.lastStepCompletedAt = ProcessInfo.processInfo.systemUptime
+                    self.consecutiveSnapbackReadings = 0
+                    let elapsed = startedAt > 0 ? max(0.0, self.lastStepCompletedAt - startedAt) : 0.0
+                    R6X9DiscordLogger.shared.log(
+                        .iap2,
+                        String(
+                            format: "StepTransition COMPLETED | arrived at %@ | id=%@ | elapsed=%.1fs",
+                            arrived.formattedString,
+                            shortID,
+                            elapsed
+                        )
+                    )
+                    self.onStepTransitionArrived?(arrived)
+                }
             }
         }
 
@@ -952,6 +1542,10 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                 self.activeSubscribedSentences = []
                 self.isSubscribedByLocationd = false
                 self.isAdoptedByLocationd = false
+                if self.activeStepTransitionID != nil {
+                    R6X9DiscordLogger.shared.log(.iap2, "StepTransition PAUSED/CLEARED on 0xFFFC StopLocationInformation")
+                    self.cancelStepTransition()
+                }
                 self.cancelHoldRecoveryTasks(reason: "accessory_location_stopped")
                 self.activeSession?.markCoreLocationConfirmed(false)
             }
@@ -1036,158 +1630,146 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             activeHeadingDegrees = headingDegrees
         }
 
-        // <= 15 km (or continuous route/joystick ticks, or stepped transitions disabled): instant update inside same session
-        if !fastSwitch || !steppedTransitionEnabled || jumpMeters <= R6X9StepTransitionDriver.longJumpThresholdMeters {
-            if fastSwitch {
-                cancelStepTransition()
-                resetRecoveryBudgetForNewTarget()
-                _ = advanceSessionGeneration()
-                activePhaseWallStart = Date()
-                lastStepCompletedAt = ProcessInfo.processInfo.systemUptime
-            }
-            let target = R6X9AccessoryTarget(
-                coordinate: coordinate,
-                speedMetersPerSecond: speedMetersPerSecond,
-                headingDegrees: headingDegrees
-            )
-            activeSession?.setEmittedTarget(target, burstSeconds: fastSwitch ? 12.0 : 2.0)
+        // Do not let background continuous source ticks (joystick/route/jitter) wipe an active long-jump transition.
+        if !fastSwitch && isTransitioning {
             return
         }
 
-        // > 15 km: single deterministic 7-step Great-Circle Task (1.5s between steps, no Δ==0 wait)
-        resetRecoveryBudgetForNewTarget()
-        _ = advanceSessionGeneration()
-        activePhaseWallStart = Date()
-        launchSevenStepTransition(from: liveOrigin, to: coordinate)
+        let thresholdMeters = effectiveLongJumpThresholdMeters
+        if steppedTransitionEnabled && jumpMeters > thresholdMeters {
+            // > threshold: single deterministic 7-step Great-Circle trajectory evaluated at 5 Hz
+            resetRecoveryBudgetForNewTarget()
+            _ = advanceSessionGeneration()
+            activePhaseWallStart = Date()
+            launchSevenStepTransition(from: liveOrigin, to: coordinate)
+            return
+        }
+
+        // <= threshold (or stepped transitions disabled): seamless update inside same session
+        if fastSwitch {
+            cancelStepTransition()
+            resetRecoveryBudgetForNewTarget()
+            _ = advanceSessionGeneration()
+            activePhaseWallStart = Date()
+            lastStepCompletedAt = ProcessInfo.processInfo.systemUptime
+        }
+        let target = R6X9AccessoryTarget(
+            coordinate: coordinate,
+            speedMetersPerSecond: speedMetersPerSecond,
+            headingDegrees: headingDegrees
+        )
+        let shouldResetAnchor = fastSwitch || (jumpMeters > 100.0)
+        activeSession?.setEmittedTarget(target, burstSeconds: 0.0, resetKinematicAnchor: shouldResetAnchor)
     }
 
-    /// Runs a single cancelable 7-step Great-Circle progression (`[0.05, 0.12, 0.25, 0.45, 0.70, 0.88, 1.0]`)
-    /// sleeping 1.5s between steps without ever waiting for `Δ == 0` from CoreLocation.
+    /// Arms a single cancelable, kinematically bounded 7-stage Great-Circle trajectory evaluated at every 5 Hz NMEA tick.
+    /// Waits atomically until official `0xFFFA` subscription is active before emitting any transition frame.
     private func launchSevenStepTransition(from origin: R6X9Coordinate, to destination: R6X9Coordinate) {
         cancelStepTransition()
-        let waypoints = R6X9StepTransitionDriver.buildSevenStepWaypoints(from: origin, to: destination)
-        let totalDistance = origin.distance(to: destination)
-        guard !waypoints.isEmpty else {
+        let minStageDuration = effectiveMinStageDurationSeconds
+        guard let trajectory = R6X9StepTransitionDriver.makeTrajectory(
+            from: origin,
+            to: destination,
+            minStageDurationSeconds: minStageDuration
+        ) else {
             R6X9DiscordLogger.shared.logWarning("StepTransition", "aborted: invalid origin or destination coordinates", category: .iap2)
             return
         }
 
-        let transitionID = UUID()
+        let transitionID = trajectory.id
         let shortID = String(transitionID.uuidString.prefix(8))
-        let startedAt = ProcessInfo.processInfo.systemUptime
         activeStepTransitionID = transitionID
+        activeTransitionDestination = destination
+        activeTransitionStartedAt = ProcessInfo.processInfo.systemUptime
+        lastLoggedTransitionStage = 0
 
         R6X9DiscordLogger.shared.log(
             .iap2,
             String(
-                format: "StepTransition ARMED | id=%@ | steps=%d | dist=%.1fkm | origin=%@ | target=%@",
+                format: "StepTransition ARMED | id=%@ | steps=%d | dist=%.1fkm | est=%.1fs | subComplete=%@ | origin=%@ | target=%@",
                 shortID,
-                waypoints.count,
-                totalDistance / 1000.0,
+                trajectory.totalSteps,
+                trajectory.totalDistanceMeters / 1000.0,
+                trajectory.totalDurationSeconds,
+                isOfficialSubscriptionComplete ? "true" : "false",
                 origin.formattedString,
                 destination.formattedString
             )
         )
 
+        let initialCourse = R6X9AccessoryNMEA.normalizeCourseDegrees(origin.bearing(to: destination))
+        stepTransitionProgress = R6X9StepTransitionProgress(
+            trajectoryID: transitionID,
+            currentCoordinate: origin,
+            destination: destination,
+            currentStep: 1,
+            totalSteps: trajectory.totalSteps,
+            remainingDistanceMeters: trajectory.totalDistanceMeters,
+            totalDistanceMeters: trajectory.totalDistanceMeters,
+            headingDegrees: initialCourse,
+            isActive: true,
+            continuousFraction: 0.0
+        )
+
         stepTransitionTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let totalSteps = waypoints.count
-            for (idx, wp) in waypoints.enumerated() {
-                let stepNum = idx + 1
+            let warnDeadline = ProcessInfo.processInfo.systemUptime + 10.0
+            var loggedWaitWarning = false
+            var loggedWaiting = false
+
+            while true {
                 guard !Task.isCancelled, self.activeStepTransitionID == transitionID, self.isSimulating else {
                     if self.activeStepTransitionID == transitionID {
-                        self.activeStepTransitionID = nil
-                        self.stepTransitionProgress = nil
-                        self.stepTransitionTask = nil
+                        self.cancelStepTransition()
                     }
-                    R6X9DiscordLogger.shared.log(.iap2, "StepTransition ABORTED | id=\(shortID) | atStep=\(stepNum)/\(totalSteps) | reason=cancelled_or_stopped")
+                    R6X9DiscordLogger.shared.log(.iap2, "StepTransition ABORTED | id=\(shortID) | reason=cancelled_waiting_subscription")
                     return
                 }
-                if self.accessoryConnectionState == .error || self.accessoryConnectionState == .disconnected {
+                if self.accessoryConnectionState == .error {
                     if self.activeStepTransitionID == transitionID {
-                        self.activeStepTransitionID = nil
-                        self.stepTransitionProgress = nil
-                        self.stepTransitionTask = nil
+                        self.cancelStepTransition()
                     }
-                    R6X9DiscordLogger.shared.log(.iap2, "StepTransition ABORTED | id=\(shortID) | atStep=\(stepNum)/\(totalSteps) | reason=accessory_\(self.accessoryConnectionState.rawValue)")
+                    R6X9DiscordLogger.shared.log(.iap2, "StepTransition ABORTED | id=\(shortID) | reason=accessory_error_waiting_subscription")
                     return
                 }
-                let coord = wp.r6x9Coordinate
-                let remainingMeters = stepNum == totalSteps ? 0.0 : coord.distance(to: destination)
-                self.activeHeadingDegrees = wp.courseDegrees
-                self.stepTransitionProgress = R6X9StepTransitionProgress(
-                    currentCoordinate: coord,
-                    destination: destination,
-                    currentStep: stepNum,
-                    totalSteps: totalSteps,
-                    remainingDistanceMeters: remainingMeters,
-                    totalDistanceMeters: totalDistance,
-                    headingDegrees: wp.courseDegrees,
-                    isActive: true
-                )
-                self.activeSession?.setEmittedTarget(wp, burstSeconds: 3.0)
-                R6X9DiscordLogger.shared.log(
-                    .iap2,
-                    String(
-                        format: "StepTransition step %d/%d | id=%@ | coord=%@ | rem=%.1fkm | crs=%.1f | spd=%.1fkt",
-                        stepNum,
-                        totalSteps,
-                        shortID,
-                        coord.formattedString,
-                        remainingMeters / 1000.0,
-                        wp.courseDegrees,
-                        wp.speedKnots
-                    )
-                )
 
-                if stepNum < totalSteps {
-                    do {
-                        try await Task.sleep(nanoseconds: R6X9StepTransitionDriver.stepSleepNanoseconds)
-                    } catch {
-                        if self.activeStepTransitionID == transitionID {
-                            self.activeStepTransitionID = nil
-                            self.stepTransitionProgress = nil
-                            self.stepTransitionTask = nil
-                        }
-                        R6X9DiscordLogger.shared.log(.iap2, "StepTransition ABORTED | id=\(shortID) | atStep=\(stepNum)/\(totalSteps) | reason=sleep_cancelled")
-                        return
-                    }
+                if self.isOfficialSubscriptionComplete,
+                   self.activeSession?.startStepTrajectory(trajectory, minStageDurationSeconds: minStageDuration) == true {
+                    break
                 }
+
+                if !loggedWaiting {
+                    loggedWaiting = true
+                    R6X9DiscordLogger.shared.log(.iap2, "StepTransition WAITING_SUBSCRIPTION | id=\(shortID) (awaiting 0xFFFA before emitting transition)")
+                } else if !loggedWaitWarning && ProcessInfo.processInfo.systemUptime >= warnDeadline {
+                    loggedWaitWarning = true
+                    R6X9DiscordLogger.shared.log(.iap2, "StepTransition still awaiting 0xFFFA subscription (>10s) | id=\(shortID) — keeping transition armed while session is active")
+                }
+
+                try? await Task.sleep(nanoseconds: 50_000_000)
             }
 
-            guard !Task.isCancelled, self.activeStepTransitionID == transitionID, self.isSimulating else { return }
-            // Snap cleanly to final destination, reset transition state, and start 12s Anti-Snapback Grace Period
-            let finalTarget = R6X9AccessoryTarget(
-                latitude: destination.latitude,
-                longitude: destination.longitude,
-                altitude: destination.altitude,
-                speedKnots: 0.0,
-                courseDegrees: self.activeHeadingDegrees
-            )
-            self.activeSession?.setEmittedTarget(finalTarget, burstSeconds: 18.0)
-            self.activeStepTransitionID = nil
-            self.stepTransitionProgress = nil
-            self.stepTransitionTask = nil
-            _ = self.advanceSessionGeneration()
-            self.activePhaseWallStart = Date()
-            self.lastStepCompletedAt = ProcessInfo.processInfo.systemUptime
-            self.consecutiveSnapbackReadings = 0
-            let elapsed = max(0.0, self.lastStepCompletedAt - startedAt)
+            self.activeTransitionStartedAt = ProcessInfo.processInfo.systemUptime
             R6X9DiscordLogger.shared.log(
                 .iap2,
                 String(
-                    format: "StepTransition COMPLETED | arrived at %@ | id=%@ | elapsed=%.1fs",
-                    destination.formattedString,
+                    format: "StepTransition STARTED (subscribed) | id=%@ | steps=%d | dist=%.1fkm | est=%.1fs",
                     shortID,
-                    elapsed
+                    trajectory.totalSteps,
+                    trajectory.totalDistanceMeters / 1000.0,
+                    trajectory.totalDurationSeconds
                 )
             )
-            self.onStepTransitionArrived?(destination)
+            self.stepTransitionTask = nil
         }
     }
 
     private func cancelStepTransition() {
+        activeSession?.cancelStepTrajectory()
         activeStepTransitionID = nil
+        activeTransitionDestination = nil
+        activeTransitionStartedAt = 0
+        lastLoggedTransitionStage = 0
         stepTransitionTask?.cancel()
         stepTransitionTask = nil
         stepTransitionProgress = nil
@@ -1204,8 +1786,8 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     }
 
     public func triggerFastBurst() {
-        isFastBursting = true
-        activeSession?.triggerFastBurst(seconds: 15.0)
+        // Audited: cadence is fixed at steady 5 Hz (`0.20s`); retained as safe no-op for API stability.
+        isFastBursting = false
     }
 
     public func stopSimulation() async {
@@ -1215,8 +1797,15 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             pendingAuthContinuation = nil
             pending.resume(throwing: CancellationError())
         }
-        activeSession?.stop()
-        activeSession = nil
+        let txCoordStr = lastTransmittedCoordinate?.formattedString ?? "none"
+        let rxCoordStr = lastReceivedCoordinate?.formattedString ?? "none"
+        let finalCLSrcStr = locationSourceState.rawValue
+        let finalFramesSent = framesSent
+
+        if let previousSession = activeSession {
+            activeSession = nil
+            await previousSession.stopAndWait()
+        }
         stopLocationMonitoring()
 
         status = .idle
@@ -1228,11 +1817,18 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         isSubscribedByLocationd = false
         accessoryConnectionState = isMFiReady ? .disconnected : .unavailable
         locationSourceState = .noValidSource
+        isProducedByAccessory = false
+        isSimulatedBySoftware = false
         lastTransmittedCoordinate = nil
+        lastReceivedCoordinate = nil
+        hadKnownOriginAtSessionStart = false
         accessorySessionState = "idle"
         lastSuccessfulTransmissionAt = nil
         accessoryReconnectCount = 0
         isFastBursting = false
+        droppedInvalidFrames = 0
+        latestFrameDiagnostics = nil
+        recentFrameDiagnostics.removeAll()
         isAdoptedByLocationd = false
         convergenceDistanceMeters = nil
         cancelHoldRecoveryTasks(reason: "stopped")
@@ -1243,11 +1839,9 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         lastLocationReceivedWallAt = nil
         lastWatchdogSampleAt = 0
         resetDeadReckoningTracker()
-        let txCoordStr = lastTransmittedCoordinate?.formattedString ?? "none"
-        let rxCoordStr = lastReceivedCoordinate?.formattedString ?? "none"
         R6X9DiscordLogger.shared.log(
             .iap2,
-            "Virtual MFi GPS STOPPED | txAckFrames=\(framesSent) | lastTX=\(txCoordStr) | lastRX=\(rxCoordStr) | finalCLSrc=\(locationSourceState.rawValue)"
+            "Virtual MFi GPS STOPPED | txAckFrames=\(finalFramesSent) | lastTX=\(txCoordStr) | lastRX=\(rxCoordStr) | finalCLSrc=\(finalCLSrcStr)"
         )
 
         if isPreviewingRealLocation {
@@ -1283,6 +1877,25 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         subscriptionPulseTask?.cancel()
         subscriptionPulseTask = nil
         scheduleLockWatchdog()
+
+        // Resume any remaining distance cleanly after a 0xFFFC pause or mid-flight socket reconnect.
+        if isSimulating, activeStepTransitionID == nil, let goal = currentTarget {
+            let currentOrigin = activeSession?.currentEmittedCoordinate()
+                ?? lastTransmittedCoordinate
+                ?? lastKnownRealLocation
+            if let currentOrigin {
+                let gap = currentOrigin.distance(to: goal)
+                if steppedTransitionEnabled && gap > effectiveLongJumpThresholdMeters {
+                    launchSevenStepTransition(from: currentOrigin, to: goal)
+                } else if gap > 1.0 {
+                    activeSession?.setEmittedTarget(
+                        R6X9AccessoryTarget(coordinate: goal),
+                        burstSeconds: 0.0,
+                        resetKinematicAnchor: true
+                    )
+                }
+            }
+        }
     }
 
     private func scheduleLockWatchdog() {
@@ -1475,8 +2088,9 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         let newSourceState: R6X9LocationSourceState = produced ? .accessoryAccepted : (simulated ? .simulatedSoftware : .systemFallback)
         locationSourceState = newSourceState
         if newSourceState != previousSourceState {
+            let nmeaSummary = latestFrameDiagnostics?.formattedSummary ?? "none"
             R6X9DiscordLogger.shared.logCoreLocationCallback(
-                "CL SOURCE TRANSITION: \(previousSourceState.rawValue) -> \(newSourceState.rawValue) | acc=\(produced) sim=\(simulated)",
+                "CL SOURCE TRANSITION: \(previousSourceState.rawValue) -> \(newSourceState.rawValue) | acc=\(produced) sim=\(simulated) | droppedFrames=\(droppedInvalidFrames) | lastNMEA=[\(nmeaSummary)]",
                 urgent: true
             )
         }
@@ -1485,6 +2099,25 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             let real = R6X9Coordinate(location.coordinate, altitude: location.altitude)
             lastKnownRealLocation = real
             activeSession?.setFallbackRealLocation(real)
+            if isSimulating && !hadKnownOriginAtSessionStart {
+                hadKnownOriginAtSessionStart = true
+                if steppedTransitionEnabled,
+                   !isTransitioning,
+                   !isAdoptedByLocationd,
+                   let goal = currentTarget,
+                   real.distance(to: goal) > effectiveLongJumpThresholdMeters {
+                    R6X9DiscordLogger.shared.log(
+                        .iap2,
+                        "Cold-start real location acquired (\(real.formattedString)) — arming 7-step transition to \(goal.formattedString)"
+                    )
+                    activeSession?.setEmittedTarget(
+                        R6X9AccessoryTarget(coordinate: real),
+                        burstSeconds: 0.0,
+                        resetKinematicAnchor: true
+                    )
+                    launchSevenStepTransition(from: real, to: goal)
+                }
+            }
         }
 
         let referenceCoord = stepTransitionProgress?.currentCoordinate ?? currentTarget
@@ -1724,7 +2357,6 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         if consecutiveSnapbackReadings < Self.requiredConsecutiveSnapbackReadings {
             consecutiveSnapbackReadings += 1
         }
-        activeSession?.triggerFastBurst(seconds: 15.0)
         if consecutiveSnapbackReadings < Self.requiredConsecutiveSnapbackReadings {
             holdRecoveryState = .monitoring(
                 falseCount: consecutiveSnapbackReadings,
@@ -1785,14 +2417,24 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                 finalTarget.formattedString
             )
         )
-        let holdTarget = R6X9AccessoryTarget(
-            latitude: finalTarget.latitude,
-            longitude: finalTarget.longitude,
-            altitude: finalTarget.altitude,
-            speedKnots: 0.0,
-            courseDegrees: activeHeadingDegrees
-        )
-        activeSession?.setEmittedTarget(holdTarget, burstSeconds: 20.0)
+        let emittedCoord = activeSession?.currentEmittedCoordinate() ?? finalTarget
+        let gapFromEmitted = emittedCoord.distance(to: finalTarget)
+        if steppedTransitionEnabled && gapFromEmitted > effectiveLongJumpThresholdMeters {
+            launchSevenStepTransition(from: emittedCoord, to: finalTarget)
+        } else {
+            let holdTarget = R6X9AccessoryTarget(
+                latitude: finalTarget.latitude,
+                longitude: finalTarget.longitude,
+                altitude: finalTarget.altitude,
+                speedKnots: 0.0,
+                courseDegrees: activeHeadingDegrees
+            )
+            activeSession?.setEmittedTarget(
+                holdTarget,
+                burstSeconds: 0.0,
+                resetKinematicAnchor: gapFromEmitted > 50.0
+            )
+        }
         nudgeCoreLocation(renewSession: true)
     }
 }

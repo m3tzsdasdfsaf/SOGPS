@@ -124,6 +124,140 @@ public struct R6X9NMEASelfTestFailure: Equatable, Sendable {
     }
 }
 
+public struct R6X9NMEAFrameReference: Equatable, Sendable {
+    public let coordinate: R6X9Coordinate
+    public let utcEpoch: TimeInterval
+    public let monotonicUptime: TimeInterval
+    public let speedKnots: Double
+    public let courseDegrees: Double
+
+    public init(
+        coordinate: R6X9Coordinate,
+        utcEpoch: TimeInterval,
+        monotonicUptime: TimeInterval,
+        speedKnots: Double,
+        courseDegrees: Double
+    ) {
+        self.coordinate = coordinate
+        self.utcEpoch = utcEpoch
+        self.monotonicUptime = monotonicUptime
+        self.speedKnots = speedKnots
+        self.courseDegrees = courseDegrees
+    }
+}
+
+/// Per-frame NMEA emission diagnostics separating frame timestamp, step distance,
+/// declared vs implied speed, actual frame interval, and session subscription state.
+public struct R6X9NMEAFrameDiagnostics: Equatable, Sendable {
+    public let frameIndex: UInt64
+    public let utcTimestamp: Date
+    public let nmeaUTCClock: String
+    public let distanceFromPreviousMeters: Double
+    public let declaredSpeedKnots: Double
+    public let impliedSpeedKnots: Double
+    public let declaredCourseDegrees: Double
+    public let actualIntervalSeconds: Double
+    public let utcIntervalSeconds: Double
+    public let subscriptionState: String
+    public let isSubscribed: Bool
+    public let isAnchorReset: Bool
+
+    public init(
+        frameIndex: UInt64,
+        utcTimestamp: Date,
+        nmeaUTCClock: String,
+        distanceFromPreviousMeters: Double,
+        declaredSpeedKnots: Double,
+        impliedSpeedKnots: Double,
+        declaredCourseDegrees: Double,
+        actualIntervalSeconds: Double,
+        utcIntervalSeconds: Double,
+        subscriptionState: String,
+        isSubscribed: Bool,
+        isAnchorReset: Bool
+    ) {
+        self.frameIndex = frameIndex
+        self.utcTimestamp = utcTimestamp
+        self.nmeaUTCClock = nmeaUTCClock
+        self.distanceFromPreviousMeters = distanceFromPreviousMeters
+        self.declaredSpeedKnots = declaredSpeedKnots
+        self.impliedSpeedKnots = impliedSpeedKnots
+        self.declaredCourseDegrees = declaredCourseDegrees
+        self.actualIntervalSeconds = actualIntervalSeconds
+        self.utcIntervalSeconds = utcIntervalSeconds
+        self.subscriptionState = subscriptionState
+        self.isSubscribed = isSubscribed
+        self.isAnchorReset = isAnchorReset
+    }
+
+    public var formattedSummary: String {
+        String(
+            format: "frame=#%llu | utc=%@ | dist=%.2fm | spdDecl=%.1fkt spdImpl=%.1fkt | crs=%.1f° | dtAct=%.3fs dtUTC=%.3fs | sub=%@%@ | state=%@",
+            frameIndex,
+            nmeaUTCClock,
+            distanceFromPreviousMeters,
+            declaredSpeedKnots,
+            impliedSpeedKnots,
+            declaredCourseDegrees,
+            actualIntervalSeconds,
+            utcIntervalSeconds,
+            isSubscribed ? "true" : "false",
+            isAnchorReset ? " [anchor]" : "",
+            subscriptionState
+        )
+    }
+}
+
+public enum R6X9NMEAFrameIntegrityError: LocalizedError, Equatable, Sendable {
+    case subscriptionInactive(state: String)
+    case targetValidationFailed(R6X9NMEAValidationError)
+    case speedExceedsNMEACeiling(knots: Double, maxKnots: Double)
+    case courseOutOfRange(degrees: Double)
+    case invalidFixParameters(fixQuality: Int, satellites: Int, hdop: Double)
+    case nonPositiveFrameInterval(dtSeconds: Double)
+    case implausibleFrameDisplacement(distanceMeters: Double, dtSeconds: Double, impliedKnots: Double)
+    case stationarySpeedContradiction(declaredKnots: Double, distanceMeters: Double)
+    case unannouncedMovementContradiction(distanceMeters: Double, declaredKnots: Double)
+    case speedDisplacementMismatch(declaredKnots: Double, impliedKnots: Double, distanceMeters: Double, dtSeconds: Double)
+    case courseBearingMismatch(declaredDegrees: Double, actualBearingDegrees: Double, angularErrorDegrees: Double)
+    case emptySentenceBatch
+    case sentenceChecksumFailed(reason: String)
+    case crossSentenceInconsistency(detail: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .subscriptionInactive(let state):
+            return "Official subscription inactive (\(state))"
+        case .targetValidationFailed(let err):
+            return err.errorDescription ?? String(describing: err)
+        case .speedExceedsNMEACeiling(let knots, let maxKnots):
+            return String(format: "Declared speed %.1fkt exceeds NMEA ceiling %.1fkt", knots, maxKnots)
+        case .courseOutOfRange(let degrees):
+            return String(format: "Course out of range [0, 360): %.2f°", degrees)
+        case .invalidFixParameters(let fixQuality, let satellites, let hdop):
+            return String(format: "Invalid fix parameters (fixQ=%d, sats=%d, hdop=%.2f)", fixQuality, satellites, hdop)
+        case .nonPositiveFrameInterval(let dt):
+            return String(format: "Non-positive frame interval (dt=%.4fs)", dt)
+        case .implausibleFrameDisplacement(let dist, let dt, let implied):
+            return String(format: "Implausible displacement (dist=%.1fm, dt=%.3fs, implied=%.1fkt)", dist, dt, implied)
+        case .stationarySpeedContradiction(let decl, let dist):
+            return String(format: "Stationary contradiction (declared=%.1fkt while dist=%.3fm)", decl, dist)
+        case .unannouncedMovementContradiction(let dist, let decl):
+            return String(format: "Unannounced movement (dist=%.2fm while declared=%.1fkt)", dist, decl)
+        case .speedDisplacementMismatch(let decl, let implied, let dist, let dt):
+            return String(format: "Speed/displacement mismatch (decl=%.1fkt, impl=%.1fkt, dist=%.2fm, dt=%.3fs)", decl, implied, dist, dt)
+        case .courseBearingMismatch(let decl, let actual, let err):
+            return String(format: "Course/bearing mismatch (decl=%.1f°, actual=%.1f°, err=%.1f°)", decl, actual, err)
+        case .emptySentenceBatch:
+            return "Empty outgoing NMEA sentence batch"
+        case .sentenceChecksumFailed(let reason):
+            return "Sentence checksum/framing failed: \(reason)"
+        case .crossSentenceInconsistency(let detail):
+            return "Cross-sentence inconsistency: \(detail)"
+        }
+    }
+}
+
 private final class R6X9NMEAChecksumDiagnosticThrottle: @unchecked Sendable {
     static let shared = R6X9NMEAChecksumDiagnosticThrottle()
 
@@ -423,6 +557,374 @@ public enum R6X9AccessoryNMEA {
         return failures
     }
 
+    public static let knotsPerMeterPerSecond: Double = 1.9438444924406
+    public static let maxValidNMEASpeedKnots: Double = 999.9
+
+    public static func normalizeCourseDegrees(_ degrees: Double) -> Double {
+        guard degrees.isFinite else { return 0.0 }
+        var normalized = ((degrees.truncatingRemainder(dividingBy: 360.0)) + 360.0).truncatingRemainder(dividingBy: 360.0)
+        if normalized >= 359.95 || abs(normalized) < 1e-9 {
+            normalized = 0.0
+        }
+        return normalized
+    }
+
+    public static func shortestAngularDifferenceDegrees(_ a: Double, _ b: Double) -> Double {
+        let diff = abs(normalizeCourseDegrees(a) - normalizeCourseDegrees(b))
+        return min(diff, 360.0 - diff)
+    }
+
+    public static func utcClockString(for date: Date) -> String {
+        utcTimestampStrings(for: date).clock
+    }
+
+    /// Returns the smallest epoch strictly greater than `previousEpoch` whose truncated UTC centisecond (`HHMMSS.ss`) advances by at least +0.01s.
+    public static func nextDistinctCentisecondEpoch(after previousEpoch: TimeInterval) -> TimeInterval {
+        let nextCenti = (floor(previousEpoch * 100.0) + 1.0) / 100.0 + 0.0001
+        return max(previousEpoch + 0.01, nextCenti)
+    }
+
+    /// Validates subscription state, target bounds, fix parameters, inter-frame kinematic
+    /// consistency (distance, speed, course, interval), sentence checksums, and cross-sentence
+    /// `$GPGGA`/`$GPRMC` agreement before transmitting any frame.
+    public static func validateFrameConsistency(
+        target: R6X9AccessoryTarget,
+        utcDate: Date,
+        previousFrame: R6X9NMEAFrameReference?,
+        actualIntervalSeconds: Double,
+        isSubscribed: Bool,
+        subscriptionState: String,
+        fixQuality: Int,
+        satellites: Int,
+        hdop: Double,
+        outgoingSentences: [String],
+        isAnchorReset: Bool = false,
+        now: Date = Date()
+    ) -> Result<Void, R6X9NMEAFrameIntegrityError> {
+        guard isSubscribed else {
+            return .failure(.subscriptionInactive(state: subscriptionState))
+        }
+        if case .failure(let targetErr) = validateTarget(
+            target,
+            at: utcDate,
+            previousEpoch: previousFrame?.utcEpoch,
+            now: now
+        ) {
+            return .failure(.targetValidationFailed(targetErr))
+        }
+        guard target.speedKnots <= maxValidNMEASpeedKnots else {
+            return .failure(.speedExceedsNMEACeiling(knots: target.speedKnots, maxKnots: maxValidNMEASpeedKnots))
+        }
+        guard target.courseDegrees >= 0.0 && target.courseDegrees < 360.0 else {
+            return .failure(.courseOutOfRange(degrees: target.courseDegrees))
+        }
+        guard (1...2).contains(fixQuality),
+              (3...16).contains(satellites),
+              hdop.isFinite,
+              (0.5...99.9).contains(hdop) else {
+            return .failure(.invalidFixParameters(fixQuality: fixQuality, satellites: satellites, hdop: hdop))
+        }
+
+        if let prev = previousFrame {
+            guard actualIntervalSeconds.isFinite && actualIntervalSeconds > 0.0 else {
+                return .failure(.nonPositiveFrameInterval(dtSeconds: actualIntervalSeconds))
+            }
+            let utcDt = utcDate.timeIntervalSince1970 - prev.utcEpoch
+            guard utcDt.isFinite && utcDt > 0.0 else {
+                return .failure(.nonPositiveFrameInterval(dtSeconds: utcDt))
+            }
+            if !isAnchorReset {
+                let dist = prev.coordinate.distance(to: target.r6x9Coordinate)
+                let impliedKnots = (dist / utcDt) * knotsPerMeterPerSecond
+                if impliedKnots > maxValidNMEASpeedKnots {
+                    return .failure(.implausibleFrameDisplacement(distanceMeters: dist, dtSeconds: utcDt, impliedKnots: impliedKnots))
+                }
+                let stationaryCeiling = min(0.10, max(0.02, 0.25 * utcDt))
+                if target.speedKnots > 2.0 && dist < stationaryCeiling {
+                    return .failure(.stationarySpeedContradiction(declaredKnots: target.speedKnots, distanceMeters: dist))
+                }
+                if dist > 0.60 && target.speedKnots < 0.5 {
+                    return .failure(.unannouncedMovementContradiction(distanceMeters: dist, declaredKnots: target.speedKnots))
+                }
+                if dist > 0.60 || target.speedKnots > 2.0 {
+                    let allowedSpeedDiff = max(3.5, impliedKnots * 0.15)
+                    if abs(target.speedKnots - impliedKnots) > allowedSpeedDiff {
+                        return .failure(.speedDisplacementMismatch(declaredKnots: target.speedKnots, impliedKnots: impliedKnots, distanceMeters: dist, dtSeconds: utcDt))
+                    }
+                }
+                if dist >= 0.80 {
+                    let actualBearing = prev.coordinate.bearing(to: target.r6x9Coordinate)
+                    let angularErr = shortestAngularDifferenceDegrees(target.courseDegrees, actualBearing)
+                    let maxAngularErr = dist >= 2.0 ? 8.0 : 15.0
+                    if angularErr > maxAngularErr {
+                        return .failure(.courseBearingMismatch(declaredDegrees: target.courseDegrees, actualBearingDegrees: actualBearing, angularErrorDegrees: angularErr))
+                    }
+                }
+            }
+        }
+
+        guard !outgoingSentences.isEmpty else {
+            return .failure(.emptySentenceBatch)
+        }
+        let (expectedLat, expectedNorth) = formatCoordinate(target.latitude, isLatitude: true)
+        let (expectedLon, expectedEast) = formatCoordinate(target.longitude, isLatitude: false)
+        let (expectedClock, expectedDate) = utcTimestampStrings(for: utcDate)
+        let expectedNormCourse = normalizeCourseDegrees(target.courseDegrees)
+
+        var ggaFields: [String]?
+        var rmcFields: [String]?
+        for raw in outgoingSentences {
+            if case .failure(let csErr) = validateSentenceChecksum(raw) {
+                return .failure(.sentenceChecksumFailed(reason: csErr.errorDescription ?? String(describing: csErr)))
+            }
+            guard let starIdx = raw.firstIndex(of: "*") else { continue }
+            let fields = raw[raw.index(after: raw.startIndex)..<starIdx].split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+            if fields.first == "GPGGA" {
+                if ggaFields != nil {
+                    return .failure(.crossSentenceInconsistency(detail: "Duplicate GPGGA sentence in batch"))
+                }
+                ggaFields = fields
+            } else if fields.first == "GPRMC" {
+                if rmcFields != nil {
+                    return .failure(.crossSentenceInconsistency(detail: "Duplicate GPRMC sentence in batch"))
+                }
+                rmcFields = fields
+            } else {
+                return .failure(.crossSentenceInconsistency(detail: "Unexpected sentence type in location batch: \(fields.first ?? "empty")"))
+            }
+        }
+
+        if let gga = ggaFields {
+            guard gga.count >= 13 else {
+                return .failure(.crossSentenceInconsistency(detail: "Truncated GPGGA field count"))
+            }
+            if gga[1] != expectedClock {
+                return .failure(.crossSentenceInconsistency(detail: "GPGGA UTC mismatch (expected=\(expectedClock), got=\(gga[1]))"))
+            }
+            if gga[2] != expectedLat || gga[3] != expectedNorth || gga[4] != expectedLon || gga[5] != expectedEast {
+                return .failure(.crossSentenceInconsistency(detail: "GPGGA coordinate mismatch with target"))
+            }
+            if gga[6] != "\(fixQuality)" || gga[6] == "0" {
+                return .failure(.crossSentenceInconsistency(detail: "GPGGA fix quality mismatch (expected=\(fixQuality), got=\(gga[6]))"))
+            }
+            if Int(gga[7]) != satellites {
+                return .failure(.crossSentenceInconsistency(detail: "GPGGA satellite count mismatch (expected=\(satellites), got=\(gga[7]))"))
+            }
+            guard let parsedHdop = Double(gga[8]), abs(parsedHdop - hdop) <= 0.11 else {
+                return .failure(.crossSentenceInconsistency(detail: "GPGGA HDOP mismatch (expected=\(hdop), got=\(gga[8]))"))
+            }
+        }
+
+        if let rmc = rmcFields {
+            guard rmc.count >= 13 else {
+                return .failure(.crossSentenceInconsistency(detail: "Truncated GPRMC field count"))
+            }
+            if rmc[1] != expectedClock || rmc[9] != expectedDate {
+                return .failure(.crossSentenceInconsistency(detail: "GPRMC UTC/date mismatch (expected=\(expectedClock)/\(expectedDate), got=\(rmc[1])/\(rmc[9]))"))
+            }
+            if rmc[2] != "A" {
+                return .failure(.crossSentenceInconsistency(detail: "GPRMC status is not Active ('A') (got=\(rmc[2]))"))
+            }
+            if rmc[3] != expectedLat || rmc[4] != expectedNorth || rmc[5] != expectedLon || rmc[6] != expectedEast {
+                return .failure(.crossSentenceInconsistency(detail: "GPRMC coordinate mismatch with target"))
+            }
+            guard let parsedSpd = Double(rmc[7]), abs(parsedSpd - target.speedKnots) <= 0.15 else {
+                return .failure(.crossSentenceInconsistency(detail: "GPRMC speed mismatch with target (expected=\(target.speedKnots), got=\(rmc[7]))"))
+            }
+            guard let parsedCrs = Double(rmc[8]), shortestAngularDifferenceDegrees(parsedCrs, expectedNormCourse) <= 0.15 else {
+                return .failure(.crossSentenceInconsistency(detail: "GPRMC course mismatch with target (expected=\(expectedNormCourse), got=\(rmc[8]))"))
+            }
+        }
+
+        if let gga = ggaFields, let rmc = rmcFields {
+            if gga[1] != rmc[1] {
+                return .failure(.crossSentenceInconsistency(detail: "UTC mismatch (GGA=\(gga[1]), RMC=\(rmc[1]))"))
+            }
+            if gga[2] != rmc[3] || gga[3] != rmc[4] {
+                return .failure(.crossSentenceInconsistency(detail: "Latitude mismatch between GPGGA and GPRMC"))
+            }
+            if gga[4] != rmc[5] || gga[5] != rmc[6] {
+                return .failure(.crossSentenceInconsistency(detail: "Longitude mismatch between GPGGA and GPRMC"))
+            }
+            if gga[6] == "0" || rmc[2] != "A" {
+                return .failure(.crossSentenceInconsistency(detail: "Fix validity mismatch (GGA.q=\(gga[6]), RMC.st=\(rmc[2]))"))
+            }
+        }
+        return .success(())
+    }
+
+    /// Runs built-in self-tests for frame-level subscription gating, kinematic consistency, and cross-sentence integrity.
+    public static func runFrameIntegritySelfTests() -> [R6X9NMEASelfTestFailure] {
+        var failures: [R6X9NMEASelfTestFailure] = []
+        let now = Date()
+        let prevEpoch = now.timeIntervalSince1970 - 0.20
+        let baseCoord = R6X9Coordinate(latitude: 24.713552, longitude: 46.675296, altitude: 18.0)
+        let prevRef = R6X9NMEAFrameReference(
+            coordinate: baseCoord,
+            utcEpoch: prevEpoch,
+            monotonicUptime: 100.0,
+            speedKnots: 0.0,
+            courseDegrees: 0.0
+        )
+
+        func makePair(_ target: R6X9AccessoryTarget, at date: Date) -> [String] {
+            let m = locationSentences(for: target, at: date, hdop: 0.7, fixQuality: 1, satellites: 14, geoidSeparation: 0.0)
+            return [m[1], m[2]].compactMap { $0 }
+        }
+
+        // 1. Unsubscribed emission must be blocked
+        let statTarget = R6X9AccessoryTarget(coordinate: baseCoord)
+        let statPair = makePair(statTarget, at: now)
+        if case .failure(.subscriptionInactive) = validateFrameConsistency(
+            target: statTarget, utcDate: now, previousFrame: nil, actualIntervalSeconds: 0.0,
+            isSubscribed: false, subscriptionState: "awaiting_0xFFFA",
+            fixQuality: 1, satellites: 14, hdop: 0.7, outgoingSentences: statPair, now: now
+        ) {} else {
+            failures.append(R6X9NMEASelfTestFailure(testName: "block_unsubscribed", detail: "Expected subscriptionInactive"))
+        }
+
+        // 2. Valid stationary frame passes
+        if case .failure(let err) = validateFrameConsistency(
+            target: statTarget, utcDate: now, previousFrame: prevRef, actualIntervalSeconds: 0.20,
+            isSubscribed: true, subscriptionState: "subscribed",
+            fixQuality: 1, satellites: 14, hdop: 0.7, outgoingSentences: statPair, now: now
+        ) {
+            failures.append(R6X9NMEASelfTestFailure(testName: "valid_stationary", detail: "Unexpected failure: \(err)"))
+        }
+
+        // 3. Valid moving frame (50m in 0.20s = 250 m/s = 485.96 kt due North) passes
+        let movedCoord = baseCoord.offset(distanceMeters: 50.0, bearingDegrees: 0.0)
+        let impliedKt = (baseCoord.distance(to: movedCoord) / 0.20) * knotsPerMeterPerSecond
+        let movingTarget = R6X9AccessoryTarget(latitude: movedCoord.latitude, longitude: movedCoord.longitude, altitude: 18.0, speedKnots: impliedKt, courseDegrees: 0.0)
+        let movingPair = makePair(movingTarget, at: now)
+        if case .failure(let err) = validateFrameConsistency(
+            target: movingTarget, utcDate: now, previousFrame: prevRef, actualIntervalSeconds: 0.20,
+            isSubscribed: true, subscriptionState: "subscribed",
+            fixQuality: 1, satellites: 14, hdop: 0.7, outgoingSentences: movingPair, now: now
+        ) {
+            failures.append(R6X9NMEASelfTestFailure(testName: "valid_moving_north", detail: "Unexpected failure: \(err)"))
+        }
+
+        // 4. Old 65 kt motionless plateau must be rejected
+        let plateauTarget = R6X9AccessoryTarget(latitude: baseCoord.latitude, longitude: baseCoord.longitude, altitude: 18.0, speedKnots: 65.0, courseDegrees: 45.0)
+        if case .failure(.stationarySpeedContradiction) = validateFrameConsistency(
+            target: plateauTarget, utcDate: now, previousFrame: prevRef, actualIntervalSeconds: 0.20,
+            isSubscribed: true, subscriptionState: "subscribed",
+            fixQuality: 1, satellites: 14, hdop: 0.7, outgoingSentences: makePair(plateauTarget, at: now), now: now
+        ) {} else {
+            failures.append(R6X9NMEASelfTestFailure(testName: "reject_stationary_65kt_plateau", detail: "Expected stationarySpeedContradiction"))
+        }
+
+        // 5. Old 19 km 0 kt jump must be rejected
+        let farCoord = baseCoord.offset(distanceMeters: 19_000.0, bearingDegrees: 45.0)
+        let farZeroTarget = R6X9AccessoryTarget(latitude: farCoord.latitude, longitude: farCoord.longitude, altitude: 18.0, speedKnots: 0.0, courseDegrees: 45.0)
+        if case .failure(.implausibleFrameDisplacement) = validateFrameConsistency(
+            target: farZeroTarget, utcDate: now, previousFrame: prevRef, actualIntervalSeconds: 0.20,
+            isSubscribed: true, subscriptionState: "subscribed",
+            fixQuality: 1, satellites: 14, hdop: 0.7, outgoingSentences: makePair(farZeroTarget, at: now), now: now
+        ) {} else {
+            failures.append(R6X9NMEASelfTestFailure(testName: "reject_19km_jump", detail: "Expected implausibleFrameDisplacement"))
+        }
+
+        // 6. Reverse course (180°) mismatch must be rejected
+        let revTarget = R6X9AccessoryTarget(latitude: movedCoord.latitude, longitude: movedCoord.longitude, altitude: 18.0, speedKnots: impliedKt, courseDegrees: 180.0)
+        if case .failure(.courseBearingMismatch) = validateFrameConsistency(
+            target: revTarget, utcDate: now, previousFrame: prevRef, actualIntervalSeconds: 0.20,
+            isSubscribed: true, subscriptionState: "subscribed",
+            fixQuality: 1, satellites: 14, hdop: 0.7, outgoingSentences: makePair(revTarget, at: now), now: now
+        ) {} else {
+            failures.append(R6X9NMEASelfTestFailure(testName: "reject_reverse_course", detail: "Expected courseBearingMismatch"))
+        }
+
+        // 7. Declared speed > 999.9 kt rejected
+        let fastTarget = R6X9AccessoryTarget(latitude: movedCoord.latitude, longitude: movedCoord.longitude, altitude: 18.0, speedKnots: 1200.0, courseDegrees: 0.0)
+        if case .failure(.speedExceedsNMEACeiling) = validateFrameConsistency(
+            target: fastTarget, utcDate: now, previousFrame: prevRef, actualIntervalSeconds: 0.20,
+            isSubscribed: true, subscriptionState: "subscribed",
+            fixQuality: 1, satellites: 14, hdop: 0.7, outgoingSentences: makePair(fastTarget, at: now), now: now
+        ) {} else {
+            failures.append(R6X9NMEASelfTestFailure(testName: "reject_over_999kt", detail: "Expected speedExceedsNMEACeiling"))
+        }
+
+        // 8. Cross-sentence UTC mismatch rejected
+        let mismatchedPair = [
+            locationSentences(for: statTarget, at: now)[1]!,
+            locationSentences(for: statTarget, at: now.addingTimeInterval(-1.0))[2]!,
+        ]
+        if case .failure(.crossSentenceInconsistency) = validateFrameConsistency(
+            target: statTarget, utcDate: now, previousFrame: nil, actualIntervalSeconds: 0.0,
+            isSubscribed: true, subscriptionState: "subscribed",
+            fixQuality: 1, satellites: 14, hdop: 0.7, outgoingSentences: mismatchedPair, now: now
+        ) {} else {
+            failures.append(R6X9NMEASelfTestFailure(testName: "reject_cross_sentence_utc", detail: "Expected crossSentenceInconsistency"))
+        }
+
+        // 9. Explicit anchor reset accepts coordinate jump cleanly when speed == 0
+        if case .failure(let err) = validateFrameConsistency(
+            target: farZeroTarget, utcDate: now, previousFrame: prevRef, actualIntervalSeconds: 0.20,
+            isSubscribed: true, subscriptionState: "subscribed",
+            fixQuality: 1, satellites: 14, hdop: 0.7, outgoingSentences: makePair(farZeroTarget, at: now),
+            isAnchorReset: true, now: now
+        ) {
+            failures.append(R6X9NMEASelfTestFailure(testName: "accept_anchor_reset", detail: "Unexpected failure: \(err)"))
+        }
+
+        // 10. Blind-spot 1.4m move at 0 kt rejected
+        let blindSpotCoord = baseCoord.offset(distanceMeters: 1.40, bearingDegrees: 90.0)
+        let blindSpotTarget = R6X9AccessoryTarget(latitude: blindSpotCoord.latitude, longitude: blindSpotCoord.longitude, altitude: 18.0, speedKnots: 0.0, courseDegrees: 0.0)
+        if case .failure(.unannouncedMovementContradiction) = validateFrameConsistency(
+            target: blindSpotTarget, utcDate: now, previousFrame: prevRef, actualIntervalSeconds: 0.20,
+            isSubscribed: true, subscriptionState: "subscribed",
+            fixQuality: 1, satellites: 14, hdop: 0.7, outgoingSentences: makePair(blindSpotTarget, at: now), now: now
+        ) {} else {
+            failures.append(R6X9NMEASelfTestFailure(testName: "reject_blindspot_1m4_0kt", detail: "Expected unannouncedMovementContradiction"))
+        }
+
+        // 11. Blind-spot 1.2m move North with reverse 180° course rejected
+        let shortNorthCoord = baseCoord.offset(distanceMeters: 1.20, bearingDegrees: 0.0)
+        let shortNorthKt = (baseCoord.distance(to: shortNorthCoord) / 0.20) * knotsPerMeterPerSecond
+        let shortRevTarget = R6X9AccessoryTarget(latitude: shortNorthCoord.latitude, longitude: shortNorthCoord.longitude, altitude: 18.0, speedKnots: shortNorthKt, courseDegrees: 180.0)
+        if case .failure(.courseBearingMismatch) = validateFrameConsistency(
+            target: shortRevTarget, utcDate: now, previousFrame: prevRef, actualIntervalSeconds: 0.20,
+            isSubscribed: true, subscriptionState: "subscribed",
+            fixQuality: 1, satellites: 14, hdop: 0.7, outgoingSentences: makePair(shortRevTarget, at: now), now: now
+        ) {} else {
+            failures.append(R6X9NMEASelfTestFailure(testName: "reject_blindspot_1m2_reverse_course", detail: "Expected courseBearingMismatch"))
+        }
+
+        // 12. Single void $GPRMC rejected even without $GPGGA
+        if let voidRMC = voidLocationSentences(at: now)[2] {
+            if case .failure(.crossSentenceInconsistency) = validateFrameConsistency(
+                target: statTarget, utcDate: now, previousFrame: nil, actualIntervalSeconds: 0.0,
+                isSubscribed: true, subscriptionState: "subscribed",
+                fixQuality: 1, satellites: 14, hdop: 0.7, outgoingSentences: [voidRMC], now: now
+            ) {} else {
+                failures.append(R6X9NMEASelfTestFailure(testName: "reject_single_void_gprmc", detail: "Expected crossSentenceInconsistency"))
+            }
+        }
+
+        // 13. Tampered serialized $GPRMC speed rejected
+        let tamperedSpeedTarget = R6X9AccessoryTarget(latitude: baseCoord.latitude, longitude: baseCoord.longitude, altitude: 18.0, speedKnots: 40.0, courseDegrees: 0.0)
+        if case .failure(.crossSentenceInconsistency) = validateFrameConsistency(
+            target: statTarget, utcDate: now, previousFrame: nil, actualIntervalSeconds: 0.0,
+            isSubscribed: true, subscriptionState: "subscribed",
+            fixQuality: 1, satellites: 14, hdop: 0.7, outgoingSentences: makePair(tamperedSpeedTarget, at: now), now: now
+        ) {} else {
+            failures.append(R6X9NMEASelfTestFailure(testName: "reject_tampered_sentence_speed", detail: "Expected crossSentenceInconsistency"))
+        }
+
+        // 14. Single valid $GPRMC accepted
+        if case .failure(let err) = validateFrameConsistency(
+            target: statTarget, utcDate: now, previousFrame: nil, actualIntervalSeconds: 0.0,
+            isSubscribed: true, subscriptionState: "subscribed",
+            fixQuality: 1, satellites: 14, hdop: 0.7, outgoingSentences: [makePair(statTarget, at: now)[1]], now: now
+        ) {
+            failures.append(R6X9NMEASelfTestFailure(testName: "accept_single_valid_gprmc", detail: "Unexpected failure: \(err)"))
+        }
+
+        return failures
+    }
+
     /// Validates target coordinates, speed, course, freshness, and timestamp monotonicity before NMEA encoding.
     public static func validateTarget(
         _ target: R6X9AccessoryTarget,
@@ -488,7 +990,7 @@ public enum R6X9AccessoryNMEA {
 
         let safeQuality = max(0, min(8, fixQuality))
         let satStr = String(format: "%02d", max(0, min(16, satellites)))
-        let clampedHdop = hdop.isFinite ? min(0.9, max(0.6, hdop)) : 0.7
+        let clampedHdop = hdop.isFinite ? min(99.9, max(0.5, hdop)) : 0.7
         let hdopStr = String(format: "%.1f", clampedHdop)
         let rawAlt = location.altitude.isFinite ? min(50_000.0, max(-500.0, location.altitude)) : 18.0
         let altStr = String(format: "%.1f", abs(rawAlt) < 0.05 ? 0.0 : rawAlt)
@@ -600,7 +1102,7 @@ public struct R6X9NMEATelemetryProfile: Sendable {
     private var satellites: Int = Int.random(in: 12...16)
     private var hdop: Double = 0.7
     private var geoidJitter: Double = 0.0
-    private var trackedCourse: Double = Double.random(in: 1.0...359.0)
+    private var trackedCourse: Double = 0.0
     private var ticksSat: Int = Int.random(in: 10...22)
     private var ticksHdop: Int = Int.random(in: 5...12)
     private var ticksGeoid: Int = Int.random(in: 12...26)
@@ -646,20 +1148,22 @@ public struct R6X9NMEATelemetryProfile: Sendable {
         }
 
         if loc.speedKnots > 0.01 {
-            trackedCourse = ((loc.courseDegrees.truncatingRemainder(dividingBy: 360.0)) + 360.0).truncatingRemainder(dividingBy: 360.0)
+            let normalized = R6X9AccessoryNMEA.normalizeCourseDegrees(loc.courseDegrees)
+            trackedCourse = normalized
+            loc.courseDegrees = normalized
         } else if confirmed && microJitterEnabled {
             let speedChoices: [Double] = [0.0, 0.1, 0.1, 0.2]
             let residual = speedChoices.randomElement() ?? 0.0
             if residual > 0 {
-                trackedCourse = ((trackedCourse + Double.random(in: -3.5...3.5)).truncatingRemainder(dividingBy: 360.0) + 360.0).truncatingRemainder(dividingBy: 360.0)
+                trackedCourse = R6X9AccessoryNMEA.normalizeCourseDegrees(trackedCourse + Double.random(in: -3.5...3.5))
             }
             loc.speedKnots = residual
             loc.courseDegrees = trackedCourse
         } else {
             loc.speedKnots = 0.0
-            if loc.courseDegrees == 0.0 {
-                loc.courseDegrees = trackedCourse
-            }
+            let normalized = R6X9AccessoryNMEA.normalizeCourseDegrees(loc.courseDegrees)
+            trackedCourse = normalized
+            loc.courseDegrees = normalized
         }
 
         return Frame(
