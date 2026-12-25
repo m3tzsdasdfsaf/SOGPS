@@ -67,8 +67,8 @@ public struct R6X9StepTrajectorySample: Equatable, Sendable {
     public let isCompleted: Bool
 }
 
-/// Deterministic, kinematically bounded 7-stage Great-Circle trajectory (`[0.05, 0.12, 0.25, 0.45, 0.70, 0.88, 1.0]`)
-/// whose per-stage durations guarantee peak speed remains below `maxTransitCruiseSpeedMps` (`450.0 m/s`, ~`874.7 kt < 999.9 kt`).
+/// Deterministic, sub-9km-hop Great-Circle trajectory whose within-stage glide keeps `$GPRMC` speed
+/// realistic (`<= 115 kt`, cruise `~52 m/s ≈ 101 kt`) instead of emitting supersonic velocities.
 public struct R6X9StepTransitionTrajectory: Equatable, Sendable {
     public let id: UUID
     public let origin: R6X9Coordinate
@@ -80,6 +80,13 @@ public struct R6X9StepTransitionTrajectory: Equatable, Sendable {
     public let totalDurationSeconds: TimeInterval
 
     public var totalSteps: Int { stageFractions.count }
+
+    private static func glideSpeedMultiplier(stageIndex: Int, totalStages: Int) -> Double {
+        if stageIndex == 0 { return 0.65 }
+        if stageIndex >= totalStages - 1 { return 0.58 }
+        if stageIndex == 1 || stageIndex == totalStages - 2 { return 0.82 }
+        return 0.96
+    }
 
     /// Computes the true Great-Circle arrival tangent azimuth at `destination`.
     public func arrivalTangentCourseDegrees() -> Double {
@@ -133,9 +140,17 @@ public struct R6X9StepTransitionTrajectory: Equatable, Sendable {
 
         let stageStartFrac = stageIdx == 0 ? 0.0 : stageFractions[stageIdx - 1]
         let stageEndFrac = stageFractions[stageIdx]
+        let stageSpanFrac = max(0.0, stageEndFrac - stageStartFrac)
+        let stageSpanMeters = totalDistanceMeters * stageSpanFrac
         let stageDur = max(0.001, stageDurations[stageIdx])
+        let glideSpeedMps = R6X9StepTransitionDriver.maxTransitCruiseSpeedMps
+            * Self.glideSpeedMultiplier(stageIndex: stageIdx, totalStages: stageFractions.count)
+        let glideMeters = min(stageSpanMeters, glideSpeedMps * stageDur)
+        let glideFrac = totalDistanceMeters > 0.5 ? min(stageSpanFrac, glideMeters / totalDistanceMeters) : 0.0
+        let glideStartFrac = max(stageStartFrac, stageEndFrac - glideFrac)
         let localRatio = min(1.0, max(0.0, (clampedElapsed - stageStartTime) / stageDur))
-        let frac = stageStartFrac + (stageEndFrac - stageStartFrac) * localRatio
+        let frac = glideStartFrac + (stageEndFrac - glideStartFrac) * localRatio
+        let progressFrac = stageStartFrac + stageSpanFrac * localRatio
 
         let latLon = R6X9StepTransitionDriver.interpolateGreatCircle(
             lat1: origin.latitude,
@@ -167,7 +182,7 @@ public struct R6X9StepTransitionTrajectory: Equatable, Sendable {
             coordinate: coord,
             currentStep: stageIdx + 1,
             totalSteps: stageFractions.count,
-            fractionCompleted: min(1.0, max(0.0, frac)),
+            fractionCompleted: min(1.0, max(0.0, progressFrac)),
             remainingDistanceMeters: remaining,
             totalDistanceMeters: totalDistanceMeters,
             instantaneousCourseDegrees: course,
@@ -176,23 +191,51 @@ public struct R6X9StepTransitionTrajectory: Equatable, Sendable {
     }
 }
 
-/// Deterministic 7-step Great-Circle SLERP generator for long-distance jumps (`> 15 km`).
-/// Uses exact fractions `[0.05, 0.12, 0.25, 0.45, 0.70, 0.88, 1.0]` with kinematically bounded
-/// stage durations so 5 Hz `$GPRMC` speed/course stay strictly aligned with frame-to-frame motion.
+/// Deterministic Great-Circle SLERP generator for long-distance jumps (`> 15 km`).
+/// Uses exact fractions `[0.05, 0.12, 0.25, 0.45, 0.70, 0.88, 1.0]` up to 36 km and adapts
+/// to sub-9 km stages beyond 36 km (max 80 stages), gliding at realistic sub-115 kt speeds.
 public final class R6X9StepTransitionDriver: @unchecked Sendable {
     public static let longJumpThresholdMeters: Double = 15_000.0
+    public static let maxStageHopMeters: Double = 9_000.0
+    public static let maxAdaptiveSteps: Int = 80
     public static let stepFractions: [Double] = [0.05, 0.12, 0.25, 0.45, 0.70, 0.88, 1.0]
     public static let stepSleepNanoseconds: UInt64 = 1_500_000_000 // 1.5s minimum per stage
     public static let stepDurationSeconds: TimeInterval = 1.5
-    public static let maxValidNMEASpeedKnots: Double = 999.9
-    /// Provides a ~12.5% 5 Hz scheduling-jitter margin below the 999.9 kt 3-digit `$GPRMC` speed field ceiling.
-    public static let maxTransitCruiseSpeedMps: Double = 450.0
+    public static let maxTransitionSpeedKnots: Double = 115.0
+    public static let maxValidNMEASpeedKnots: Double = 250.0
+    /// Realistic cruise glide speed (`~101.1 kt ≈ 187 km/h`) keeping every 5 Hz `$GPRMC` frame strictly sub-115 kt.
+    public static let maxTransitCruiseSpeedMps: Double = 52.0
     private static let knotsPerMeterPerSecond: Double = 1.9438444924406
-    private static let stageSpeedMultipliers: [Double] = [0.45, 0.65, 0.85, 1.00, 1.00, 0.80, 0.50]
 
     public init() {}
 
-    /// Computes per-stage durations so peak transit speed stays below `maxTransitCruiseSpeedMps`.
+    /// Uses the canonical 7-step fractions up to 36 km (max delta 9 km); beyond 36 km adapts
+    /// to sub-9 km hops (capped at `maxAdaptiveSteps`) with progressive ease-in for very long jumps.
+    public static func computeStageFractions(totalDistanceMeters: Double) -> [Double] {
+        guard totalDistanceMeters.isFinite && totalDistanceMeters > 36_000.0 else {
+            return stepFractions
+        }
+        let rawCount = max(7, Int(ceil(totalDistanceMeters / maxStageHopMeters)))
+        let count = min(maxAdaptiveSteps, rawCount)
+        let useProgressiveRamp = rawCount > maxAdaptiveSteps
+        var fractions: [Double] = []
+        fractions.reserveCapacity(count)
+        for i in 1...count {
+            let t = Double(i) / Double(count)
+            let frac: Double
+            if i == count {
+                frac = 1.0
+            } else if useProgressiveRamp {
+                frac = 0.20 * t + 0.80 * (t * t)
+            } else {
+                frac = t
+            }
+            fractions.append(frac)
+        }
+        return fractions
+    }
+
+    /// Computes per-stage dwell durations (1.5s default for <= 20 stages, pacing down to >= 0.80s above 20 stages).
     /// Returns zero-duration stages for sub-0.5m distances so identical endpoints complete immediately.
     public static func computeStageDurations(
         totalDistanceMeters: Double,
@@ -201,25 +244,17 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
         guard totalDistanceMeters.isFinite && totalDistanceMeters >= 0.5 else {
             return Array(repeating: 0.0, count: stepFractions.count)
         }
-        let floorDuration = minStageDurationSeconds.isFinite
+        let fractions = computeStageFractions(totalDistanceMeters: totalDistanceMeters)
+        let baseFloor = minStageDurationSeconds.isFinite
             ? max(0.20, minStageDurationSeconds)
             : stepDurationSeconds
-        var durations: [TimeInterval] = []
-        durations.reserveCapacity(stepFractions.count)
-        var prevFrac = 0.0
-        for (idx, frac) in stepFractions.enumerated() {
-            let deltaFrac = max(0.0, frac - prevFrac)
-            prevFrac = frac
-            let stageMeters = totalDistanceMeters * deltaFrac
-            let multiplier = idx < stageSpeedMultipliers.count ? stageSpeedMultipliers[idx] : 1.0
-            let maxStageSpeed = max(1.0, maxTransitCruiseSpeedMps * multiplier)
-            let minKinematicSeconds = stageMeters / maxStageSpeed
-            durations.append(max(floorDuration, minKinematicSeconds))
-        }
-        return durations
+        let perStage = fractions.count <= 20
+            ? baseFloor
+            : max(0.80, min(baseFloor, 30.0 / Double(fractions.count)))
+        return Array(repeating: perStage, count: fractions.count)
     }
 
-    /// Builds a continuous, kinematically bounded 7-stage Great-Circle trajectory.
+    /// Builds a continuous, realistically paced Great-Circle trajectory.
     public static func makeTrajectory(
         id: UUID = UUID(),
         from origin: R6X9Coordinate,
@@ -230,6 +265,7 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
             return nil
         }
         let totalDistance = origin.distance(to: destination)
+        let fractions = computeStageFractions(totalDistanceMeters: totalDistance)
         let durations = computeStageDurations(
             totalDistanceMeters: totalDistance,
             minStageDurationSeconds: minStageDurationSeconds
@@ -246,7 +282,7 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
             origin: origin,
             destination: destination,
             totalDistanceMeters: totalDistance,
-            stageFractions: stepFractions,
+            stageFractions: fractions,
             stageDurations: durations,
             cumulativeStageDurations: cumulative,
             totalDurationSeconds: running
@@ -316,10 +352,13 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
             let hopMeters = prev.distance(to: nextCoord)
             let bearing = hopMeters >= 0.01 ? prev.bearing(to: nextCoord) : 0.0
             let speedKnots: Double
-            if totalDistance < 0.5 || durations[idx] <= 0.0 {
+            if isFinal || totalDistance < 0.5 || durations[idx] <= 0.0 {
                 speedKnots = 0.0
             } else {
-                speedKnots = min(maxValidNMEASpeedKnots, (hopMeters / durations[idx]) * knotsPerMeterPerSecond)
+                speedKnots = min(
+                    maxTransitionSpeedKnots,
+                    max(24.0, maxTransitCruiseSpeedMps * 0.85 * knotsPerMeterPerSecond)
+                )
             }
 
             result.append(

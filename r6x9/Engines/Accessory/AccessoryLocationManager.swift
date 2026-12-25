@@ -78,6 +78,7 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
     private var emittedFrameSequence: UInt64 = 0
     private var activeTrajectory: R6X9StepTransitionTrajectory?
     private var activeTrajectoryStartedAt: TimeInterval?
+    private var lastEmittedTrajectoryStep: Int = 0
     private var pendingKinematicAnchorReset: Bool = false
     private var lastTargetUpdatedAt: TimeInterval = 0
     private var activeLink: R6X9RealIAP2Link?
@@ -162,6 +163,10 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
         }
     }
 
+    private func nextMonotonicUTCDate() -> Date {
+        computeCandidateUTCTimestamp().date
+    }
+
     public func isCurrentlySubscribed() -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -204,6 +209,7 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
         stateLock.lock()
         activeTrajectory = nil
         activeTrajectoryStartedAt = nil
+        lastEmittedTrajectoryStep = 0
         target = newTarget
         lastTargetUpdatedAt = Self.monotonicNow
         if resetKinematicAnchor {
@@ -239,6 +245,7 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
         }
         activeTrajectory = effectiveTrajectory
         activeTrajectoryStartedAt = nil
+        lastEmittedTrajectoryStep = 0
         pendingKinematicAnchorReset = false
         target = R6X9AccessoryTarget(
             latitude: effectiveTrajectory.origin.latitude,
@@ -258,6 +265,7 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
         stateLock.lock()
         activeTrajectory = nil
         activeTrajectoryStartedAt = nil
+        lastEmittedTrajectoryStep = 0
         stateLock.unlock()
     }
 
@@ -276,6 +284,7 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
         emittedFrameSequence = 0
         activeTrajectory = nil
         activeTrajectoryStartedAt = nil
+        lastEmittedTrajectoryStep = 0
         pendingKinematicAnchorReset = false
         stateLock.unlock()
 
@@ -620,6 +629,7 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
                         lastEmittedMonotonicUptime = 0
                         emittedFrameSequence = 0
                         activeTrajectoryStartedAt = nil
+                        lastEmittedTrajectoryStep = 0
                         pendingKinematicAnchorReset = false
                         stateLock.unlock()
                         snapshot.activeSentences = activeSentences.sorted()
@@ -635,6 +645,7 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
                         isSessionOfficiallySubscribed = false
                         activeTrajectory = nil
                         activeTrajectoryStartedAt = nil
+                        lastEmittedTrajectoryStep = 0
                         lastEmittedFrameReference = nil
                         lastEmittedUTCEpoch = 0
                         lastEmittedMonotonicUptime = 0
@@ -669,6 +680,7 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
                         var prevEpochSnapshot: TimeInterval? = lastEmittedUTCEpoch > 0 ? lastEmittedUTCEpoch : nil
                         let trajectory = activeTrajectory
                         var trajStartedAt = activeTrajectoryStartedAt
+                        let lastTrajStep = lastEmittedTrajectoryStep
                         let anchorResetRequested = pendingKinematicAnchorReset
                         let targetUpdatedAtSnapshot = lastTargetUpdatedAt
                         let nextFrameSeq = emittedFrameSequence &+ 1
@@ -693,6 +705,7 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
 
                         var emitTarget = rawTarget
                         var pendingTrajStartCommit: TimeInterval? = nil
+                        var committedTrajectoryStep: Int = 0
                         var shouldSettleStoppedMovingTarget = false
                         var trajectoryProgressUpdate: R6X9StepTransitionProgress? = nil
                         var completedTrajectory: R6X9StepTransitionTrajectory? = nil
@@ -710,6 +723,7 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
                                     courseDegrees: R6X9AccessoryNMEA.normalizeCourseDegrees(traj.origin.bearing(to: traj.destination))
                                 )
                                 pendingTrajStartCommit = tickNow
+                                committedTrajectoryStep = 0
                                 shouldEmitProgressUpdate = true
                                 trajectoryProgressUpdate = R6X9StepTransitionProgress(
                                     trajectoryID: traj.id,
@@ -736,13 +750,27 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
                                 let sample = traj.sample(atElapsedSeconds: elapsed)
                                 let dtForSpeed = max(0.01, utcIntervalSeconds > 0 ? utcIntervalSeconds : actualIntervalSeconds)
                                 let stepMeters = prevRef!.coordinate.distance(to: sample.coordinate)
-                                let derivedSpeedKnots = min(
-                                    R6X9AccessoryNMEA.maxValidNMEASpeedKnots,
-                                    (stepMeters / dtForSpeed) * R6X9AccessoryNMEA.knotsPerMeterPerSecond
-                                )
-                                let derivedCourse = stepMeters >= 0.05
-                                    ? R6X9AccessoryNMEA.normalizeCourseDegrees(prevRef!.coordinate.bearing(to: sample.coordinate))
-                                    : R6X9AccessoryNMEA.normalizeCourseDegrees(sample.instantaneousCourseDegrees)
+                                let rawSpeedMps = stepMeters / dtForSpeed
+                                let maxGlideMps = R6X9StepTransitionDriver.maxTransitionSpeedKnots / R6X9AccessoryNMEA.knotsPerMeterPerSecond
+                                let stageChanged = (sample.currentStep != lastTrajStep)
+                                let derivedSpeedKnots: Double
+                                let derivedCourse: Double
+                                if (stageChanged && stepMeters > 25.0) || rawSpeedMps > maxGlideMps {
+                                    // Re-anchor cleanly at the start of a new sub-9km stage so `$GPRMC` never reports supersonic speed.
+                                    isAnchorReset = true
+                                    derivedSpeedKnots = 0.0
+                                    derivedCourse = R6X9AccessoryNMEA.normalizeCourseDegrees(sample.instantaneousCourseDegrees)
+                                } else {
+                                    isAnchorReset = false
+                                    derivedSpeedKnots = min(
+                                        R6X9StepTransitionDriver.maxTransitionSpeedKnots,
+                                        rawSpeedMps * R6X9AccessoryNMEA.knotsPerMeterPerSecond
+                                    )
+                                    derivedCourse = stepMeters >= 0.05
+                                        ? R6X9AccessoryNMEA.normalizeCourseDegrees(prevRef!.coordinate.bearing(to: sample.coordinate))
+                                        : R6X9AccessoryNMEA.normalizeCourseDegrees(sample.instantaneousCourseDegrees)
+                                }
+                                committedTrajectoryStep = sample.isCompleted ? 0 : sample.currentStep
                                 emitTarget = R6X9AccessoryTarget(
                                     latitude: sample.coordinate.latitude,
                                     longitude: sample.coordinate.longitude,
@@ -833,14 +861,14 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
                                     emitTarget.speedKnots = 0.0
                                     emitTarget.courseDegrees = R6X9AccessoryNMEA.normalizeCourseDegrees(emitTarget.courseDegrees)
                                 } else {
-                                    if jitterOn {
+                                    if jitterOn && emitTarget.speedKnots < 0.05 {
                                         emitTarget = R6X9AccessoryNMEA.applyMicroJitter(to: emitTarget, radiusMeters: 0.20)
                                     }
                                     emitTarget.speedKnots = 0.0
                                     emitTarget.courseDegrees = R6X9AccessoryNMEA.normalizeCourseDegrees(emitTarget.courseDegrees)
                                 }
                             } else {
-                                if jitterOn {
+                                if jitterOn && emitTarget.speedKnots < 0.05 {
                                     emitTarget = R6X9AccessoryNMEA.applyMicroJitter(to: emitTarget, radiusMeters: 0.20)
                                 }
                                 emitTarget.speedKnots = 0.0
@@ -972,6 +1000,7 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
                         if isAnchorReset {
                             pendingKinematicAnchorReset = false
                         }
+                        lastEmittedTrajectoryStep = trajectory != nil ? committedTrajectoryStep : 0
                         if shouldSettleStoppedMovingTarget && activeTrajectory == nil {
                             target = R6X9AccessoryTarget(
                                 latitude: frame.location.latitude,
@@ -1035,8 +1064,7 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
     private func flushVoidAndReset(link: R6X9RealIAP2Link, activeSentences: Set<UInt16>) {
         onLifecycleEvent?("iAP2 flushVoidAndReset (closing session)", false)
         if !activeSentences.isEmpty {
-            let voidCandidate = computeCandidateUTCTimestamp()
-            let voidMap = R6X9AccessoryNMEA.voidLocationSentences(at: voidCandidate.date)
+            let voidMap = R6X9AccessoryNMEA.voidLocationSentences(at: nextMonotonicUTCDate())
             let voidList = activeSentences.sorted().compactMap { voidMap[$0] }
             if !voidList.isEmpty, let voidMsg = try? R6X9AccessoryNMEA.locationMessage(sentences: voidList) {
                 link.sendBestEffort(voidMsg, timeout: 0.2)
@@ -1187,6 +1215,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     private var hadKnownOriginAtSessionStart: Bool = false
     private var authTimeoutTask: Task<Void, Never>?
     private var nudgeTask: Task<Void, Never>?
+    private var recoveryRestartTask: Task<Void, Never>?
     private var subscriptionPulseTask: Task<Void, Never>?
     private var lockWatchdogTask: Task<Void, Never>?
     private var isPreviewingRealLocation: Bool = false
@@ -1200,6 +1229,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     private var lastWatchdogSampleAt: TimeInterval = 0
     private var activeSubscribedSentences: [UInt16] = []
     private var recoveryAttemptsForCurrentTarget: Int = 0
+    private var hasUnadoptedHoldForCurrentTarget: Bool = false
     private var loggedHoldRecoveryExhausted: Bool = false
     private var loggedRecoveryHaltedNoAccessory: Bool = false
     private var pendingAttemptOutcomeCheck: Int? = nil
@@ -1357,11 +1387,47 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         latestFrameDiagnostics = nil
         recentFrameDiagnostics.removeAll()
 
+        do {
+            _ = try await openAndAuthenticateAccessorySession(
+                initialTarget: firstEmitTarget,
+                fallbackOrigin: origin,
+                signer: signer
+            )
+
+            status = .active
+            statusDetail = "MFi External GPS Active"
+            R6X9DiscordLogger.shared.log(.iap2, "Virtual MFi GPS STARTED | target=\(coordinate.formattedString)")
+
+            if needsSevenStep, let startOrigin = origin {
+                launchSevenStepTransition(from: startOrigin, to: coordinate)
+            } else {
+                lastStepCompletedAt = ProcessInfo.processInfo.systemUptime
+            }
+        } catch {
+            if let active = activeSession {
+                active.stop()
+                activeSession = nil
+            }
+            stopLocationMonitoring()
+            status = .error
+            linkState = .disconnected
+            statusDetail = error.localizedDescription
+            R6X9DiscordLogger.shared.logError("AccessoryLocationManager.startSimulation", error.localizedDescription)
+            if isPreviewingRealLocation { startRealLocationPreview() }
+            throw error
+        }
+    }
+
+    private func openAndAuthenticateAccessorySession(
+        initialTarget: R6X9AccessoryTarget,
+        fallbackOrigin: R6X9Coordinate?,
+        signer: RLMFiSigner
+    ) async throws -> R6X9RealAccessorySession {
         let session = R6X9RealAccessorySession(
-            initialTarget: firstEmitTarget,
+            initialTarget: initialTarget,
             microJitterEnabled: microJitterEnabled
         )
-        session.setFallbackRealLocation(origin)
+        session.setFallbackRealLocation(fallbackOrigin)
 
         if let stale = pendingAuthContinuation {
             pendingAuthContinuation = nil
@@ -1399,7 +1465,9 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                     if snap.sessionState == "reconnecting" && self.activeStepTransitionID != nil && self.stepTransitionTask == nil {
                         self.cancelStepTransition()
                     }
-                    self.cancelHoldRecoveryTasks(reason: "accessory_disconnected")
+                    if self.recoveryRestartTask == nil {
+                        self.cancelHoldRecoveryTasks(reason: "accessory_disconnected")
+                    }
                 } else if snap.authenticated && snap.identified && !snap.activeSentences.isEmpty {
                     self.accessoryConnectionState = .connected
                     self.loggedRecoveryHaltedNoAccessory = false
@@ -1504,6 +1572,14 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                     self.activePhaseWallStart = Date()
                     self.lastStepCompletedAt = ProcessInfo.processInfo.systemUptime
                     self.consecutiveSnapbackReadings = 0
+                    if let attemptInfo = self.activeRecoveryAttempt {
+                        self.activeRecoveryAttempt = PendingRecoveryAttempt(
+                            attempt: attemptInfo.attempt,
+                            phaseGeneration: self.currentSessionGeneration(),
+                            startedUptime: self.lastStepCompletedAt,
+                            startedWallAt: Date()
+                        )
+                    }
                     let elapsed = startedAt > 0 ? max(0.0, self.lastStepCompletedAt - startedAt) : 0.0
                     R6X9DiscordLogger.shared.log(
                         .iap2,
@@ -1549,7 +1625,9 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                     R6X9DiscordLogger.shared.log(.iap2, "StepTransition PAUSED/CLEARED on 0xFFFC StopLocationInformation")
                     self.cancelStepTransition()
                 }
-                self.cancelHoldRecoveryTasks(reason: "accessory_location_stopped")
+                if self.recoveryRestartTask == nil {
+                    self.cancelHoldRecoveryTasks(reason: "accessory_location_stopped")
+                }
                 self.activeSession?.markCoreLocationConfirmed(false)
             }
         }
@@ -1557,55 +1635,34 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         activeSession = session
         session.start(mfiSigner: signer)
 
-        do {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                self.pendingAuthContinuation = cont
-                self.authTimeoutTask?.cancel()
-                let expectedSessionID = session.sessionID
-                self.authTimeoutTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 8_000_000_000)
-                    guard !Task.isCancelled,
-                          let self,
-                          self.activeSession?.sessionID == expectedSessionID,
-                          let pending = self.pendingAuthContinuation else { return }
-                    self.pendingAuthContinuation = nil
-                    self.authTimeoutTask = nil
-                    if self.isAuthenticated {
-                        pending.resume()
-                    } else {
-                        pending.resume(
-                            throwing: R6X9AccessoryError.transportUnavailable(
-                                self.statusDetail.isEmpty
-                                    ? "Timed out waiting for iAP2 / MFi-v3 authentication."
-                                    : self.statusDetail
-                            )
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            self.pendingAuthContinuation = cont
+            self.authTimeoutTask?.cancel()
+            let expectedSessionID = session.sessionID
+            self.authTimeoutTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 8_000_000_000)
+                guard !Task.isCancelled,
+                      let self,
+                      self.activeSession?.sessionID == expectedSessionID,
+                      let pending = self.pendingAuthContinuation else { return }
+                self.pendingAuthContinuation = nil
+                self.authTimeoutTask = nil
+                if self.isAuthenticated {
+                    pending.resume()
+                } else {
+                    pending.resume(
+                        throwing: R6X9AccessoryError.transportUnavailable(
+                            self.statusDetail.isEmpty
+                                ? "Timed out waiting for iAP2 / MFi-v3 authentication."
+                                : self.statusDetail
                         )
-                    }
+                    )
                 }
             }
-            self.authTimeoutTask?.cancel()
-            self.authTimeoutTask = nil
-
-            status = .active
-            statusDetail = "MFi External GPS Active"
-            R6X9DiscordLogger.shared.log(.iap2, "Virtual MFi GPS STARTED | target=\(coordinate.formattedString)")
-
-            if needsSevenStep, let startOrigin = origin {
-                launchSevenStepTransition(from: startOrigin, to: coordinate)
-            } else {
-                lastStepCompletedAt = ProcessInfo.processInfo.systemUptime
-            }
-        } catch {
-            session.stop()
-            activeSession = nil
-            stopLocationMonitoring()
-            status = .error
-            linkState = .disconnected
-            statusDetail = error.localizedDescription
-            R6X9DiscordLogger.shared.logError("AccessoryLocationManager.startSimulation", error.localizedDescription)
-            if isPreviewingRealLocation { startRealLocationPreview() }
-            throw error
         }
+        self.authTimeoutTask?.cancel()
+        self.authTimeoutTask = nil
+        return session
     }
 
     public func updateTarget(
@@ -1781,6 +1838,8 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     private func cancelHoldRecoveryTasks(reason: String) {
         nudgeTask?.cancel()
         nudgeTask = nil
+        recoveryRestartTask?.cancel()
+        recoveryRestartTask = nil
         isRecoveryAttemptInFlight = false
         pendingAttemptOutcomeCheck = nil
         activeRecoveryAttempt = nil
@@ -1941,7 +2000,31 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                         self.pendingAttemptOutcomeCheck = nil
                         self.isRecoveryAttemptInFlight = false
                         self.consecutiveSnapbackReadings = 0
+                        self.hasUnadoptedHoldForCurrentTarget = true
                         self.lastWatchdogSampleAt = now
+                        if attemptInfo.attempt == 1 && self.recoveryAttemptsForCurrentTarget < Self.maxRecoveryAttemptsPerTarget {
+                            let nextAttempt = self.recoveryAttemptsForCurrentTarget + 1
+                            self.recoveryAttemptsForCurrentTarget = nextAttempt
+                            self.lastSnapbackRecoveryAt = now
+                            self.pendingAttemptOutcomeCheck = nextAttempt
+                            self.activeRecoveryAttempt = PendingRecoveryAttempt(
+                                attempt: nextAttempt,
+                                phaseGeneration: self.currentSessionGeneration(),
+                                startedUptime: now,
+                                startedWallAt: Date()
+                            )
+                            self.isRecoveryAttemptInFlight = true
+                            self.holdRecoveryState = .recovering(
+                                attempt: nextAttempt,
+                                maxAttempts: Self.maxRecoveryAttemptsPerTarget
+                            )
+                            self.restartAccessorySessionForRecovery(
+                                from: self.currentSystemFallbackOrigin(fallback: finalTarget),
+                                to: finalTarget,
+                                attempt: nextAttempt,
+                                reason: "escalated_after_watchdog_unadopted"
+                            )
+                        }
                     }
                     continue
                 }
@@ -2011,7 +2094,10 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     }
 
     private func resetRecoveryBudgetForNewTarget() {
+        recoveryRestartTask?.cancel()
+        recoveryRestartTask = nil
         recoveryAttemptsForCurrentTarget = 0
+        hasUnadoptedHoldForCurrentTarget = false
         loggedHoldRecoveryExhausted = false
         loggedRecoveryHaltedNoAccessory = false
         isRecoveryAttemptInFlight = false
@@ -2023,6 +2109,118 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         consecutiveSnapbackReadings = 0
         isAdoptedByLocationd = false
         convergenceDistanceMeters = nil
+    }
+
+    private func currentSystemFallbackOrigin(fallback: R6X9Coordinate) -> R6X9Coordinate {
+        if !isProducedByAccessory, let rx = lastReceivedCoordinate {
+            return rx
+        }
+        if let real = lastKnownRealLocation {
+            return real
+        }
+        if let sys = systemReportedLocation {
+            return R6X9Coordinate(sys.coordinate, altitude: sys.altitude)
+        }
+        return fallback
+    }
+
+    /// Restarts the virtual MFi/iAP2 accessory session cleanly (without touching `r6x9Tunnel`)
+    /// and re-steps from the current CoreLocation system origin toward `destination`.
+    private func restartAccessorySessionForRecovery(
+        from recoveryOrigin: R6X9Coordinate,
+        to destination: R6X9Coordinate,
+        attempt: Int,
+        reason: String
+    ) {
+        nudgeTask?.cancel()
+        nudgeTask = nil
+        subscriptionPulseTask?.cancel()
+        subscriptionPulseTask = nil
+        cancelStepTransition()
+        recoveryRestartTask?.cancel()
+
+        recoveryRestartTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.recoveryRestartTask = nil }
+            guard let signer = self.mfiLoader.signer else {
+                self.activeRecoveryAttempt = nil
+                self.pendingAttemptOutcomeCheck = nil
+                self.isRecoveryAttemptInFlight = false
+                return
+            }
+
+            R6X9DiscordLogger.shared.log(
+                .iap2,
+                "Anti-Snapback HoldRecovery (attempt \(attempt)/\(Self.maxRecoveryAttemptsPerTarget) | mode=SESSION_RESTART | reason=\(reason)) | restarting virtual MFi session from CL origin=\(recoveryOrigin.formattedString) -> target=\(destination.formattedString)",
+                urgent: true
+            )
+
+            if let staleSession = self.activeSession {
+                self.activeSession = nil
+                await staleSession.stopAndWait()
+            }
+
+            self.isAuthenticated = false
+            self.isSubscribedByLocationd = false
+            self.activeSubscribedSentences = []
+            self.accessoryConnectionState = .connecting
+            self.linkState = .openingChannel
+            self.accessorySessionState = "restarting_recovery"
+
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled, self.isSimulating else { return }
+
+            let goal = self.currentTarget ?? destination
+            let seedTarget = R6X9AccessoryTarget(
+                latitude: recoveryOrigin.latitude,
+                longitude: recoveryOrigin.longitude,
+                altitude: recoveryOrigin.altitude,
+                speedKnots: 0.0,
+                courseDegrees: R6X9AccessoryNMEA.normalizeCourseDegrees(recoveryOrigin.bearing(to: goal))
+            )
+
+            do {
+                _ = try await self.openAndAuthenticateAccessorySession(
+                    initialTarget: seedTarget,
+                    fallbackOrigin: recoveryOrigin,
+                    signer: signer
+                )
+                guard !Task.isCancelled, self.isSimulating else { return }
+                let nowUp = ProcessInfo.processInfo.systemUptime
+                let gen = self.advanceSessionGeneration()
+                self.activePhaseWallStart = Date()
+                self.activeRecoveryAttempt = PendingRecoveryAttempt(
+                    attempt: attempt,
+                    phaseGeneration: gen,
+                    startedUptime: nowUp,
+                    startedWallAt: Date()
+                )
+                if self.steppedTransitionEnabled && recoveryOrigin.distance(to: goal) > self.effectiveLongJumpThresholdMeters {
+                    self.launchSevenStepTransition(from: recoveryOrigin, to: goal)
+                } else {
+                    self.lastStepCompletedAt = nowUp
+                    if self.isOfficialSubscriptionComplete {
+                        self.activeSession?.setEmittedTarget(
+                            R6X9AccessoryTarget(coordinate: goal),
+                            burstSeconds: 0.0,
+                            resetKinematicAnchor: true
+                        )
+                        self.nudgeCoreLocation(renewSession: true)
+                    }
+                }
+            } catch {
+                if !Task.isCancelled {
+                    R6X9DiscordLogger.shared.logWarning(
+                        "HoldRecovery",
+                        "Session restart attempt \(attempt) failed: \(error.localizedDescription)",
+                        category: .iap2
+                    )
+                    self.activeRecoveryAttempt = nil
+                    self.pendingAttemptOutcomeCheck = nil
+                    self.isRecoveryAttemptInFlight = false
+                }
+            }
+        }
     }
 
     private func stopLocationMonitoring() {
@@ -2040,6 +2238,8 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         authTimeoutTask = nil
         nudgeTask?.cancel()
         nudgeTask = nil
+        recoveryRestartTask?.cancel()
+        recoveryRestartTask = nil
         subscriptionPulseTask?.cancel()
         subscriptionPulseTask = nil
         lockWatchdogTask?.cancel()
@@ -2240,6 +2440,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             let wasLocked = isAdoptedByLocationd
             consecutiveSnapbackReadings = 0
             recoveryAttemptsForCurrentTarget = 0
+            hasUnadoptedHoldForCurrentTarget = false
             loggedHoldRecoveryExhausted = false
             holdRecoveryState = .idle
             isAdoptedByLocationd = true
@@ -2275,6 +2476,32 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                     pendingAttemptOutcomeCheck = nil
                     isRecoveryAttemptInFlight = false
                     consecutiveSnapbackReadings = 0
+                    hasUnadoptedHoldForCurrentTarget = true
+                    if attemptInfo.attempt == 1
+                        && recoveryAttemptsForCurrentTarget < Self.maxRecoveryAttemptsPerTarget
+                        && deltaToFinal > Self.snapbackDistanceThresholdMeters {
+                        let nextAttempt = recoveryAttemptsForCurrentTarget + 1
+                        recoveryAttemptsForCurrentTarget = nextAttempt
+                        lastSnapbackRecoveryAt = now
+                        pendingAttemptOutcomeCheck = nextAttempt
+                        activeRecoveryAttempt = PendingRecoveryAttempt(
+                            attempt: nextAttempt,
+                            phaseGeneration: currentSessionGeneration(),
+                            startedUptime: now,
+                            startedWallAt: Date()
+                        )
+                        isRecoveryAttemptInFlight = true
+                        holdRecoveryState = .recovering(
+                            attempt: nextAttempt,
+                            maxAttempts: Self.maxRecoveryAttemptsPerTarget
+                        )
+                        restartAccessorySessionForRecovery(
+                            from: currentSystemFallbackOrigin(fallback: finalTarget),
+                            to: finalTarget,
+                            attempt: nextAttempt,
+                            reason: "escalated_after_unadopted_hold"
+                        )
+                    }
                 }
                 // Never double-count the outcome-resolving callback or accumulate samples while an attempt is unresolved.
                 return
@@ -2420,24 +2647,34 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                 finalTarget.formattedString
             )
         )
+        let recoveryOrigin = currentSystemFallbackOrigin(fallback: finalTarget)
+        let requiresSessionRestart = hasUnadoptedHoldForCurrentTarget
+            || deltaToFinal > effectiveLongJumpThresholdMeters
+            || recoveryAttemptsForCurrentTarget >= 2
+        if requiresSessionRestart {
+            restartAccessorySessionForRecovery(
+                from: recoveryOrigin,
+                to: finalTarget,
+                attempt: recoveryAttemptsForCurrentTarget,
+                reason: attemptReason
+            )
+            return
+        }
+
         let emittedCoord = activeSession?.currentEmittedCoordinate() ?? finalTarget
         let gapFromEmitted = emittedCoord.distance(to: finalTarget)
-        if steppedTransitionEnabled && gapFromEmitted > effectiveLongJumpThresholdMeters {
-            launchSevenStepTransition(from: emittedCoord, to: finalTarget)
-        } else {
-            let holdTarget = R6X9AccessoryTarget(
-                latitude: finalTarget.latitude,
-                longitude: finalTarget.longitude,
-                altitude: finalTarget.altitude,
-                speedKnots: 0.0,
-                courseDegrees: activeHeadingDegrees
-            )
-            activeSession?.setEmittedTarget(
-                holdTarget,
-                burstSeconds: 0.0,
-                resetKinematicAnchor: gapFromEmitted > 50.0
-            )
-        }
+        let holdTarget = R6X9AccessoryTarget(
+            latitude: finalTarget.latitude,
+            longitude: finalTarget.longitude,
+            altitude: finalTarget.altitude,
+            speedKnots: 0.0,
+            courseDegrees: activeHeadingDegrees
+        )
+        activeSession?.setEmittedTarget(
+            holdTarget,
+            burstSeconds: 0.0,
+            resetKinematicAnchor: gapFromEmitted > 50.0
+        )
         nudgeCoreLocation(renewSession: true)
     }
 }

@@ -558,7 +558,8 @@ public enum R6X9AccessoryNMEA {
     }
 
     public static let knotsPerMeterPerSecond: Double = 1.9438444924406
-    public static let maxValidNMEASpeedKnots: Double = 999.9
+    /// Subsonic ceiling (`~128.6 m/s ≈ 463 km/h`): allows all realistic driving/transit speeds while rejecting supersonic NMEA frames.
+    public static let maxValidNMEASpeedKnots: Double = 250.0
 
     public static func normalizeCourseDegrees(_ degrees: Double) -> Double {
         guard degrees.isFinite else { return 0.0 }
@@ -792,8 +793,8 @@ public enum R6X9AccessoryNMEA {
             failures.append(R6X9NMEASelfTestFailure(testName: "valid_stationary", detail: "Unexpected failure: \(err)"))
         }
 
-        // 3. Valid moving frame (50m in 0.20s = 250 m/s = 485.96 kt due North) passes
-        let movedCoord = baseCoord.offset(distanceMeters: 50.0, bearingDegrees: 0.0)
+        // 3. Valid moving frame (10m in 0.20s = 50 m/s = 97.19 kt due North) passes
+        let movedCoord = baseCoord.offset(distanceMeters: 10.0, bearingDegrees: 0.0)
         let impliedKt = (baseCoord.distance(to: movedCoord) / 0.20) * knotsPerMeterPerSecond
         let movingTarget = R6X9AccessoryTarget(latitude: movedCoord.latitude, longitude: movedCoord.longitude, altitude: 18.0, speedKnots: impliedKt, courseDegrees: 0.0)
         let movingPair = makePair(movingTarget, at: now)
@@ -836,14 +837,14 @@ public enum R6X9AccessoryNMEA {
             failures.append(R6X9NMEASelfTestFailure(testName: "reject_reverse_course", detail: "Expected courseBearingMismatch"))
         }
 
-        // 7. Declared speed > 999.9 kt rejected
-        let fastTarget = R6X9AccessoryTarget(latitude: movedCoord.latitude, longitude: movedCoord.longitude, altitude: 18.0, speedKnots: 1200.0, courseDegrees: 0.0)
+        // 7. Declared supersonic speed > 250.0 kt rejected
+        let fastTarget = R6X9AccessoryTarget(latitude: movedCoord.latitude, longitude: movedCoord.longitude, altitude: 18.0, speedKnots: 874.8, courseDegrees: 0.0)
         if case .failure(.speedExceedsNMEACeiling) = validateFrameConsistency(
             target: fastTarget, utcDate: now, previousFrame: prevRef, actualIntervalSeconds: 0.20,
             isSubscribed: true, subscriptionState: "subscribed",
             fixQuality: 1, satellites: 14, hdop: 0.7, outgoingSentences: makePair(fastTarget, at: now), now: now
         ) {} else {
-            failures.append(R6X9NMEASelfTestFailure(testName: "reject_over_999kt", detail: "Expected speedExceedsNMEACeiling"))
+            failures.append(R6X9NMEASelfTestFailure(testName: "reject_over_250kt", detail: "Expected speedExceedsNMEACeiling"))
         }
 
         // 8. Cross-sentence UTC mismatch rejected
@@ -920,6 +921,17 @@ public enum R6X9AccessoryNMEA {
             fixQuality: 1, satellites: 14, hdop: 0.7, outgoingSentences: [makePair(statTarget, at: now)[1]], now: now
         ) {
             failures.append(R6X9NMEASelfTestFailure(testName: "accept_single_valid_gprmc", detail: "Unexpected failure: \(err)"))
+        }
+
+        // 15. Supersonic displacement (90m in 0.20s = 874.7 kt) rejected
+        let superCoord = baseCoord.offset(distanceMeters: 90.0, bearingDegrees: 0.0)
+        let superTarget = R6X9AccessoryTarget(latitude: superCoord.latitude, longitude: superCoord.longitude, altitude: 18.0, speedKnots: 100.0, courseDegrees: 0.0)
+        if case .failure(.implausibleFrameDisplacement) = validateFrameConsistency(
+            target: superTarget, utcDate: now, previousFrame: prevRef, actualIntervalSeconds: 0.20,
+            isSubscribed: true, subscriptionState: "subscribed",
+            fixQuality: 1, satellites: 14, hdop: 0.7, outgoingSentences: makePair(superTarget, at: now), now: now
+        ) {} else {
+            failures.append(R6X9NMEASelfTestFailure(testName: "reject_supersonic_displacement", detail: "Expected implausibleFrameDisplacement"))
         }
 
         return failures
