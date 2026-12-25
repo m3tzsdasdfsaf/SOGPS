@@ -114,7 +114,7 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
     /// Callers commit those values only after frame validation and transport send succeed.
     private func computeCandidateUTCTimestamp(
         nowWall: TimeInterval = Date().timeIntervalSince1970,
-        nowMono: TimeInterval = Self.monotonicNow
+        nowMono: TimeInterval = R6X9RealAccessorySession.monotonicNow
     ) -> CandidateUTCTimestamp {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -432,6 +432,12 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
         }
     }
 
+    private func hasSessionLoopExited() -> Bool {
+        sleepCondition.lock()
+        defer { sleepCondition.unlock() }
+        return sessionLoopExited
+    }
+
     /// Requests session stop and waits until the socket loop exits (or `maxWaitSeconds` elapses)
     /// so back-to-back restarts never open two overlapping virtual transports.
     public func stopAndWait(maxWaitSeconds: TimeInterval = 0.90) async {
@@ -440,10 +446,7 @@ public final class R6X9RealAccessorySession: @unchecked Sendable {
         var forcedClose = false
         let forceAt = Self.monotonicNow + min(0.55, maxWaitSeconds * 0.7)
         while Self.monotonicNow < deadline {
-            sleepCondition.lock()
-            let exited = sessionLoopExited
-            sleepCondition.unlock()
-            if exited { return }
+            if hasSessionLoopExited() { return }
             if !forcedClose && Self.monotonicNow >= forceAt {
                 forcedClose = true
                 forceCloseTransports()
