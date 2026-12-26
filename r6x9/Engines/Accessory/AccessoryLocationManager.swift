@@ -1150,8 +1150,8 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     @Published public var steppedTransitionEnabled: Bool = true
     /// Temporary A/B test flag: disabled by default so `> 15 km` uses continuous single-session adaptive glide.
     @Published public var forceDirectSessionForLongJump: Bool = false
-    /// Configurable adaptive segment length (`2–5 km`, default `3.5 km`) for long-distance transitions.
-    @Published public var adaptiveStepSegmentKm: Double = 3.5
+    /// Configurable fast single-session step length (`2–10 km`, default `8.0 km < 15 km`) for long-distance jumps.
+    @Published public var adaptiveStepSegmentKm: Double = 8.0
     @Published public var stepDistanceKm: Double = 15.0
     @Published public var stepIntervalSeconds: Double = 1.5
     @Published public var microJitterEnabled: Bool = false {
@@ -1168,7 +1168,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         stepIntervalSeconds.isFinite ? max(0.20, stepIntervalSeconds) : R6X9StepTransitionDriver.stepDurationSeconds
     }
     private var effectiveAdaptiveSegmentMeters: Double {
-        let km = adaptiveStepSegmentKm.isFinite ? adaptiveStepSegmentKm : 3.5
+        let km = adaptiveStepSegmentKm.isFinite ? adaptiveStepSegmentKm : 8.0
         return min(
             R6X9StepTransitionDriver.maxAdaptiveSegmentMeters,
             max(2_000.0, km * 1_000.0)
@@ -1213,11 +1213,12 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     private static let hopDwellAfterLockSeconds: TimeInterval = 2.0
     private static let hopSwitchPauseNanoseconds: UInt64 = 300_000_000
     private static let waitingSystemLockDiagnosticTimeoutSeconds: TimeInterval = 15.0
-    private static let adaptiveSegmentLockTimeoutSeconds: TimeInterval = 8.0
-    private static let bootstrapLockTimeoutSeconds: TimeInterval = 8.0
+    private static let adaptiveSegmentLockTimeoutSeconds: TimeInterval = 4.5
+    private static let bootstrapLockTimeoutSeconds: TimeInterval = 5.0
+    private static let fastHopPostLockDwellSeconds: TimeInterval = 0.8
     private static let adaptiveMaxTimeoutsAtMinStep: Int = 2
-    private static let adaptiveShortBudgetSeconds: TimeInterval = 420.0
-    private static let adaptiveMaxBudgetSeconds: TimeInterval = 2_400.0
+    private static let adaptiveShortBudgetSeconds: TimeInterval = 60.0
+    private static let adaptiveMaxBudgetSeconds: TimeInterval = 90.0
     /// Bounded Anti-Snapback HoldRecovery retries with progressive backoff per target.
     private static let maxRecoveryAttemptsPerTarget: Int = 5
     private static let recoveryBackoffSchedule: [TimeInterval] = [15.0, 20.0, 30.0, 45.0, 60.0]
@@ -1954,8 +1955,8 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         let sessionIDAtStart = activeSession?.sessionID
         let shortSessID = sessionIDAtStart.map { String($0.uuidString.prefix(8)) } ?? "none"
         let baseSegmentMeters = effectiveAdaptiveSegmentMeters
-        let baseGlideSpeedMps = R6X9StepTransitionDriver.glideSpeedMetersPerSecond(forTotalDistanceMeters: totalDist)
-        let estSegCount = max(1, Int(ceil(totalDist / baseSegmentMeters)))
+        let estSegCount = min(R6X9StepTransitionDriver.fastStepMaxHops, max(1, Int(ceil(totalDist / baseSegmentMeters))))
+        let budgetSeconds = totalDist > 100_000.0 ? Self.adaptiveMaxBudgetSeconds : Self.adaptiveShortBudgetSeconds
         let transitionStartUptime = ProcessInfo.processInfo.systemUptime
 
         activeStepTransitionID = transitionID
@@ -1984,15 +1985,13 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         R6X9DiscordLogger.shared.log(
             .iap2,
             String(
-                format: "StepTransition ARMED | id=%@ | mode=ADAPTIVE_STREAM | session=%@ (reused=%@) | seg=%.1fkm | speed=%.1fkt(%.1fm/s) | ramp=%.1fs | estSegs=%d | dist=%.1fkm | tunnel=%@ | origin=%@ | target=%@",
+                format: "StepTransition ARMED | id=%@ | mode=FAST_SINGLE_SESSION | session=%@ (reused=%@) | hop=%.1fkm | estHops=%d | budget=%.0fs | dist=%.1fkm | tunnel=%@ | origin=%@ | target=%@",
                 shortID,
                 shortSessID,
                 activeSessionReusedForTransition ? "true" : "false",
                 baseSegmentMeters / 1000.0,
-                baseGlideSpeedMps * R6X9AccessoryNMEA.knotsPerMeterPerSecond,
-                baseGlideSpeedMps,
-                R6X9StepTransitionDriver.defaultSegmentRampSeconds,
                 estSegCount,
+                budgetSeconds,
                 totalDist / 1000.0,
                 (tunnelStatusProvider?() ?? false) ? "UP" : "DOWN",
                 origin.formattedString,
@@ -2062,18 +2061,14 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
 
             var currentAnchor = self.lastLockedAccessoryCoordinate ?? origin
             var currentStepMeters = baseSegmentMeters
-            var currentGlideSpeedMps = baseGlideSpeedMps
             var stepNum = 0
             var consecutiveTimeoutsAtMinStep = 0
+            var allowProgressiveRamp = (totalDist > 120_000.0)
             var lockedAtFinal = false
-            var needsReanchorFromStepDown = false
             var failureReason: String? = nil
 
-            let budgetSeconds = min(
-                Self.adaptiveMaxBudgetSeconds,
-                max(Self.adaptiveShortBudgetSeconds, (totalDist / currentGlideSpeedMps) * 1.8 + 120.0)
-            )
-            var overallDeadline = transitionStartUptime + budgetSeconds
+            let maxHopsCap = R6X9StepTransitionDriver.fastStepMaxHops
+            let overallDeadline = transitionStartUptime + budgetSeconds
 
             if !bootstrapLocked {
                 R6X9DiscordLogger.shared.log(
@@ -2099,8 +2094,15 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                 }
 
                 let remaining = currentAnchor.distance(to: destination)
-                let segMeters = min(remaining, currentStepMeters)
-                let isFinalSeg = (remaining <= currentStepMeters + 50.0)
+                let effectiveStep: Double
+                if allowProgressiveRamp && stepNum >= 3 {
+                    let hopsLeft = max(1, maxHopsCap - stepNum)
+                    effectiveStep = max(currentStepMeters, remaining / Double(hopsLeft))
+                } else {
+                    effectiveStep = currentStepMeters
+                }
+                let segMeters = min(remaining, effectiveStep)
+                let isFinalSeg = (remaining <= effectiveStep + 50.0)
                 let segTarget: R6X9Coordinate
                 if isFinalSeg {
                     segTarget = destination
@@ -2117,29 +2119,19 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                     segTarget = R6X9Coordinate(latitude: latLon.latitude, longitude: latLon.longitude, altitude: alt)
                 }
 
-                guard let segTraj = R6X9StepTransitionDriver.makeSegmentTrajectory(
-                    id: transitionID,
-                    from: currentAnchor,
-                    to: segTarget,
-                    glideSpeedMps: currentGlideSpeedMps
-                ) else {
-                    failureReason = "invalid_segment_trajectory"
-                    break
-                }
-
                 stepNum += 1
                 self.transitionStepSizesKm.append(segMeters / 1000.0)
-                let estTotalSteps = max(stepNum, stepNum + Int(ceil(max(0.0, remaining - segMeters) / currentStepMeters)))
+                let estTotalSteps = max(stepNum, min(maxHopsCap, stepNum + Int(ceil(max(0.0, remaining - segMeters) / max(1_000.0, effectiveStep)))))
                 let segCourse = R6X9AccessoryNMEA.normalizeCourseDegrees(currentAnchor.bearing(to: segTarget))
                 self.activeHeadingDegrees = segCourse
                 self.lastLoggedTransitionStage = stepNum
                 self.stepTransitionProgress = R6X9StepTransitionProgress(
                     trajectoryID: transitionID,
-                    currentCoordinate: currentAnchor,
+                    currentCoordinate: segTarget,
                     destination: destination,
                     currentStep: stepNum,
                     totalSteps: estTotalSteps,
-                    remainingDistanceMeters: remaining,
+                    remainingDistanceMeters: isFinalSeg ? 0.0 : segTarget.distance(to: destination),
                     totalDistanceMeters: max(1.0, totalDist),
                     headingDegrees: segCourse,
                     isActive: true,
@@ -2149,57 +2141,45 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                 R6X9DiscordLogger.shared.log(
                     .iap2,
                     String(
-                        format: "StepTransition step %d/%d | id=%@ | session=%@ (reused=true) | seg=%.2fkm | speed=%.1fkt(%.1fm/s) | ramp=%.1fs | est=%.1fs | rem=%.1fkm | tunnel=%@",
+                        format: "StepTransition step %d/%d | id=%@ | mode=FAST_SINGLE_SESSION | session=%@ (reused=true) | hop=%.2fkm | rem=%.1fkm | tunnel=%@",
                         stepNum,
                         estTotalSteps,
                         shortID,
                         shortSessID,
                         segMeters / 1000.0,
-                        currentGlideSpeedMps * R6X9AccessoryNMEA.knotsPerMeterPerSecond,
-                        currentGlideSpeedMps,
-                        segTraj.rampSeconds,
-                        segTraj.totalDurationSeconds,
                         remaining / 1000.0,
                         (self.tunnelStatusProvider?() ?? false) ? "UP" : "DOWN"
                     )
                 )
 
-                guard liveSession.startStepTrajectory(segTraj, reanchorToOrigin: needsReanchorFromStepDown) else {
-                    failureReason = "trajectory_not_subscribed"
-                    break
-                }
-                needsReanchorFromStepDown = false
+                // Fast discrete anchor update inside the EXACT SAME continuous iAP2 session (zero session teardown, zero 60s crawl).
+                let hopWallStart = Date()
+                liveSession.setEmittedTarget(
+                    R6X9AccessoryTarget(
+                        latitude: segTarget.latitude,
+                        longitude: segTarget.longitude,
+                        altitude: segTarget.altitude,
+                        speedKnots: 0.0,
+                        courseDegrees: segCourse
+                    ),
+                    burstSeconds: 0.0,
+                    resetKinematicAnchor: true
+                )
 
-                // Wait for the smooth 5 Hz segment glide (including ramp-up/down) to finish BEFORE starting the 8s HopLock window.
-                let glideDeadline = ProcessInfo.processInfo.systemUptime + segTraj.totalDurationSeconds + max(5.0, segTraj.totalDurationSeconds * 0.25)
-                while liveSession.hasActiveTrajectory() && ProcessInfo.processInfo.systemUptime < glideDeadline {
-                    guard !Task.isCancelled, self.isSimulating, self.activeStepTransitionID == transitionID else {
-                        R6X9DiscordLogger.shared.log(.iap2, "StepTransition ABORTED | id=\(shortID) | reason=cancelled_gliding")
-                        return
-                    }
-                    guard self.activeSession?.sessionID == sessionIDAtStart else {
-                        failureReason = "session_lost_mid_glide"
-                        break
-                    }
-                    try? await Task.sleep(nanoseconds: 150_000_000)
-                }
-                if failureReason != nil { break }
-
-                // Verify genuine fresh CoreLocation lock at segTarget (up to 8.0s)
-                let settleStart = Date()
+                // Verify genuine fresh CoreLocation lock at segTarget (up to 4.5s)
                 let lockDeadline = ProcessInfo.processInfo.systemUptime + Self.adaptiveSegmentLockTimeoutSeconds
-                let lockToleranceMeters: Double = isFinalSeg ? 100.0 : 250.0
+                let lockToleranceMeters: Double = isFinalSeg ? 100.0 : 300.0
                 var segLocked = false
                 while ProcessInfo.processInfo.systemUptime < lockDeadline {
                     guard !Task.isCancelled, self.isSimulating, self.activeStepTransitionID == transitionID else {
-                        R6X9DiscordLogger.shared.log(.iap2, "StepTransition ABORTED | id=\(shortID) | reason=cancelled_waiting_seg_lock")
+                        R6X9DiscordLogger.shared.log(.iap2, "StepTransition ABORTED | id=\(shortID) | reason=cancelled_waiting_hop_lock")
                         return
                     }
                     if self.isProducedByAccessory,
                        self.locationSourceState == .accessoryAccepted,
                        let rx = self.lastReceivedCoordinate,
                        let ts = self.lastLocationCallbackTimestamp,
-                       ts >= settleStart.addingTimeInterval(-1.5),
+                       ts >= hopWallStart.addingTimeInterval(-0.25),
                        rx.distance(to: segTarget) < lockToleranceMeters {
                         segLocked = true
                         consecutiveTimeoutsAtMinStep = 0
@@ -2208,19 +2188,19 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                         if self.firstLockElapsedSeconds == nil, let startWall = self.transitionStartWallAt {
                             self.firstLockElapsedSeconds = max(0.0, Date().timeIntervalSince(startWall))
                         }
-                        let dSeg = rx.distance(to: segTarget)
+                        let dHop = rx.distance(to: segTarget)
                         let dFinal = rx.distance(to: destination)
                         let hAccStr = self.lastLocationHorizontalAccuracy.map { String(format: "%.1fm", $0) } ?? "n/a"
                         R6X9DiscordLogger.shared.log(
                             .iap2,
                             String(
-                                format: "HopLock LOCKED | step %d/%d | id=%@ | session=%@ | seg=%.2fkm | Δseg=%.1fm | Δfinal=%.1fm | hAcc=%@ | tunnel=%@",
+                                format: "HopLock LOCKED | step %d/%d | id=%@ | session=%@ | hop=%.2fkm | Δhop=%.1fm | Δfinal=%.1fm | hAcc=%@ | tunnel=%@",
                                 stepNum,
                                 estTotalSteps,
                                 shortID,
                                 shortSessID,
                                 segMeters / 1000.0,
-                                dSeg,
+                                dHop,
                                 dFinal,
                                 hAccStr,
                                 (self.tunnelStatusProvider?() ?? false) ? "UP" : "DOWN"
@@ -2229,17 +2209,17 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                         if isFinalSeg {
                             lockedAtFinal = true
                         } else {
-                            let dwellEnd = ProcessInfo.processInfo.systemUptime + 1.0
+                            let dwellEnd = ProcessInfo.processInfo.systemUptime + Self.fastHopPostLockDwellSeconds
                             while ProcessInfo.processInfo.systemUptime < dwellEnd {
                                 guard !Task.isCancelled, self.isSimulating, self.activeStepTransitionID == transitionID else {
                                     return
                                 }
-                                try? await Task.sleep(nanoseconds: 200_000_000)
+                                try? await Task.sleep(nanoseconds: 150_000_000)
                             }
                         }
                         break
                     }
-                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    try? await Task.sleep(nanoseconds: 120_000_000)
                 }
 
                 if lockedAtFinal {
@@ -2247,50 +2227,36 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                 }
 
                 if !segLocked {
-                    let dSegStr = self.lastReceivedCoordinate.map { String(format: "%.1fm", $0.distance(to: segTarget)) } ?? "none"
+                    let dHopStr = self.lastReceivedCoordinate.map { String(format: "%.1fm", $0.distance(to: segTarget)) } ?? "none"
                     let dFinalStr = self.lastReceivedCoordinate.map { String(format: "%.1fm", $0.distance(to: destination)) } ?? "none"
                     R6X9DiscordLogger.shared.log(
                         .iap2,
-                        "HopLock TIMEOUT | step \(stepNum)/\(estTotalSteps) | id=\(shortID) | session=\(shortSessID) | seg=\(String(format: "%.2f", segMeters / 1000.0))km | clSrc=\(self.locationSourceState.rawValue) | acc=\(self.isProducedByAccessory) | Δseg=\(dSegStr) | Δfinal=\(dFinalStr) | tunnel=\((self.tunnelStatusProvider?() ?? false) ? "UP" : "DOWN") | txFrames=\(self.framesSent)",
+                        "HopLock TIMEOUT | step \(stepNum)/\(estTotalSteps) | id=\(shortID) | session=\(shortSessID) | hop=\(String(format: "%.2f", segMeters / 1000.0))km | clSrc=\(self.locationSourceState.rawValue) | acc=\(self.isProducedByAccessory) | Δhop=\(dHopStr) | Δfinal=\(dFinalStr) | tunnel=\((self.tunnelStatusProvider?() ?? false) ? "UP" : "DOWN") | txFrames=\(self.framesSent)",
                         urgent: true
                     )
 
+                    allowProgressiveRamp = false
                     let safeOrigin = self.lastLockedAccessoryCoordinate ?? origin
-                    let canHalveStep = currentStepMeters > R6X9StepTransitionDriver.minAdaptiveSegmentMeters + 100.0
-                    let canHalveSpeed = currentGlideSpeedMps > R6X9StepTransitionDriver.minAdaptiveGlideSpeedMps + 2.0
-                    if canHalveStep || canHalveSpeed {
+                    if currentStepMeters > R6X9StepTransitionDriver.minAdaptiveSegmentMeters + 100.0 {
                         let nextStep = max(R6X9StepTransitionDriver.minAdaptiveSegmentMeters, currentStepMeters * 0.5)
-                        let nextSpeed = max(R6X9StepTransitionDriver.minAdaptiveGlideSpeedMps, currentGlideSpeedMps * 0.5)
                         R6X9DiscordLogger.shared.log(
                             .iap2,
                             String(
-                                format: "HopLock STEP_DOWN | id=%@ | session=%@ | seg=%.2fkm->%.2fkm | speed=%.1fkt(%.1fm/s)->%.1fkt(%.1fm/s) | retrying from lastLocked=%@",
+                                format: "HopLock STEP_DOWN | id=%@ | session=%@ | hop=%.2fkm->%.2fkm | retrying from lastLocked=%@",
                                 shortID,
                                 shortSessID,
                                 currentStepMeters / 1000.0,
                                 nextStep / 1000.0,
-                                currentGlideSpeedMps * R6X9AccessoryNMEA.knotsPerMeterPerSecond,
-                                currentGlideSpeedMps,
-                                nextSpeed * R6X9AccessoryNMEA.knotsPerMeterPerSecond,
-                                nextSpeed,
                                 safeOrigin.formattedString
                             ),
                             urgent: true
                         )
                         currentStepMeters = nextStep
-                        currentGlideSpeedMps = nextSpeed
                         consecutiveTimeoutsAtMinStep = 0
-                        let remAfterStepDown = safeOrigin.distance(to: destination)
-                        let neededDeadline = ProcessInfo.processInfo.systemUptime + (remAfterStepDown / currentGlideSpeedMps) * 1.8 + 120.0
-                        overallDeadline = min(transitionStartUptime + Self.adaptiveMaxBudgetSeconds, max(overallDeadline, neededDeadline))
                     } else {
                         consecutiveTimeoutsAtMinStep += 1
                         if consecutiveTimeoutsAtMinStep >= Self.adaptiveMaxTimeoutsAtMinStep {
-                            failureReason = String(
-                                format: "min_step_speed_lock_timeout(%.2fkm@%.1fm/s)",
-                                currentStepMeters / 1000.0,
-                                currentGlideSpeedMps
-                            )
+                            failureReason = String(format: "min_hop_lock_timeout(%.2fkm)", currentStepMeters / 1000.0)
                             break
                         }
                     }
@@ -2302,13 +2268,12 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                         resetKinematicAnchor: true
                     )
                     currentAnchor = safeOrigin
-                    needsReanchorFromStepDown = true
-                    let pauseEnd = ProcessInfo.processInfo.systemUptime + 1.2
+                    let pauseEnd = ProcessInfo.processInfo.systemUptime + 0.8
                     while ProcessInfo.processInfo.systemUptime < pauseEnd {
                         guard !Task.isCancelled, self.isSimulating, self.activeStepTransitionID == transitionID else {
                             return
                         }
-                        try? await Task.sleep(nanoseconds: 200_000_000)
+                        try? await Task.sleep(nanoseconds: 150_000_000)
                     }
                 }
             }

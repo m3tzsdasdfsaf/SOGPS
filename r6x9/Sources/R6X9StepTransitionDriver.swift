@@ -203,9 +203,11 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
     public static let longJumpThresholdMeters: Double = 15_000.0
     public static let maxStageHopMeters: Double = 9_000.0
     public static let maxAdaptiveSteps: Int = 80
-    public static let defaultAdaptiveSegmentMeters: Double = 3_500.0
-    public static let minAdaptiveSegmentMeters: Double = 1_000.0
-    public static let maxAdaptiveSegmentMeters: Double = 5_000.0
+    public static let defaultAdaptiveSegmentMeters: Double = 8_000.0
+    public static let minAdaptiveSegmentMeters: Double = 1_500.0
+    public static let maxAdaptiveSegmentMeters: Double = 10_000.0
+    public static let fastStepEstimatedSecondsPerHop: TimeInterval = 2.0
+    public static let fastStepMaxHops: Int = 16
     public static let minAdaptiveGlideSpeedMps: Double = 22.0 // ~42.8 kt (~79 km/h)
     public static let defaultSegmentRampSeconds: TimeInterval = 2.0
     public static let hopAndLockMaxHopMeters: Double = 11_500.0
@@ -421,7 +423,7 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
         )
     }
 
-    /// Estimated seconds for an adaptive single-session Great-Circle transition over `distanceMeters`.
+    /// Estimated seconds for fast single-session verified stepping over `distanceMeters`.
     public static func estimatedTransitionSeconds(
         distanceMeters: Double,
         thresholdMeters: Double = longJumpThresholdMeters,
@@ -429,9 +431,8 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
     ) -> Int {
         _ = minStageDurationSeconds
         guard distanceMeters.isFinite, distanceMeters > thresholdMeters else { return 1 }
-        let speed = glideSpeedMetersPerSecond(forTotalDistanceMeters: distanceMeters)
-        let segCount = max(1.0, ceil(distanceMeters / defaultAdaptiveSegmentMeters))
-        return max(1, Int((distanceMeters / speed + segCount * (defaultSegmentRampSeconds + 1.5)).rounded()))
+        let hopCount = min(fastStepMaxHops, max(2, Int(ceil(distanceMeters / defaultAdaptiveSegmentMeters))))
+        return max(2, Int((Double(hopCount) * fastStepEstimatedSecondsPerHop).rounded()))
     }
 
     /// Validates that a coordinate has finite latitude (`-90...90`), longitude (`-180...180`), and altitude.

@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>PayloadContent</key>
+	<array>
+		<dict>
+			<key>PayloadCertificateFileName</key>
+			<string>R6X9_RootCA.crt</string>
+			<key>PayloadContent</key>
+			<data>
+			MIIFTDCCAzSgAwIBAgIULmP/5KxFctPDmVQw9dsO5hPGMNEwDQYJ
+			KoZIhvcNAQELBQAwPjEVMBMGA1UEAwwMUjZYOSBSb290IENBMQ0w
+			CwYDVQQKDARSNlg5MRYwFAYDVQQLDA1SNlg5IFNlY3VyaXR5MB4X
+			DTI2MTIxNTE1Mjg0MloXDTM2MTIxMzE1Mjg0MlowPjEVMBMGA1UE
+			AwwMUjZYOSBSb290IENBMQ0wCwYDVQQKDARSNlg5MRYwFAYDVQQL
+			DA1SNlg5IFNlY3VyaXR5MIICIjANBgkqhkiG9w0BAQEFAAOCAg8A
+			MIICCgKCAgEAxDTCCgrbOTAgeFXcc1yWp9zcDCgNI+F2+7Xo6VwH
+			U47YohrnVIahF07VsadOtaiCKoSeziZJ2ZnaTzEYDPu9+U/GJy6P
+			bIsXp4s8q0NqY7nz/ny6/z6fu0K6fjm3fR5uKnY4kLu9XhqK18Vd
+			0LSAb13FVEaiQ70VM1tREOt1THa2ZqDomRCIodtQZGB4LNc2v9FB
+			E/meR5eR4QIHeau4foQJhBbYRekkBmo9wozGL+2TgUzY/oVcoC6i
+			Ug5pKQ3fFQvOrSUA0PbG90LXYm6PUFmcHcGXEZ/qD11CeAHi6WhN
+			rEjHGlixoOKwAOe8cdasclexnRtDJPBMkz9fkiiEn/pgXNYgW8ZP
+			iUQ9GHluJa8GlMXshlCCrDFbFszyKbUw11RhvMBwSzPbtvbP+/z6
+			+c0uOWhKjZbKrEOz8nU9MIBY+bm0Seczsq9/BAhkeoHZXmYgi46d
+			vNcEe3WufBImltungwr7WbRygkfSkPzOpscSJv+yTHBCunRzeqCB
+			30hX3xLUoynb+d+a3tIS6hNg3qrWCf/5g8vHdbc1kMiNN8x4dzVQ
+			MVE5yoHcd+A1kI2fDigqWfcxrCaWflpBt7cFu8pVWx0O0C1fCwJg
+			VkO+8rLiJpunbMFBuImCgWyntLQ52UnzZgrmHSu5UtxFO7fYCZQJ
+			j6ou+ZKpFLEm7D9WQx0CAwEAAaNCMEAwDwYDVR0TAQH/BAUwAwEB
+			/zAOBgNVHQ8BAf8EBAMCAYYwHQYDVR0OBBYEFJxZJ39be8Y1jQ7p
+			PrJkUqbtnvgSMA0GCSqGSIb3DQEBCwUAA4ICAQB0DuiSN+SDK+4o
+			UVd/VlkvN3a5gsbkBC49h7V5dHlyhHUnXssykRUOd+hpBfFn6SMj
+			KcRtbuZu6Wu//3pIqQn/Y/b9W7Xa+qNs0jzVjIOOUWDaaX7aIoov
+			PlVarkz/sJzXimDRJ9gsPdTxoUzc5i3epy3CLk7/rk/ot6P4payK
+			SjZ9PM5/if9//dq5H+RAkHXr8jff1V2UCz/DF2VALQmYw02vp9mc
+			Zxc7d8Z8QsdZiXotV8Nj4DJmdUVK7h30Er2PZdE6NViNx4yYVjzy
+			mTqYeAl5Q6LsGzgTwiZsAx1+yrpjnKoKe20ZALMnZQSHcYx+dYGU
+			0vL8UY1S3IUTGdinWmNIj2H8o5qMvBpu3RC4iwvae61DHlYJpf76
+			dAZP3byYQvvUPBU8yPTNIo+Jj43Mk53bI13YCd1BQH10D9/FnNS/
+			h7zk0t1xneagXctNSUpDEQycw6x4zC+n3mI6/B7Vbq7TSwykXV0I
+			UC5st+Atxd+c16M3QmFJz8OsQu4kuZzrFFZrWjw5b3zIWzYaBL8A
+			B4N17NylDQiIG5odzo21aghk1TIdoDlVT0/qgykm/3e1+GU0t/f5
+			Fo9C0QZLo5eW0mElUUl/AonxqHHWmukja/KqEcZaJL5rq96SkjIq
+			HL1N/Y7Kselt6T32J8YJz7bgvK2KrYiGHdj1GdHc+7iSzA==
+			</data>
+			<key>PayloadDescription</key>
+			<string>Installs the R6X9 Root CA certificate for local TLS encryption.</string>
+			<key>PayloadDisplayName</key>
+			<string>R6X9 Root CA</string>
+			<key>PayloadIdentifier</key>
+			<string>com.r6x9.gps.cert.rootca</string>
+			<key>PayloadOrganization</key>
+			<string>R6X9</string>
+			<key>PayloadType</key>
+			<string>com.apple.security.root</string>
+			<key>PayloadUUID</key>
+			<string>570E69AB-5D96-4421-A395-8D85D9FDCD02</string>
+			<key>PayloadVersion</key>
+			<integer>1</integer>
+		</dict>
+	</array>
+	<key>PayloadDescription</key>
+	<string>R6X9 Local SSL/TLS Trust Profile for secure communication with R6X9 Bridge &amp; License Server.</string>
+	<key>PayloadDisplayName</key>
+	<string>R6X9 SSL Trust Profile</string>
+	<key>PayloadIdentifier</key>
+	<string>com.r6x9.gps.ssl-profile</string>
+	<key>PayloadOrganization</key>
+	<string>R6X9</string>
+	<key>PayloadRemovalDisallowed</key>
+	<false/>
+	<key>PayloadType</key>
+	<string>Configuration</string>
+	<key>PayloadUUID</key>
+	<string>2F7236CF-E346-43A9-832C-68D6ABC30475</string>
+	<key>PayloadVersion</key>
+	<integer>1</integer>
+</dict>
+</plist>
