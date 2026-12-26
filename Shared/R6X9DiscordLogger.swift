@@ -51,6 +51,7 @@ public final class R6X9DiscordLogger: @unchecked Sendable {
     private var latestSessionState: String = "idle"
     private var latestActiveSentences: [UInt16] = []
     private var latestLastTxDate: Date?
+    private var latestCLCallbackDate: Date?
     private var lastNMEASummarySent: Date = .distantPast
 
     private init() {
@@ -131,7 +132,8 @@ public final class R6X9DiscordLogger: @unchecked Sendable {
         tunnelIsUp: Bool = false,
         sessionState: String = "streaming",
         activeSentences: [UInt16] = [1, 2],
-        lastTransmissionAt: Date? = nil
+        lastTransmissionAt: Date? = nil,
+        lastCLCallbackAt: Date? = nil
     ) {
         queue.async { [weak self] in
             guard let self else { return }
@@ -144,6 +146,9 @@ public final class R6X9DiscordLogger: @unchecked Sendable {
             self.latestActiveSentences = activeSentences
             if let lastTransmissionAt {
                 self.latestLastTxDate = lastTransmissionAt
+            }
+            if let lastCLCallbackAt {
+                self.latestCLCallbackDate = lastCLCallbackAt
             }
 
             let now = Date()
@@ -202,7 +207,14 @@ public final class R6X9DiscordLogger: @unchecked Sendable {
         }
         let stamp = timeFormatter.string(from: now)
         let tunnelStr = latestTunnelUp ? "UP" : "DOWN"
-        let line = "[\(stamp)] [IAP2] NMEA TX: +\(delta) frames (txAck=\(latestNMEATotal), state=\(latestSessionState), sentences=\(latestActiveSentences), lastTxAge=\(txAgeStr)) | CL_RX: isProducedByAccessory=\(latestAccessoryProduced), Δ=\(distStr), tunnel=\(tunnelStr)"
+        let clStatusStr: String
+        if let clDate = latestCLCallbackDate {
+            let age = max(0.0, now.timeIntervalSince(clDate))
+            clStatusStr = age <= 5.0 ? String(format: "fresh(age=%.1fs)", age) : String(format: "stale(age=%.1fs)", age)
+        } else {
+            clStatusStr = "no_cb"
+        }
+        let line = "[\(stamp)] [IAP2] NMEA TX: +\(delta) frames (txAck=\(latestNMEATotal), state=\(latestSessionState), sentences=\(latestActiveSentences), lastTxAge=\(txAgeStr)) | CL_RX: clStatus=\(clStatusStr), isProducedByAccessory=\(latestAccessoryProduced), Δ=\(distStr), tunnel=\(tunnelStr)"
         enqueueLineLocked(line)
     }
 

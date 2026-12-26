@@ -123,6 +123,9 @@ public final class R6X9AppState: ObservableObject {
         accMgr.tunnelStatusProvider = { [weak tunMgr] in
             tunMgr?.connectionState == .connected
         }
+        tunMgr.isGPSActiveProvider = { [weak accMgr] in
+            (accMgr?.isSimulating ?? false) || (accMgr?.isTransitioning ?? false)
+        }
         accMgr.onStepTransitionArrived = { [weak self] arrivedCoord in
             self?.showToast(
                 icon: "checkmark.seal.fill",

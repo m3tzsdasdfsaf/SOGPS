@@ -558,8 +558,8 @@ public enum R6X9AccessoryNMEA {
     }
 
     public static let knotsPerMeterPerSecond: Double = 1.9438444924406
-    /// Subsonic ceiling (`~128.6 m/s ≈ 463 km/h`): allows all realistic driving/transit speeds while rejecting supersonic NMEA frames.
-    public static let maxValidNMEASpeedKnots: Double = 250.0
+    /// Subsonic commercial-cruise ceiling (`~246.9 m/s ≈ 889 km/h`): allows realistic transit speeds while rejecting supersonic NMEA frames.
+    public static let maxValidNMEASpeedKnots: Double = 480.0
 
     public static func normalizeCourseDegrees(_ degrees: Double) -> Double {
         guard degrees.isFinite else { return 0.0 }
@@ -837,7 +837,7 @@ public enum R6X9AccessoryNMEA {
             failures.append(R6X9NMEASelfTestFailure(testName: "reject_reverse_course", detail: "Expected courseBearingMismatch"))
         }
 
-        // 7. Declared supersonic speed > 250.0 kt rejected
+        // 7. Declared supersonic speed > 480.0 kt rejected
         let fastTarget = R6X9AccessoryTarget(latitude: movedCoord.latitude, longitude: movedCoord.longitude, altitude: 18.0, speedKnots: 874.8, courseDegrees: 0.0)
         if case .failure(.speedExceedsNMEACeiling) = validateFrameConsistency(
             target: fastTarget, utcDate: now, previousFrame: prevRef, actualIntervalSeconds: 0.20,

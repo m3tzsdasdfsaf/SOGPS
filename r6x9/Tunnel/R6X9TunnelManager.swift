@@ -68,6 +68,9 @@ public final class R6X9TunnelManager: ObservableObject {
     @Published public private(set) var lastExtensionPID: Int32 = 0
     @Published public private(set) var lastError: String?
 
+    /// Supplied by `R6X9AppState` so IPC profile reloads never interrupt an active GPS stream or transition.
+    public var isGPSActiveProvider: (() -> Bool)?
+
     private static let ipcTimeoutSeconds: TimeInterval = 3.0
     private static let ipcSteadyPollIntervalSeconds: TimeInterval = 4.0
     private static let ipcRetryBackoffSchedule: [TimeInterval] = [2.0, 5.0, 12.0, 30.0]
@@ -93,6 +96,7 @@ public final class R6X9TunnelManager: ObservableObject {
     private var tunnelStartedByCurrentProcess: Bool = false
     private var inheritedPreExistingConnection: Bool = false
     private var loggedRecoveryExhausted: Bool = false
+    private var loggedIPCReloadSuppressed: Bool = false
     private var loggedFirstIPCVerification: Bool = false
     private var lastStaleAppGroupLogReason: String? = nil
     private var lastProfileReloadForIPCAt: TimeInterval = 0
@@ -154,6 +158,7 @@ public final class R6X9TunnelManager: ObservableObject {
         managerReloadAttempts = 0
         inheritedSessionRecycleAttempts = 0
         loggedRecoveryExhausted = false
+        loggedIPCReloadSuppressed = false
         ipcRetryAttempt = 0
         ipcAutoPollingPaused = false
         loggedAutoPollingPaused = false
@@ -965,11 +970,41 @@ public final class R6X9TunnelManager: ObservableObject {
         applyFallbackSharedTelemetry()
     }
 
+    private var hasLiveAppGroupTelemetry: Bool {
+        guard connectionState == .connected,
+              let s = verifiedTunnelStats,
+              !s.isFallbackDefault,
+              s.isRunning,
+              s.providerLifecycleState == "running" else {
+            return false
+        }
+        return abs(s.lastUpdated.timeIntervalSinceNow) <= 15.0
+    }
+
     /// Bounded recovery: reloads `NETunnelProviderManager` at most `maxManagerReloadAttempts` (1) time
-    /// per connection, and recycles a pre-existing inherited session at most once — never loops infinitely.
+    /// per connection, and recycles a pre-existing inherited session at most once — never loops infinitely
+    /// and never reloads while GPS simulation is active or fresh App Group telemetry is flowing.
     private func rebindProfileIfNeededAfterIPCFailures(sessionStatus: Int, protoID: String) {
         let now = ProcessInfo.processInfo.systemUptime
         guard consecutiveIPCNilCount >= 2 else { return }
+
+        let gpsActive = isGPSActiveProvider?() ?? false
+        let appGroupLive = (sessionStatus == NEVPNStatus.connected.rawValue) && hasLiveAppGroupTelemetry
+        if gpsActive || appGroupLive {
+            if appGroupLive {
+                ipcAutoPollingPaused = true
+                nextIPCPollAllowedAt = .infinity
+            }
+            if !loggedIPCReloadSuppressed {
+                loggedIPCReloadSuppressed = true
+                let reason = gpsActive ? "gps_active" : "app_group_live"
+                R6X9DiscordLogger.shared.log(
+                    .tunnel,
+                    "IPC reload suppressed | reason=\(reason) | vpnStatus=\(sessionStatus) | dataSrc=\(telemetrySourceLabel) | extState=\(verifiedTunnelStats?.providerLifecycleState ?? "unknown") | protoExtID=\(protoID)"
+                )
+            }
+            return
+        }
 
         if managerReloadAttempts < Self.maxManagerReloadAttempts,
            (now - lastProfileReloadForIPCAt) >= 15.0 {

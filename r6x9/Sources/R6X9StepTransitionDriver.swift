@@ -78,6 +78,8 @@ public struct R6X9StepTransitionTrajectory: Equatable, Sendable {
     public let stageDurations: [TimeInterval]
     public let cumulativeStageDurations: [TimeInterval]
     public let totalDurationSeconds: TimeInterval
+    public var rampSeconds: TimeInterval = 0.0
+    public var peakSpeedMps: Double = 0.0
 
     public var totalSteps: Int { stageFractions.count }
 
@@ -135,8 +137,24 @@ public struct R6X9StepTransitionTrajectory: Equatable, Sendable {
         let stageEndFrac = stageFractions[stageIdx]
         let stageSpanFrac = max(0.0, stageEndFrac - stageStartFrac)
         let stageDur = max(0.001, stageDurations[stageIdx])
-        let localRatio = min(1.0, max(0.0, (clampedElapsed - stageStartTime) / stageDur))
-        let frac = stageStartFrac + stageSpanFrac * localRatio
+        let frac: Double
+        if stageFractions.count == 1 && rampSeconds > 0.0 && totalDurationSeconds > rampSeconds {
+            let r = min(rampSeconds, totalDurationSeconds * 0.5)
+            let effectiveCruiseTime = max(0.001, totalDurationSeconds - r)
+            let rawFrac: Double
+            if clampedElapsed < r {
+                rawFrac = (0.5 * clampedElapsed * clampedElapsed / r) / effectiveCruiseTime
+            } else if clampedElapsed <= totalDurationSeconds - r {
+                rawFrac = (clampedElapsed - 0.5 * r) / effectiveCruiseTime
+            } else {
+                let u = max(0.0, totalDurationSeconds - clampedElapsed)
+                rawFrac = 1.0 - (0.5 * u * u / r) / effectiveCruiseTime
+            }
+            frac = min(1.0, max(0.0, rawFrac))
+        } else {
+            let localRatio = min(1.0, max(0.0, (clampedElapsed - stageStartTime) / stageDur))
+            frac = stageStartFrac + stageSpanFrac * localRatio
+        }
         let progressFrac = frac
 
         let latLon = R6X9StepTransitionDriver.interpolateGreatCircle(
@@ -185,15 +203,20 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
     public static let longJumpThresholdMeters: Double = 15_000.0
     public static let maxStageHopMeters: Double = 9_000.0
     public static let maxAdaptiveSteps: Int = 80
+    public static let defaultAdaptiveSegmentMeters: Double = 3_500.0
+    public static let minAdaptiveSegmentMeters: Double = 1_000.0
+    public static let maxAdaptiveSegmentMeters: Double = 5_000.0
+    public static let minAdaptiveGlideSpeedMps: Double = 22.0 // ~42.8 kt (~79 km/h)
+    public static let defaultSegmentRampSeconds: TimeInterval = 2.0
     public static let hopAndLockMaxHopMeters: Double = 11_500.0
     public static let hopAndLockMaxHops: Int = 12
     public static let hopAndLockEstimatedSecondsPerHop: TimeInterval = 4.5
     public static let stepFractions: [Double] = [0.05, 0.12, 0.25, 0.45, 0.70, 0.88, 1.0]
     public static let stepSleepNanoseconds: UInt64 = 1_500_000_000 // 1.5s minimum per stage
     public static let stepDurationSeconds: TimeInterval = 1.5
-    public static let maxTransitionSpeedKnots: Double = 115.0
-    public static let maxValidNMEASpeedKnots: Double = 250.0
-    /// Realistic cruise glide speed (`~101.1 kt ≈ 187 km/h`) keeping every 5 Hz `$GPRMC` frame strictly sub-115 kt.
+    public static let maxTransitionSpeedKnots: Double = 460.0
+    public static let maxValidNMEASpeedKnots: Double = 480.0
+    /// Realistic cruise glide speed (`~101.1 kt ≈ 187 km/h`) keeping default 5 Hz `$GPRMC` frames smooth.
     public static let maxTransitCruiseSpeedMps: Double = 52.0
     private static let knotsPerMeterPerSecond: Double = 1.9438444924406
 
@@ -357,7 +380,48 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
         return result
     }
 
-    /// Estimated seconds for a Hop-and-Lock transition over `distanceMeters`.
+    /// Conservative subsonic glide speed tier based on total Great-Circle trip distance.
+    public static func glideSpeedMetersPerSecond(forTotalDistanceMeters totalDistanceMeters: Double) -> Double {
+        guard totalDistanceMeters.isFinite, totalDistanceMeters > 0 else { return 60.0 }
+        if totalDistanceMeters <= 40_000.0 {
+            return 60.0 // ~116.6 kt (~216 km/h)
+        }
+        if totalDistanceMeters <= 100_000.0 {
+            return 90.0 // ~174.9 kt (~324 km/h)
+        }
+        return 125.0 // ~243.0 kt (~450 km/h)
+    }
+
+    /// Builds a single smooth Great-Circle segment trajectory with symmetric trapezoidal velocity ramp-up/down.
+    public static func makeSegmentTrajectory(
+        id: UUID = UUID(),
+        from origin: R6X9Coordinate,
+        to destination: R6X9Coordinate,
+        glideSpeedMps: Double
+    ) -> R6X9StepTransitionTrajectory? {
+        guard isValidCoordinate(origin), isValidCoordinate(destination) else {
+            return nil
+        }
+        let dist = origin.distance(to: destination)
+        let safeSpeed = max(10.0, min(240.0, glideSpeedMps.isFinite ? glideSpeedMps : 60.0))
+        let baseTime = dist < 0.5 ? 0.0 : max(0.8, dist / safeSpeed)
+        let ramp = dist < 20.0 ? 0.0 : min(defaultSegmentRampSeconds, baseTime * 0.35)
+        let duration = dist < 0.5 ? 0.0 : (baseTime + ramp)
+        return R6X9StepTransitionTrajectory(
+            id: id,
+            origin: origin,
+            destination: destination,
+            totalDistanceMeters: dist,
+            stageFractions: [1.0],
+            stageDurations: [duration],
+            cumulativeStageDurations: [duration],
+            totalDurationSeconds: duration,
+            rampSeconds: ramp,
+            peakSpeedMps: safeSpeed
+        )
+    }
+
+    /// Estimated seconds for an adaptive single-session Great-Circle transition over `distanceMeters`.
     public static func estimatedTransitionSeconds(
         distanceMeters: Double,
         thresholdMeters: Double = longJumpThresholdMeters,
@@ -365,8 +429,9 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
     ) -> Int {
         _ = minStageDurationSeconds
         guard distanceMeters.isFinite, distanceMeters > thresholdMeters else { return 1 }
-        let hopCount = min(hopAndLockMaxHops, max(2, Int(ceil(distanceMeters / hopAndLockMaxHopMeters))))
-        return max(1, Int((Double(hopCount) * hopAndLockEstimatedSecondsPerHop).rounded()))
+        let speed = glideSpeedMetersPerSecond(forTotalDistanceMeters: distanceMeters)
+        let segCount = max(1.0, ceil(distanceMeters / defaultAdaptiveSegmentMeters))
+        return max(1, Int((distanceMeters / speed + segCount * (defaultSegmentRampSeconds + 1.5)).rounded()))
     }
 
     /// Validates that a coordinate has finite latitude (`-90...90`), longitude (`-180...180`), and altitude.

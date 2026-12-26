@@ -63,6 +63,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var tunnelStartedAt: TimeInterval = 0
     private var lastStartError: String? = nil
     private let extensionPID: Int32 = getpid()
+    private let cachedSignedAppGroups: [String]
     private var ipcMessagesHandled: UInt64 = 0
     private var lastIPCCommand: String? = nil
     private var lastIPCMessageAt: Date? = nil
@@ -71,6 +72,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var activeTunnelGeneration: UInt64 = 0
     private var lastStatsPublishedAt: TimeInterval = 0
     private var lastUpstreamErrorLogAt: TimeInterval = 0
+    private var pendingIPv6BlockedLogCount: Int = 0
+    private var lastIPv6BlockedLogAt: TimeInterval = 0
+    private var loggedFirstIPv6Block: Bool = false
     private var statsHeartbeatTimer: DispatchSourceTimer?
     private var isStopping: Bool = false
     private var loggedLoopbackHandshake: Bool = false
@@ -84,6 +88,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     public override init() {
+        self.cachedSignedAppGroups = R6X9SharedDefaults.shared.entitlementReport.currentSignedAppGroups
         super.init()
         let extID = Bundle.main.bundleIdentifier ?? R6X9Constants.tunnelBundleIdentifier
         let hostID = R6X9Constants.resolvedAppBundleIdentifier
@@ -178,6 +183,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         lastStatsPublishedAt = 0
         lastUpstreamResetAt = 0
         lastUpstreamErrorLogAt = 0
+        pendingIPv6BlockedLogCount = 0
+        lastIPv6BlockedLogAt = 0
+        loggedFirstIPv6Block = false
         statsLock.unlock()
 
         let extID = Bundle.main.bundleIdentifier ?? R6X9Constants.tunnelBundleIdentifier
@@ -625,7 +633,7 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
             extensionAppGroupAvailable: shared.isAppGroupContainerAvailable,
             extensionPID: extensionPID,
             extensionAppGroupID: shared.resolvedAppGroupIdentifier,
-            extensionSignedAppGroups: shared.entitlementReport.currentSignedAppGroups,
+            extensionSignedAppGroups: cachedSignedAppGroups,
             extensionAppGroupDiagnostic: shared.appGroupDiagnosticSummary,
             lastIPCCommand: lastCmdCopy,
             lastIPCMessageAt: lastMsgAtCopy
@@ -776,10 +784,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 var batchDropped: UInt64 = 0
                 var blockedDomainsToLog: [String] = []
                 var blockedIPsToLog: [String] = []
+                var batchIPv6Blocked: Int = 0
 
                 for idx in 0..<packets.count {
                     let proto = idx < protocols.count ? protocols[idx] : NSNumber(value: AF_INET)
-                    switch self.classifyAndHandlePacket(packets[idx], protocolFamily: proto, generation: generation, blockedDomainsOut: &blockedDomainsToLog, blockedIPsOut: &blockedIPsToLog) {
+                    switch self.classifyAndHandlePacket(packets[idx], protocolFamily: proto, generation: generation, blockedDomainsOut: &blockedDomainsToLog, blockedIPsOut: &blockedIPsToLog, ipv6BlockedCountOut: &batchIPv6Blocked) {
                     case .loopbackReflected(let reflected):
                         batchLoopback &+= 1
                         reflectedPackets.append(reflected)
@@ -831,7 +840,19 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.unhandledDroppedCount &+= batchDropped
                 let baseDNSCount = self.dnsBlockedCount - batchDNSBlocked
                 let baseIPCount = self.ipBlockedCount - batchIPBlocked
-                shouldPublishUrgent = firstPacketObserved || batchDNSBlocked > 0 || batchIPBlocked > 0
+                let totalIPCountNow = self.ipBlockedCount
+                var ipv6SummaryCount = 0
+                if batchIPv6Blocked > 0 {
+                    self.pendingIPv6BlockedLogCount += batchIPv6Blocked
+                    let nowMono = ProcessInfo.processInfo.systemUptime
+                    if !self.loggedFirstIPv6Block || (nowMono - self.lastIPv6BlockedLogAt) >= 10.0 {
+                        self.loggedFirstIPv6Block = true
+                        self.lastIPv6BlockedLogAt = nowMono
+                        ipv6SummaryCount = self.pendingIPv6BlockedLogCount
+                        self.pendingIPv6BlockedLogCount = 0
+                    }
+                }
+                shouldPublishUrgent = firstPacketObserved || batchDNSBlocked > 0 || (batchIPBlocked > batchIPv6Blocked)
                 self.statsLock.unlock()
 
                 for (offset, domain) in blockedDomainsToLog.enumerated() {
@@ -847,6 +868,9 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
                     if c <= 5 || c % 15 == 0 {
                         R6X9DiscordLogger.shared.log(.tunnel, "IP BLOCKED (RST/ICMP) #\(c): \(ip)")
                     }
+                }
+                if ipv6SummaryCount > 0 {
+                    self.appendLog(action: "IP BLOCKED", target: "ipv6-blocked (x\(ipv6SummaryCount) | totalIP=\(totalIPCountNow))")
                 }
 
                 if shouldPublishUrgent {
@@ -867,10 +891,11 @@ public final class PacketTunnelProvider: NEPacketTunnelProvider {
         protocolFamily: NSNumber,
         generation: UInt64,
         blockedDomainsOut: inout [String],
-        blockedIPsOut: inout [String]
+        blockedIPsOut: inout [String],
+        ipv6BlockedCountOut: inout Int
     ) -> PacketDisposition {
         if protocolFamily.int32Value == AF_INET6 {
-            blockedIPsOut.append("ipv6-blocked")
+            ipv6BlockedCountOut += 1
             return .ipBlocked(nil)
         }
 
