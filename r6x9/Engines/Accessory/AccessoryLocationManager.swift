@@ -1130,6 +1130,9 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     @Published public private(set) var locationAuthStatus: CLAuthorizationStatus = .notDetermined
 
     @Published public var steppedTransitionEnabled: Bool = true
+    /// Temporary A/B test flag: when `true`, targets `> 15 km` bypass Hop-and-Lock/StepTransition
+    /// and open ONE clean direct MFi/iAP2 session at the final destination (revert to `false` to re-enable Hop-and-Lock).
+    @Published public var forceDirectSessionForLongJump: Bool = true
     @Published public var stepDistanceKm: Double = 15.0
     @Published public var stepIntervalSeconds: Double = 1.5
     @Published public var microJitterEnabled: Bool = false {
@@ -1237,6 +1240,10 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     private var activeInitialJumpMeters: Double = 0.0
     private var waitingForSystemLockSince: TimeInterval = 0
     private var loggedWaitingSystemLockTimeout: Bool = false
+    private var directLongJumpTask: Task<Void, Never>?
+    private var activeDiagnosticModeLabel: String = "DIRECT_LE15KM"
+    private var loggedDecisiveOutcomeForTarget: Bool = false
+    private var lastCertAuthError: String? = nil
     private let sessionGenerationBox = R6X9SessionGenerationBox()
     private var consecutiveSnapbackReadings: Int = 0
 
@@ -1342,7 +1349,9 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         hadKnownOriginAtSessionStart = (origin != nil)
         let jumpMeters = origin?.distance(to: coordinate) ?? 0.0
         let hopLimitMeters = min(R6X9StepTransitionDriver.hopAndLockMaxHopMeters, effectiveLongJumpThresholdMeters * 0.78)
-        let needsHopAndLock = steppedTransitionEnabled && (origin != nil) && jumpMeters > effectiveLongJumpThresholdMeters
+        let isLongJump = (origin != nil) && jumpMeters > effectiveLongJumpThresholdMeters
+        let bypassToDirect = forceDirectSessionForLongJump && isLongJump
+        let needsHopAndLock = !bypassToDirect && steppedTransitionEnabled && isLongJump
         let plannedHops: [R6X9Coordinate]
         if needsHopAndLock, let startOrigin = origin {
             let built = R6X9StepTransitionDriver.buildHopWaypoints(from: startOrigin, to: coordinate, maxHopMeters: hopLimitMeters)
@@ -1351,15 +1360,24 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             plannedHops = []
         }
         activeInitialJumpMeters = jumpMeters
-        if needsHopAndLock {
+        if bypassToDirect {
+            activeTargetBranchLabel = "direct_bypass_gt15km"
+            activeDiagnosticModeLabel = "DIRECT_BYPASS"
+        } else if needsHopAndLock {
             activeTargetBranchLabel = "hop_and_lock_gt15km"
+            activeDiagnosticModeLabel = "HOP_AND_LOCK"
         } else if !steppedTransitionEnabled {
             activeTargetBranchLabel = "direct_step_disabled"
+            activeDiagnosticModeLabel = isLongJump ? "DIRECT_BYPASS" : "DIRECT_LE15KM"
         } else if origin == nil {
             activeTargetBranchLabel = "direct_no_origin"
+            activeDiagnosticModeLabel = "DIRECT_BYPASS"
         } else {
             activeTargetBranchLabel = "direct_le15km"
+            activeDiagnosticModeLabel = "DIRECT_LE15KM"
         }
+        loggedDecisiveOutcomeForTarget = false
+        lastCertAuthError = nil
         waitingForSystemLockSince = 0
         loggedWaitingSystemLockTimeout = false
         lastDeltaToEmittedMeters = nil
@@ -1458,6 +1476,9 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             }
         } catch {
             cancelStepTransition()
+            lastCertAuthError = error.localizedDescription
+            loggedDecisiveOutcomeForTarget = true
+            logDecisiveDiagnostic(result: "AUTH_FAILED", authError: error.localizedDescription)
             if let active = activeSession {
                 active.stop()
                 activeSession = nil
@@ -1754,22 +1775,42 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         }
 
         let thresholdMeters = effectiveLongJumpThresholdMeters
-        if steppedTransitionEnabled && jumpMeters > thresholdMeters {
-            if let existingDest = activeTransitionDestination,
-               stepTransitionTask != nil,
-               existingDest.distance(to: coordinate) < 10.0 {
+        if jumpMeters > thresholdMeters {
+            if forceDirectSessionForLongJump {
+                cancelStepTransition()
+                directLongJumpTask?.cancel()
+                directLongJumpTask = nil
+                activeTargetBranchLabel = "direct_bypass_gt15km"
+                activeDiagnosticModeLabel = "DIRECT_BYPASS"
+                activeInitialJumpMeters = jumpMeters
+                resetRecoveryBudgetForNewTarget()
+                _ = advanceSessionGeneration()
+                activePhaseWallStart = Date()
+                loggedDecisiveOutcomeForTarget = false
+                lastCertAuthError = nil
+                openDirectSessionForLongJump(to: coordinate, fallbackOrigin: liveOrigin)
                 return
             }
-            let hopLimitMeters = min(R6X9StepTransitionDriver.hopAndLockMaxHopMeters, thresholdMeters * 0.78)
-            let builtHops = R6X9StepTransitionDriver.buildHopWaypoints(from: liveOrigin, to: coordinate, maxHopMeters: hopLimitMeters)
-            let hops = builtHops.isEmpty ? [coordinate] : builtHops
-            activeTargetBranchLabel = "hop_and_lock_gt15km"
-            activeInitialJumpMeters = jumpMeters
-            resetRecoveryBudgetForNewTarget()
-            _ = advanceSessionGeneration()
-            activePhaseWallStart = Date()
-            launchHopAndLockTransition(from: liveOrigin, to: coordinate, hops: hops, existingFirstHopSessionReady: false)
-            return
+            if steppedTransitionEnabled {
+                if let existingDest = activeTransitionDestination,
+                   stepTransitionTask != nil,
+                   existingDest.distance(to: coordinate) < 10.0 {
+                    return
+                }
+                let hopLimitMeters = min(R6X9StepTransitionDriver.hopAndLockMaxHopMeters, thresholdMeters * 0.78)
+                let builtHops = R6X9StepTransitionDriver.buildHopWaypoints(from: liveOrigin, to: coordinate, maxHopMeters: hopLimitMeters)
+                let hops = builtHops.isEmpty ? [coordinate] : builtHops
+                activeTargetBranchLabel = "hop_and_lock_gt15km"
+                activeDiagnosticModeLabel = "HOP_AND_LOCK"
+                activeInitialJumpMeters = jumpMeters
+                resetRecoveryBudgetForNewTarget()
+                _ = advanceSessionGeneration()
+                activePhaseWallStart = Date()
+                loggedDecisiveOutcomeForTarget = false
+                lastCertAuthError = nil
+                launchHopAndLockTransition(from: liveOrigin, to: coordinate, hops: hops, existingFirstHopSessionReady: false)
+                return
+            }
         }
 
         // <= threshold (or stepped transitions disabled): seamless update inside same session
@@ -1779,10 +1820,13 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             _ = advanceSessionGeneration()
             activePhaseWallStart = Date()
             activeTargetBranchLabel = steppedTransitionEnabled ? "direct_le15km" : "direct_step_disabled"
+            activeDiagnosticModeLabel = jumpMeters > thresholdMeters ? "DIRECT_BYPASS" : "DIRECT_LE15KM"
             activeInitialJumpMeters = jumpMeters
             lastStepCompletedAt = ProcessInfo.processInfo.systemUptime
             waitingForSystemLockSince = lastStepCompletedAt
             loggedWaitingSystemLockTimeout = false
+            loggedDecisiveOutcomeForTarget = false
+            lastCertAuthError = nil
         }
         let target = R6X9AccessoryTarget(
             coordinate: coordinate,
@@ -1791,6 +1835,50 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         )
         let shouldResetAnchor = fastSwitch || (jumpMeters > 100.0)
         activeSession?.setEmittedTarget(target, burstSeconds: 0.0, resetKinematicAnchor: shouldResetAnchor)
+    }
+
+    /// Opens ONE clean direct MFi/iAP2 session straight at `destination` (A/B bypass mode for `> 15 km`).
+    private func openDirectSessionForLongJump(to destination: R6X9Coordinate, fallbackOrigin: R6X9Coordinate) {
+        directLongJumpTask?.cancel()
+        directLongJumpTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.directLongJumpTask = nil }
+            guard let signer = self.mfiLoader.signer else {
+                self.lastCertAuthError = "MFi signer unavailable"
+                self.loggedDecisiveOutcomeForTarget = true
+                self.logDecisiveDiagnostic(result: "AUTH_FAILED", authError: "MFi signer unavailable")
+                return
+            }
+            R6X9DiscordLogger.shared.log(
+                .iap2,
+                String(
+                    format: "DirectLongJump ARMED | mode=DIRECT_BYPASS | dist=%.1fkm | tunnel=%@ | target=%@",
+                    self.activeInitialJumpMeters / 1000.0,
+                    (self.tunnelStatusProvider?() ?? false) ? "UP" : "DOWN",
+                    destination.formattedString
+                ),
+                urgent: true
+            )
+            do {
+                try await self.openFreshHopSession(at: destination, fallbackOrigin: fallbackOrigin, signer: signer)
+                guard !Task.isCancelled, self.isSimulating else { return }
+                let nowUp = ProcessInfo.processInfo.systemUptime
+                self.lastStepCompletedAt = nowUp
+                self.waitingForSystemLockSince = nowUp
+                self.loggedWaitingSystemLockTimeout = false
+                self.consecutiveSnapbackReadings = 0
+                R6X9DiscordLogger.shared.log(
+                    .iap2,
+                    "DirectLongJump SESSION_OPENED | mode=DIRECT_BYPASS | target=\(destination.formattedString)"
+                )
+            } catch {
+                if !Task.isCancelled {
+                    self.lastCertAuthError = error.localizedDescription
+                    self.loggedDecisiveOutcomeForTarget = true
+                    self.logDecisiveDiagnostic(result: "AUTH_FAILED", authError: error.localizedDescription)
+                }
+            }
+        }
     }
 
     /// Cleanly tears down the previous virtual accessory session and opens a fresh MFi/iAP2 session
@@ -2186,9 +2274,12 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         lastDeltaToEmittedMeters = nil
         lastDeadReckoningFrozen = false
         activeTargetBranchLabel = "idle"
+        activeDiagnosticModeLabel = "DIRECT_LE15KM"
         activeInitialJumpMeters = 0.0
         waitingForSystemLockSince = 0
         loggedWaitingSystemLockTimeout = false
+        loggedDecisiveOutcomeForTarget = false
+        lastCertAuthError = nil
         resetDeadReckoningTracker()
         R6X9DiscordLogger.shared.log(
             .iap2,
@@ -2361,6 +2452,8 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
     private func resetRecoveryBudgetForNewTarget() {
         recoveryRestartTask?.cancel()
         recoveryRestartTask = nil
+        directLongJumpTask?.cancel()
+        directLongJumpTask = nil
         recoveryAttemptsForCurrentTarget = 0
         hasUnadoptedHoldForCurrentTarget = false
         loggedHoldRecoveryExhausted = false
@@ -2373,6 +2466,8 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         lastStepCompletedAt = 0
         waitingForSystemLockSince = 0
         loggedWaitingSystemLockTimeout = false
+        loggedDecisiveOutcomeForTarget = false
+        lastCertAuthError = nil
         lastDeltaToEmittedMeters = nil
         lastDeadReckoningFrozen = false
         consecutiveSnapbackReadings = 0
@@ -2518,6 +2613,8 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         nudgeTask = nil
         recoveryRestartTask?.cancel()
         recoveryRestartTask = nil
+        directLongJumpTask?.cancel()
+        directLongJumpTask = nil
         subscriptionPulseTask?.cancel()
         subscriptionPulseTask = nil
         lockWatchdogTask?.cancel()
@@ -2583,6 +2680,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             if isSimulating && !hadKnownOriginAtSessionStart {
                 hadKnownOriginAtSessionStart = true
                 if steppedTransitionEnabled,
+                   !forceDirectSessionForLongJump,
                    activeStepTransitionID == nil,
                    stepTransitionTask == nil,
                    !isRecoveryAttemptInFlight,
@@ -2595,6 +2693,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                     let builtHops = R6X9StepTransitionDriver.buildHopWaypoints(from: real, to: goal, maxHopMeters: hopLimitMeters)
                     let hops = builtHops.isEmpty ? [goal] : builtHops
                     activeTargetBranchLabel = "hop_and_lock_gt15km"
+                    activeDiagnosticModeLabel = "HOP_AND_LOCK"
                     activeInitialJumpMeters = real.distance(to: goal)
                     R6X9DiscordLogger.shared.log(
                         .iap2,
@@ -2732,6 +2831,10 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
             isAdoptedByLocationd = true
             activeSession?.markCoreLocationConfirmed(true)
             isFastBursting = false
+            if !loggedDecisiveOutcomeForTarget {
+                loggedDecisiveOutcomeForTarget = true
+                logDecisiveDiagnostic(result: "CL_LOCKED")
+            }
             if !wasLocked {
                 R6X9Theme.hapticSuccess()
             }
@@ -2919,6 +3022,7 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
         let recoveryOrigin = currentSystemFallbackOrigin(fallback: finalTarget)
         if recoveryAttemptsForCurrentTarget >= 2 {
             let useHopAndLock = (recoveryAttemptsForCurrentTarget == 2)
+                && !forceDirectSessionForLongJump
                 && steppedTransitionEnabled
                 && deltaToFinal > effectiveLongJumpThresholdMeters
             restartAccessorySessionForRecovery(
@@ -2995,6 +3099,42 @@ public final class AccessoryLocationManager: NSObject, ObservableObject, R6X9Loc
                 locationSourceState.rawValue,
                 isProducedByAccessory ? "true" : "false",
                 diagnoseLockBlockReason()
+            ),
+            urgent: true
+        )
+        if !loggedDecisiveOutcomeForTarget {
+            loggedDecisiveOutcomeForTarget = true
+            logDecisiveDiagnostic(result: "CL_UNADOPTED")
+        }
+    }
+
+    private func logDecisiveDiagnostic(result: String, authError: String? = nil) {
+        let certAuthStr: String
+        if result == "AUTH_FAILED" || authError != nil {
+            let detail = authError ?? lastCertAuthError ?? "auth_failed"
+            certAuthStr = "FAIL(\(detail))"
+        } else if isAuthenticated {
+            certAuthStr = "PASS"
+        } else {
+            certAuthStr = "FAIL(\(lastCertAuthError ?? "not_authenticated"))"
+        }
+        let distKm = activeInitialJumpMeters / 1000.0
+        let tunnelStr = (tunnelStatusProvider?() ?? false) ? "UP" : "DOWN"
+        let deltaEmitStr = lastDeltaToEmittedMeters.map { String(format: "%.1fm", $0) } ?? "none"
+        let deltaFinalStr = convergenceDistanceMeters.map { String(format: "%.1fm", $0) } ?? "none"
+        R6X9DiscordLogger.shared.log(
+            .iap2,
+            String(
+                format: "DIAG_RESULT | certAuth=%@ | iap2Subscribed=%@ | dist=%.1fkm | mode=%@ | tunnel=%@ | clSrc=%@ | Δemit=%@ | remainingDelta=%@ | result=%@",
+                certAuthStr,
+                isSubscribedByLocationd ? "true" : "false",
+                distKm,
+                activeDiagnosticModeLabel,
+                tunnelStr,
+                locationSourceState.rawValue,
+                deltaEmitStr,
+                deltaFinalStr,
+                result
             ),
             urgent: true
         )
