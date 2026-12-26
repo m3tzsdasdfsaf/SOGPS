@@ -81,13 +81,6 @@ public struct R6X9StepTransitionTrajectory: Equatable, Sendable {
 
     public var totalSteps: Int { stageFractions.count }
 
-    private static func glideSpeedMultiplier(stageIndex: Int, totalStages: Int) -> Double {
-        if stageIndex == 0 { return 0.65 }
-        if stageIndex >= totalStages - 1 { return 0.58 }
-        if stageIndex == 1 || stageIndex == totalStages - 2 { return 0.82 }
-        return 0.96
-    }
-
     /// Computes the true Great-Circle arrival tangent azimuth at `destination`.
     public func arrivalTangentCourseDegrees() -> Double {
         guard totalDistanceMeters >= 0.01 else { return 0.0 }
@@ -141,16 +134,10 @@ public struct R6X9StepTransitionTrajectory: Equatable, Sendable {
         let stageStartFrac = stageIdx == 0 ? 0.0 : stageFractions[stageIdx - 1]
         let stageEndFrac = stageFractions[stageIdx]
         let stageSpanFrac = max(0.0, stageEndFrac - stageStartFrac)
-        let stageSpanMeters = totalDistanceMeters * stageSpanFrac
         let stageDur = max(0.001, stageDurations[stageIdx])
-        let glideSpeedMps = R6X9StepTransitionDriver.maxTransitCruiseSpeedMps
-            * Self.glideSpeedMultiplier(stageIndex: stageIdx, totalStages: stageFractions.count)
-        let glideMeters = min(stageSpanMeters, glideSpeedMps * stageDur)
-        let glideFrac = totalDistanceMeters > 0.5 ? min(stageSpanFrac, glideMeters / totalDistanceMeters) : 0.0
-        let glideStartFrac = max(stageStartFrac, stageEndFrac - glideFrac)
         let localRatio = min(1.0, max(0.0, (clampedElapsed - stageStartTime) / stageDur))
-        let frac = glideStartFrac + (stageEndFrac - glideStartFrac) * localRatio
-        let progressFrac = stageStartFrac + stageSpanFrac * localRatio
+        let frac = stageStartFrac + stageSpanFrac * localRatio
+        let progressFrac = frac
 
         let latLon = R6X9StepTransitionDriver.interpolateGreatCircle(
             lat1: origin.latitude,
@@ -198,6 +185,9 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
     public static let longJumpThresholdMeters: Double = 15_000.0
     public static let maxStageHopMeters: Double = 9_000.0
     public static let maxAdaptiveSteps: Int = 80
+    public static let hopAndLockMaxHopMeters: Double = 11_500.0
+    public static let hopAndLockMaxHops: Int = 12
+    public static let hopAndLockEstimatedSecondsPerHop: TimeInterval = 4.5
     public static let stepFractions: [Double] = [0.05, 0.12, 0.25, 0.45, 0.70, 0.88, 1.0]
     public static let stepSleepNanoseconds: UInt64 = 1_500_000_000 // 1.5s minimum per stage
     public static let stepDurationSeconds: TimeInterval = 1.5
@@ -289,18 +279,94 @@ public final class R6X9StepTransitionDriver: @unchecked Sendable {
         )
     }
 
-    /// Estimated seconds for a kinematically bounded transition over `distanceMeters`.
+    /// Builds Hop-and-Lock waypoints so every initial hop stays strictly below the 15 km lock envelope.
+    /// When `totalDistance <= safeMaxHop * safeMaxHops`, all hops are evenly spaced `<= safeMaxHop`.
+    /// For longer distances, the first 3 hops stay `<= safeMaxHop` from `origin` and the remaining hops bridge smoothly to `destination`.
+    public static func buildHopWaypoints(
+        from origin: R6X9Coordinate,
+        to destination: R6X9Coordinate,
+        maxHopMeters: Double = hopAndLockMaxHopMeters,
+        maxHops: Int = hopAndLockMaxHops
+    ) -> [R6X9Coordinate] {
+        guard isValidCoordinate(origin), isValidCoordinate(destination) else {
+            return []
+        }
+        let totalDistance = origin.distance(to: destination)
+        guard totalDistance.isFinite, totalDistance > longJumpThresholdMeters else {
+            return [destination]
+        }
+
+        let safeMaxHop = max(1_000.0, min(14_000.0, maxHopMeters.isFinite ? maxHopMeters : hopAndLockMaxHopMeters))
+        let safeMaxHops = max(2, maxHops)
+        let rawHopCount = Int(ceil(totalDistance / safeMaxHop))
+
+        var fractions: [Double] = []
+        if rawHopCount <= safeMaxHops {
+            fractions.reserveCapacity(rawHopCount)
+            for i in 1...rawHopCount {
+                fractions.append(i == rawHopCount ? 1.0 : Double(i) / Double(rawHopCount))
+            }
+        } else {
+            let leadHops = min(3, safeMaxHops - 1)
+            fractions.reserveCapacity(safeMaxHops)
+            for i in 1...leadHops {
+                let leadFrac = (Double(i) * safeMaxHop) / totalDistance
+                if leadFrac < 0.999 {
+                    fractions.append(leadFrac)
+                }
+            }
+            let startFrac = fractions.last ?? 0.0
+            let remainingHops = max(1, safeMaxHops - fractions.count)
+            for j in 1...remainingHops {
+                if j == remainingHops {
+                    fractions.append(1.0)
+                } else {
+                    let t = Double(j) / Double(remainingHops)
+                    let eased = 0.25 * t + 0.75 * (t * t)
+                    let frac = startFrac + (1.0 - startFrac) * eased
+                    if frac < 0.999 {
+                        if let prev = fractions.last, frac <= prev + 1e-4 {
+                            continue
+                        }
+                        fractions.append(frac)
+                    }
+                }
+            }
+            if fractions.last != 1.0 {
+                fractions.append(1.0)
+            }
+        }
+
+        var result: [R6X9Coordinate] = []
+        result.reserveCapacity(fractions.count)
+        for frac in fractions {
+            if frac >= 1.0 {
+                result.append(destination)
+            } else {
+                let latLon = interpolateGreatCircle(
+                    lat1: origin.latitude,
+                    lon1: origin.longitude,
+                    lat2: destination.latitude,
+                    lon2: destination.longitude,
+                    fraction: frac
+                )
+                let alt = origin.altitude + (destination.altitude - origin.altitude) * frac
+                result.append(R6X9Coordinate(latitude: latLon.latitude, longitude: latLon.longitude, altitude: alt))
+            }
+        }
+        return result
+    }
+
+    /// Estimated seconds for a Hop-and-Lock transition over `distanceMeters`.
     public static func estimatedTransitionSeconds(
         distanceMeters: Double,
         thresholdMeters: Double = longJumpThresholdMeters,
         minStageDurationSeconds: TimeInterval = stepDurationSeconds
     ) -> Int {
+        _ = minStageDurationSeconds
         guard distanceMeters.isFinite, distanceMeters > thresholdMeters else { return 1 }
-        let totalSeconds = computeStageDurations(
-            totalDistanceMeters: distanceMeters,
-            minStageDurationSeconds: minStageDurationSeconds
-        ).reduce(0.0, +)
-        return max(1, Int(totalSeconds.rounded()))
+        let hopCount = min(hopAndLockMaxHops, max(2, Int(ceil(distanceMeters / hopAndLockMaxHopMeters))))
+        return max(1, Int((Double(hopCount) * hopAndLockEstimatedSecondsPerHop).rounded()))
     }
 
     /// Validates that a coordinate has finite latitude (`-90...90`), longitude (`-180...180`), and altitude.

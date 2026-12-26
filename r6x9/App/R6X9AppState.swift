@@ -494,17 +494,26 @@ public final class R6X9AppState: ObservableObject {
         defer { isPreparingSimulation = false }
 
         // Only connect r6x9Tunnel if it is NOT already connected — never tear down/restart a live tunnel.
+        let estimatedJumpMeters = accessoryManager.lastKnownRealLocation?.distance(to: activeCoordinate) ?? 0.0
+        let isLongJump = estimatedJumpMeters > (accessoryManager.stepDistanceKm * 1_000.0)
         if tunnelManager.connectionState != .connected {
-            let tunnelReady = await tunnelManager.ensureConnected(timeoutSeconds: 4.5)
+            let waitBudget: TimeInterval = isLongJump ? 6.0 : 4.5
+            let tunnelReady = await tunnelManager.ensureConnected(timeoutSeconds: waitBudget)
             if tunnelReady {
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                try? await Task.sleep(nanoseconds: isLongJump ? 350_000_000 : 250_000_000)
+            } else if isLongJump {
+                R6X9DiscordLogger.shared.logWarning(
+                    "StartSimulation",
+                    "Start Simulation (>15km): r6x9Tunnel not connected after 6.0s (state=\(tunnelManager.connectionState.rawValue)) — proceeding without hanging",
+                    category: .app
+                )
             }
         }
 
         // Start Virtual MFi-v3 / iAP2 external GPS session exclusively
         R6X9DiscordLogger.shared.log(
             .app,
-            "Start Simulation | engine=\(selectedEngine.rawValue) | mfiReady=\(accessoryManager.isMFiReady) | target=\(activeCoordinate.formattedString)",
+            "Start Simulation | engine=\(selectedEngine.rawValue) | mfiReady=\(accessoryManager.isMFiReady) | tunnel=\(tunnelManager.connectionState == .connected ? "UP" : "DOWN") | target=\(activeCoordinate.formattedString)",
             urgent: true
         )
         do {
